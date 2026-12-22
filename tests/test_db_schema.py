@@ -1,0 +1,225 @@
+"""Tests for the v0.1 SQLite skeleton (task 1 only).
+
+Every test uses pytest's ``tmp_path``; nothing touches D:\\.delta_harness
+or the real project ledger.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from delta_harness.ledger.db import (
+    GLOBAL_USAGE_SCHEMA_PATH,
+    LEDGER_SCHEMA_PATH,
+    connect,
+    init_global_usage_db,
+    init_ledger_db,
+)
+
+EXPECTED_LEDGER_TABLES = {
+    "sessions",
+    "epoch_snapshots",
+    "execution_transcript",
+    "plan_artifacts",
+    "agent_learnings",
+    "tasks",
+    "file_registry",
+    "file_blobs",
+    "file_ledger",
+    "action_receipts",
+    "agent_tasks",
+    "file_mutex_locks",
+    "workflow_steps",
+}
+
+EXPECTED_GLOBAL_TABLES = {
+    "llm_usage_events",
+    "exchange_rates",
+    "model_pricing_history",
+}
+
+# (name, type, notnull, pk) in PRD order, from PRD section 6.2.
+EXPECTED_LLM_USAGE_EVENTS_COLUMNS = [
+    ("request_id", "TEXT", 1, 2),
+    ("project_hash", "TEXT", 1, 0),
+    ("session_id", "TEXT", 1, 0),
+    ("execution_mode", "TEXT", 1, 0),
+    ("agent_tier", "TEXT", 1, 0),
+    ("source", "TEXT", 1, 1),
+    ("provider", "TEXT", 1, 0),
+    ("model_id", "TEXT", 1, 0),
+    ("raw_input_tokens", "INTEGER", 0, 0),
+    ("buffer_subtracted", "INTEGER", 1, 0),
+    ("input_tokens", "INTEGER", 0, 0),
+    ("cached_tokens", "INTEGER", 0, 0),
+    ("output_tokens", "INTEGER", 0, 0),
+    ("tier0_saved_tokens_est", "INTEGER", 1, 0),
+    ("esgl_saved_tokens_est", "INTEGER", 1, 0),
+    ("cost_idr_est", "REAL", 0, 0),
+    ("cost_usd_est", "REAL", 0, 0),
+    ("usage_status", "TEXT", 1, 0),
+    ("latency_ms", "INTEGER", 0, 0),
+    ("recorded_date", "TEXT", 1, 0),
+    ("created_at", "TEXT", 1, 0),
+    ("task_id", "TEXT", 0, 0),
+    ("run_id", "TEXT", 0, 0),
+    ("scenario", "TEXT", 0, 0),
+    ("variant", "TEXT", 0, 0),
+    ("lane", "TEXT", 0, 0),
+    ("epoch_number", "INTEGER", 0, 0),
+    ("flush_reason", "TEXT", 0, 0),
+    ("reasoning_tokens", "INTEGER", 0, 0),
+    ("cache_write_tokens", "INTEGER", 0, 0),
+]
+
+EXPECTED_MODEL_PRICING_HISTORY_COLUMNS = [
+    ("pricing_id", "INTEGER", 0, 1),
+    ("model_id", "TEXT", 1, 0),
+    ("provider", "TEXT", 1, 0),
+    ("currency", "TEXT", 1, 0),
+    ("price_miss_per_1m", "REAL", 1, 0),
+    ("price_hit_per_1m", "REAL", 1, 0),
+    ("price_out_per_1m", "REAL", 1, 0),
+    ("effective_from", "TEXT", 1, 0),
+]
+
+
+def _table_names(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    return {row["name"] for row in rows}
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> list[tuple[str, str, int, int]]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return [(row["name"], row["type"], row["notnull"], row["pk"]) for row in rows]
+
+
+def test_schema_files_exist_next_to_db_module() -> None:
+    assert LEDGER_SCHEMA_PATH.is_file()
+    assert GLOBAL_USAGE_SCHEMA_PATH.is_file()
+
+
+def test_ledger_schema_can_be_created_twice(tmp_path) -> None:
+    db_path = tmp_path / "ledger.db"
+
+    init_ledger_db(db_path)
+    init_ledger_db(db_path)
+
+    conn = connect(db_path)
+    try:
+        assert _table_names(conn) == EXPECTED_LEDGER_TABLES
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        indexes = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        assert {
+            "idx_transcript_session_lane_window",
+            "idx_plans_session_status",
+            "idx_learnings_status_hits",
+            "idx_file_ledger_session",
+            "idx_receipts_session",
+            "idx_agent_tasks_status",
+        } <= indexes
+    finally:
+        conn.close()
+
+
+def test_global_usage_schema_can_be_created_twice(tmp_path) -> None:
+    db_path = tmp_path / "global_usage.db"
+
+    init_global_usage_db(db_path)
+    init_global_usage_db(db_path)
+
+    conn = connect(db_path)
+    try:
+        assert _table_names(conn) == EXPECTED_GLOBAL_TABLES
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        indexes = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        assert {"idx_usage_date_source", "idx_usage_session"} <= indexes
+    finally:
+        conn.close()
+
+
+def test_foreign_keys_are_enabled_on_every_connection(tmp_path) -> None:
+    db_path = tmp_path / "ledger.db"
+    init_ledger_db(db_path)
+
+    first = connect(db_path)
+    second = connect(db_path)
+    try:
+        assert first.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert second.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    finally:
+        first.close()
+        second.close()
+
+
+def test_foreign_keys_are_enforced_and_cascade(tmp_path) -> None:
+    db_path = tmp_path / "ledger.db"
+    init_ledger_db(db_path)
+
+    conn = connect(db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO epoch_snapshots "
+                "(session_id, epoch_number, mode_at_epoch, pinned_prefix_hash) "
+                "VALUES ('missing-session', 1, 'coding', 'hash')"
+            )
+
+        conn.execute(
+            "INSERT INTO sessions (session_id, active_mode, pinned_prefix_hash) "
+            "VALUES ('S-1', 'coding', 'hash')"
+        )
+        conn.execute(
+            "INSERT INTO epoch_snapshots "
+            "(session_id, epoch_number, mode_at_epoch, pinned_prefix_hash) "
+            "VALUES ('S-1', 1, 'coding', 'hash')"
+        )
+        conn.execute("DELETE FROM sessions WHERE session_id = 'S-1'")
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM epoch_snapshots WHERE session_id = 'S-1'"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        conn.close()
+
+
+def test_llm_usage_events_columns_match_prd(tmp_path) -> None:
+    db_path = tmp_path / "global_usage.db"
+    init_global_usage_db(db_path)
+
+    conn = connect(db_path)
+    try:
+        assert _columns(conn, "llm_usage_events") == EXPECTED_LLM_USAGE_EVENTS_COLUMNS
+    finally:
+        conn.close()
+
+
+def test_model_pricing_history_columns_match_prd(tmp_path) -> None:
+    db_path = tmp_path / "global_usage.db"
+    init_global_usage_db(db_path)
+
+    conn = connect(db_path)
+    try:
+        assert (
+            _columns(conn, "model_pricing_history")
+            == EXPECTED_MODEL_PRICING_HISTORY_COLUMNS
+        )
+    finally:
+        conn.close()
