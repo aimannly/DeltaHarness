@@ -41,6 +41,9 @@ ROW_FIELDS: tuple[str, ...] = (
     "harness_returncode",
     "harness_duration_ms",
     "harness_timed_out",
+    "dcp_plugin_loaded",
+    "dcp_pruned",
+    "dcp_prune_tokens_est",
     "test_duration_ms",
     "tests_executed",
     "tests_total",
@@ -95,6 +98,15 @@ def _stats(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "mean_harness_duration_ms": (sum(durations) / runs) if runs else 0.0,
         "mean_cost_estimate_idr": (
             sum(costs) / len(costs) if costs else None
+        ),
+        "dcp_plugin_loaded_runs": sum(
+            1 for row in rows if row.get("dcp_plugin_loaded") is True
+        ),
+        "dcp_pruned_runs": sum(
+            1 for row in rows if row.get("dcp_pruned") is True
+        ),
+        "dcp_prune_tokens_est_total": sum(
+            int(row.get("dcp_prune_tokens_est") or 0) for row in rows
         ),
     }
 
@@ -259,6 +271,28 @@ def evaluate_gate(report: Mapping[str, Any]) -> dict[str, Any]:
                         f"cell {harness}:{scenario} expected {runs} runs, "
                         f"got {len(cell_rows)}"
                     )
+        unloaded_dcp = [
+            f"{row.get('scenario')}#{row.get('run_index')}"
+            for row in rows
+            if row.get("harness") == HARNESS_OPENCODE_DCP
+            and row.get("dcp_plugin_loaded") is not True
+        ]
+        if unloaded_dcp:
+            blockers.append(
+                "DCP plugin load was not proven by logs for: "
+                + ", ".join(unloaded_dcp)
+            )
+        missing_prune_status = [
+            f"{row.get('scenario')}#{row.get('run_index')}"
+            for row in rows
+            if row.get("harness") == HARNESS_OPENCODE_DCP
+            and not isinstance(row.get("dcp_pruned"), bool)
+        ]
+        if missing_prune_status:
+            blockers.append(
+                "DCP pruning status is missing for: "
+                + ", ".join(missing_prune_status)
+            )
 
     gate_valid = not blockers and mode == "live"
     if not gate_valid:
@@ -335,12 +369,24 @@ def evaluate_gate(report: Mapping[str, Any]) -> dict[str, Any]:
 
     dcp_stats = by_harness[HARNESS_OPENCODE_DCP]
     plain_stats = by_harness[HARNESS_OPENCODE_PLAIN]
+    dcp_rows = [
+        row for row in rows if row.get("harness") == HARNESS_OPENCODE_DCP
+    ]
     dcp_comparison = {
         "delta_pass_rate": by_harness[HARNESS_DELTA]["task_pass_rate"],
         "opencode_plain_pass_rate": plain_stats["task_pass_rate"],
         "opencode_dcp_pass_rate": dcp_stats["task_pass_rate"],
         "opencode_plain_failures": plain_failures,
         "opencode_dcp_failures": dcp_stats["task_failed"],
+        "dcp_plugin_loaded_runs": sum(
+            1 for row in dcp_rows if row.get("dcp_plugin_loaded") is True
+        ),
+        "dcp_pruned_runs": sum(
+            1 for row in dcp_rows if row.get("dcp_pruned") is True
+        ),
+        "dcp_prune_tokens_est_total": sum(
+            int(row.get("dcp_prune_tokens_est") or 0) for row in dcp_rows
+        ),
         "scenario_C_cost_reduction_vs_plain": _cost_reductions_for_baseline(
             rows, HARNESS_OPENCODE_PLAIN
         ),
@@ -398,6 +444,9 @@ def build_report(
         "opencode_version": OPENCODE_VERSION,
         "opencode_cli": OPENCODE_CLI_SPEC,
         "dcp_plugin": DCP_PLUGIN_SPEC,
+        "dcp_load_verification": "logs_must_show_initialized",
+        "execution_order": "interleaved_per_run_rotated",
+        "cache_isolation": "per_run_workspace_and_xdg_home",
         "pass_rate_source": "real_pytest",
         "harness_specs": {
             harness: _harness_spec(harness) for harness in harnesses
@@ -420,6 +469,37 @@ def build_report(
             expected_runs=spec["total_expected_runs"],
             scenarios=scenarios,
             harnesses=harnesses,
+        ),
+    }
+    dcp_rows = [
+        row for row in rows if row.get("harness") == HARNESS_OPENCODE_DCP
+    ]
+    report["dcp_summary"] = {
+        "runs": len(dcp_rows),
+        "plugin_loaded_runs": sum(
+            1 for row in dcp_rows if row.get("dcp_plugin_loaded") is True
+        ),
+        "plugin_not_loaded_runs": sum(
+            1 for row in dcp_rows if row.get("dcp_plugin_loaded") is False
+        ),
+        "plugin_status_unknown_runs": sum(
+            1
+            for row in dcp_rows
+            if not isinstance(row.get("dcp_plugin_loaded"), bool)
+        ),
+        "pruned_runs": sum(
+            1 for row in dcp_rows if row.get("dcp_pruned") is True
+        ),
+        "not_pruned_runs": sum(
+            1 for row in dcp_rows if row.get("dcp_pruned") is False
+        ),
+        "prune_status_unknown_runs": sum(
+            1
+            for row in dcp_rows
+            if not isinstance(row.get("dcp_pruned"), bool)
+        ),
+        "prune_tokens_est_total": sum(
+            int(row.get("dcp_prune_tokens_est") or 0) for row in dcp_rows
         ),
     }
     gate = evaluate_gate(report)
@@ -524,6 +604,20 @@ def format_table(report: Mapping[str, Any]) -> str:
                 f"{stats.get('tests_passed', 0)} {stats.get('tests_total', 0)} "
                 f"{cost_text}"
             )
+    dcp_summary = report.get("dcp_summary", {}) or {}
+    if dcp_summary.get("runs"):
+        lines.append(
+            f"dcp_evidence: plugin_loaded_runs="
+            f"{dcp_summary.get('plugin_loaded_runs', 0)}/{dcp_summary.get('runs', 0)} "
+            f"plugin_status_unknown="
+            f"{dcp_summary.get('plugin_status_unknown_runs', 0)} "
+            f"dcp_pruned_runs="
+            f"{dcp_summary.get('pruned_runs', 0)}/{dcp_summary.get('runs', 0)} "
+            f"prune_status_unknown="
+            f"{dcp_summary.get('prune_status_unknown_runs', 0)} "
+            f"dcp_prune_tokens_est_total="
+            f"{dcp_summary.get('prune_tokens_est_total', 0)}"
+        )
     comparisons = aggregate.get("comparisons", {}) or {}
     for baseline in (HARNESS_OPENCODE_PLAIN, HARNESS_OPENCODE_DCP):
         key = f"delta_vs_{baseline}"

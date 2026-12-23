@@ -202,6 +202,30 @@ def build_opencode_config(
     return result
 
 
+def build_dcp_config() -> dict[str, Any]:
+    """Return the per-workspace DCP config used for evidence logging.
+
+    ``debug=true`` makes DCP emit its initialization and pruning markers to
+    ``$XDG_CONFIG_HOME/opencode/logs/dcp/daily/*.log``.  ``autoUpdate=false``
+    prevents a benchmark run from touching network/update state.
+    """
+    return {
+        "enabled": True,
+        "debug": True,
+        "autoUpdate": False,
+    }
+
+
+def write_dcp_config(workspace: str | Path) -> Path:
+    path = Path(workspace) / ".opencode" / "dcp.jsonc"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(build_dcp_config(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
 def write_opencode_config(
     workspace: str | Path,
     config: Mapping[str, Any],
@@ -217,6 +241,8 @@ def write_opencode_config(
     path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    if harness == HARNESS_OPENCODE_DCP:
+        write_dcp_config(workspace)
     return path
 
 
@@ -288,6 +314,19 @@ def _live_process_env() -> dict[str, str]:
     return env
 
 
+def opencode_run_home(workspace: str | Path) -> Path:
+    """Return the per-run isolated home for OpenCode XDG state/cache/logs.
+
+    The path is a sibling of the run workspace (which is itself unique per
+    scenario/harness/run) so the agent never sees benchmark cache files inside
+    the repository while every harness invocation still gets a fresh
+    ``XDG_CONFIG_HOME``, ``XDG_DATA_HOME``, ``XDG_CACHE_HOME`` and
+    ``XDG_STATE_HOME``.
+    """
+    ws = Path(workspace).resolve()
+    return ws.parent / f".{ws.name}-opencode-home"
+
+
 def _opencode_command_env(
     workspace: str | Path,
     config_path: str | Path,
@@ -295,17 +334,17 @@ def _opencode_command_env(
 ) -> dict[str, str]:
     env = _live_process_env()
     env["OPENCODE_CONFIG"] = str(Path(config_path).resolve())
+    home = opencode_run_home(workspace)
+    for key, subdir in (
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_STATE_HOME", "state"),
+    ):
+        target = home / subdir
+        target.mkdir(parents=True, exist_ok=True)
+        env[key] = str(target)
     if tools_dir is not None:
-        home = Path(tools_dir).resolve() / "opencode_home"
-        for key, subdir in (
-            ("XDG_CONFIG_HOME", "config"),
-            ("XDG_DATA_HOME", "data"),
-            ("XDG_CACHE_HOME", "cache"),
-            ("XDG_STATE_HOME", "state"),
-        ):
-            target = home / subdir
-            target.mkdir(parents=True, exist_ok=True)
-            env[key] = str(target)
         node_modules = Path(tools_dir).resolve() / "node_modules"
         if node_modules.is_dir():
             existing = env.get("NODE_PATH", "")
@@ -313,6 +352,130 @@ def _opencode_command_env(
                 str(node_modules) + (os.pathsep + existing if existing else "")
             )
     return env
+
+
+_DCP_LOADED_MARKERS: tuple[str, ...] = (
+    "DCP initialized",
+    "DCP V2 initialized",
+)
+_DCP_PRUNE_MARK_RE = re.compile(
+    r"Marked\s+(\d+)\s+(?:duplicate|error)\s+tool\s+calls?\s+for\s+pruning"
+)
+_DCP_SWEEP_TOOLS_RE = re.compile(r"\btoolsSwept=(\d+)\b")
+_DCP_SWEEP_TOKENS_RE = re.compile(r"\btokensSaved=(\d+)\b")
+
+
+def dcp_log_paths(workspace: str | Path) -> list[Path]:
+    log_root = (
+        opencode_run_home(workspace)
+        / "config"
+        / "opencode"
+        / "logs"
+        / "dcp"
+    )
+    if not log_root.is_dir():
+        return []
+    return sorted(path for path in log_root.rglob("*.log") if path.is_file())
+
+
+def dcp_state_paths(workspace: str | Path) -> list[Path]:
+    state_root = (
+        opencode_run_home(workspace)
+        / "data"
+        / "opencode"
+        / "storage"
+        / "plugin"
+        / "dcp"
+    )
+    if not state_root.is_dir():
+        return []
+    return sorted(path for path in state_root.glob("*.json") if path.is_file())
+
+
+def read_dcp_evidence(workspace: str | Path) -> dict[str, Any]:
+    """Read DCP load/pruning evidence for one isolated benchmark run.
+
+    Loading is only accepted when a DCP debug log contains an initialization
+    marker emitted by the pinned plugin (``DCP initialized`` or
+    ``DCP V2 initialized``).  Pruning is reported when DCP logs show a pruning
+    strategy/compressed summary/sweep or when the persisted DCP session state
+    records pruned tokens, pruned tools or compression blocks.
+    """
+    log_files = dcp_log_paths(workspace)
+    log_text_parts: list[str] = []
+    for path in log_files:
+        try:
+            log_text_parts.append(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    log_text = "\n".join(log_text_parts)
+    loaded = any(marker in log_text for marker in _DCP_LOADED_MARKERS)
+
+    prune_sources: list[str] = []
+    prune_tokens_est = 0
+    for match in _DCP_PRUNE_MARK_RE.finditer(log_text):
+        try:
+            count = int(match.group(1))
+        except (TypeError, ValueError):
+            continue
+        if count > 0:
+            prune_sources.append("log:tool-prune-strategy")
+            break
+    if "Injected compress summary" in log_text:
+        prune_sources.append("log:compress-summary")
+    if "Sweep command completed" in log_text:
+        sweep_tools = sum(
+            int(match.group(1)) for match in _DCP_SWEEP_TOOLS_RE.finditer(log_text)
+        )
+        sweep_tokens = sum(
+            int(match.group(1)) for match in _DCP_SWEEP_TOKENS_RE.finditer(log_text)
+        )
+        if sweep_tools > 0 or sweep_tokens > 0:
+            prune_sources.append("log:sweep")
+
+    for path in dcp_state_paths(workspace):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        stats = payload.get("stats")
+        if isinstance(stats, Mapping):
+            tokens = _non_negative_int(stats.get("totalPruneTokens"))
+            prune_tokens_est += tokens
+        prune = payload.get("prune")
+        if isinstance(prune, Mapping):
+            tools = prune.get("tools")
+            if isinstance(tools, Mapping) and tools:
+                prune_sources.append("state:prune.tools")
+            messages = prune.get("messages")
+            if isinstance(messages, Mapping):
+                by_message = messages.get("byMessageId")
+                blocks = messages.get("blocksById")
+                active_blocks = messages.get("activeBlockIds")
+                if (
+                    (isinstance(by_message, Mapping) and by_message)
+                    or (isinstance(blocks, Mapping) and blocks)
+                    or (isinstance(active_blocks, (list, tuple)) and active_blocks)
+                ):
+                    prune_sources.append("state:message-blocks")
+        if prune_tokens_est > 0:
+            prune_sources.append("state:totalPruneTokens")
+
+    deduped_sources: list[str] = []
+    for source in prune_sources:
+        if source not in deduped_sources:
+            deduped_sources.append(source)
+    pruned = bool(deduped_sources)
+    return {
+        "loaded": bool(loaded),
+        "pruned": bool(pruned),
+        "prune_tokens_est": int(prune_tokens_est),
+        "log_files": [str(path) for path in log_files],
+        "state_files": [str(path) for path in dcp_state_paths(workspace)],
+        "prune_sources": deduped_sources,
+    }
 
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")

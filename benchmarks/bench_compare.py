@@ -58,6 +58,7 @@ from compare_harnesses import (  # noqa: E402
     compute_cost_fields,
     harness_metadata,
     parse_opencode_usage,
+    read_dcp_evidence,
     read_delta_usage,
     resolve_opencode_toolchain,
     run_harness,
@@ -179,6 +180,9 @@ def _base_row(
         "harness_returncode": None,
         "harness_duration_ms": 0,
         "harness_timed_out": False,
+        "dcp_plugin_loaded": None,
+        "dcp_pruned": None,
+        "dcp_prune_tokens_est": None,
         "test_duration_ms": 0,
         "tests_executed": False,
         "tests_total": 0,
@@ -230,6 +234,36 @@ def _apply_test_outcome(row: dict[str, Any], outcome: TestOutcome) -> None:
     passed = bool(getattr(outcome, "task_passed", False))
     row["task_passed"] = passed
     row["task_pass_rate"] = 1.0 if passed else 0.0
+
+
+def _apply_dcp_evidence(row: dict[str, Any], evidence: Mapping[str, Any]) -> None:
+    row["dcp_plugin_loaded"] = bool(evidence.get("loaded"))
+    row["dcp_pruned"] = bool(evidence.get("pruned"))
+    row["dcp_prune_tokens_est"] = int(
+        evidence.get("prune_tokens_est", 0) or 0
+    )
+
+
+def interleaved_harness_order(
+    harnesses: Sequence[str],
+    run_index: int,
+    *,
+    scenario_index: int = 0,
+) -> list[str]:
+    """Return a counterbalanced harness order for one benchmark run.
+
+    Every ``run_index`` executes all harnesses as one interleaved block before
+    the next ``run_index`` starts.  Rotating the starting position by
+    ``(run_index - 1 + scenario_index) % len(harnesses)`` distributes each
+    harness evenly across first/middle/last positions over the full matrix.
+    Combined with per-run cache isolation, position/order cannot give any
+    harness a warm-cache advantage.
+    """
+    items = list(harnesses)
+    if not items:
+        return []
+    offset = (int(run_index) - 1 + int(scenario_index)) % len(items)
+    return items[offset:] + items[:offset]
 
 
 def _mock_usage(
@@ -348,6 +382,7 @@ def _compose_error(
     test_outcome: TestOutcome,
     *,
     vault: LocalTokenVault,
+    extra_errors: Sequence[str] = (),
 ) -> str | None:
     errors: list[str] = []
     if outcome.error:
@@ -360,6 +395,7 @@ def _compose_error(
         if detail:
             message += f": {_tail(detail, 300)}"
         errors.append(message)
+    errors.extend(str(item) for item in extra_errors if item)
     if not test_outcome.task_passed:
         detail = _tail(test_outcome.output_tail, 300)
         message = (
@@ -392,10 +428,15 @@ def _run_live_rows(
     rows: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="delta-bench-live-") as temp_dir:
         root = Path(temp_dir)
-        for scenario in scenarios:
+        for scenario_index, scenario in enumerate(scenarios):
             spec: ScenarioSpec = get_scenario_spec(scenario)
-            for harness in harnesses:
-                for run_index in range(1, runs + 1):
+            for run_index in range(1, runs + 1):
+                # Interleave all harnesses within each run index instead of
+                # running one harness's whole cell before the next harness.
+                order = interleaved_harness_order(
+                    harnesses, run_index, scenario_index=scenario_index
+                )
+                for harness in order:
                     workspace = materialize_scenario(
                         scenario,
                         root / f"{scenario}-{harness}-run{run_index}",
@@ -432,9 +473,25 @@ def _run_live_rows(
                         usage = parse_opencode_usage(outcome.stdout, config, model_id)
                     _apply_usage(row, usage)
 
+                    extra_errors: list[str] = []
+                    if harness == HARNESS_OPENCODE_DCP:
+                        evidence = read_dcp_evidence(workspace)
+                        _apply_dcp_evidence(row, evidence)
+                        if not row["dcp_plugin_loaded"]:
+                            extra_errors.append(
+                                f"DCP plugin {DCP_PLUGIN_SPEC} did not load: "
+                                "logs do not contain 'DCP initialized' or "
+                                "'DCP V2 initialized'"
+                            )
+
                     test_outcome = test_runner(workspace, scenario=scenario)
                     _apply_test_outcome(row, test_outcome)
-                    row["error"] = _compose_error(outcome, test_outcome, vault=vault)
+                    row["error"] = _compose_error(
+                        outcome,
+                        test_outcome,
+                        vault=vault,
+                        extra_errors=extra_errors,
+                    )
                     rows.append(row)
     return rows
 
@@ -488,6 +545,39 @@ def _metadata(
         },
         "harness_catalog": {
             harness: harness_metadata(harness) for harness in HARNESS_INFO
+        },
+        "execution_order": {
+            "scheme": (
+                "scenario -> run_index -> rotated harness order "
+                "(all harnesses execute in one interleaved run block)"
+            ),
+            "rotation": "(run_index - 1 + scenario_index) % len(harnesses)",
+            "interleaved_per_run": True,
+        },
+        "cache_isolation": {
+            "workspace": "fresh temporary fixture repository per run",
+            "opencode_home": (
+                "per-run sibling .<workspace>-opencode-home supplies isolated "
+                "XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_CACHE_HOME/XDG_STATE_HOME"
+            ),
+            "shared_paths": (
+                "only pinned toolchain node_modules code is shared; user cache, "
+                "data, state, logs and session state are never shared across runs"
+            ),
+            "dcp_config": (
+                "workspace .opencode/dcp.jsonc with enabled=true, debug=true, "
+                "autoUpdate=false"
+            ),
+        },
+        "dcp_verification": {
+            "required_log_markers": ["DCP initialized", "DCP V2 initialized"],
+            "log_location": (
+                "<per-run XDG_CONFIG_HOME>/opencode/logs/dcp/daily/*.log"
+            ),
+            "pruning_detection": (
+                "DCP pruning logs or persisted session state "
+                "(stats.totalPruneTokens, prune.tools, message blocks)"
+            ),
         },
     }
     if mode == "mock":

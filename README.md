@@ -55,7 +55,7 @@ uv run delta-harness --help
 - Default model: `models.executor` (`kenari/muse-ember-1-1`). Override dengan
   `--model` atau `--config`.
 - Toolset terkunci per sesi: `read_file`, `write_file`, `replace_text`, `shell`,
-  `inspect_receipt`, `rehydrate_ref`, `read_zoom`, `patch_symbol`.
+  `inspect_receipt`, `rehydrate_ref`, `read_zoom`, `patch_symbol`, `ripgrep`.
 - Setiap pesan pengguna membuat `task_id` di `.delta_harness/ledger.db`
   (`execution_transcript` + `tasks`).
 - `--non-interactive` atau `-p/--prompt` hanya untuk query non-shell; perintah
@@ -154,6 +154,42 @@ banyak dari OpenCode polos per 30 run, serta hasil OpenCode + DCP wajib dilapork
 (`opencode_dcp_comparison`). Laporan JSON + CSV memuat `gate_valid`,
 `gate_passed`, `gate_blockers`, agregat per harness/skenario/sel, dan field biaya
 efektif `E` tiap run.
+
+Setiap run OpenCode + DCP mendapat `.opencode/dcp.jsonc` (`enabled=true`,
+`debug=true`, `autoUpdate=false`) agar log inisialisasi/pruning tersedia tanpa
+update jaringan. Run DCP dianggap gagal bila log tidak memuat penanda
+`DCP initialized` atau `DCP V2 initialized`; field baris `dcp_plugin_loaded`,
+`dcp_pruned`, dan `dcp_prune_tokens_est` (plus `dcp_summary` dan agregat) melaporkan
+bukti load serta apakah pruning terjadi dari log/session state DCP. Gate
+`gate_valid=false` bila bukti load DCP hilang atau status pruning tidak diketahui.
+
+Urutan eksekusi live diinterleave per run: `skenario -> run_index -> harness`
+dengan rotasi `(run_index - 1 + scenario_index) % 3`, sehingga semua harness
+menyelesaikan run yang sama sebelum run berikutnya. Setiap run memakai repo
+fixture baru dan home sibling `.<nama-workspace>-opencode-home` untuk
+`XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME` terisolasi;
+hanya kode toolchain pinned di `node_modules` yang dipakai bersama. Dengan begitu
+cache lokal/session/log/session state tidak terbawa antar-run, sementara rotasi
+urutan menyeimbangkan efek cache sisi provider akibat posisi eksekusi.
+
+Smoke test live Windows untuk 1 run/sel (3 skenario × 3 harness = 9 run; bukan
+Gate karena `runs_per_cell=1`, jadi exit code 1 memang diharapkan):
+
+```powershell
+$env:NINE_ROUTER_API_KEY = "<api-key-anda>"
+uv run python benchmarks/bench_compare.py --runs 1 --run-id live-smoke `
+  --output-dir benchmarks/results/smoke
+$r = Get-Content benchmarks/results/smoke/compare_live-smoke.json -Raw |
+  ConvertFrom-Json
+"rows=$($r.results.Count) mode=$($r.mode) gate_valid=$($r.gate_valid) " +
+  "dcp_loaded=$($r.dcp_summary.plugin_loaded_runs)/$($r.dcp_summary.runs)"
+$r.results | Group-Object harness, scenario |
+  ForEach-Object { "{0}: {1}" -f $_.Name, $_.Count }
+```
+
+Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
+`2.6.4` + DCP `3.2.2` pertama kali butuh npm/akses jaringan ke direktori toolchain
+(default `%TEMP%\delta_harness_bench_tools`, atau `--tools-dir`).
 
 ## Keamanan (penting)
 

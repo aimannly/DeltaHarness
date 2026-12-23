@@ -100,6 +100,15 @@ def _full_rows(
                         "harness_returncode": 0 if mode == "live" else None,
                         "harness_duration_ms": 100 + run_index,
                         "harness_timed_out": False,
+                        "dcp_plugin_loaded": (
+                            True if harness == HARNESS_OPENCODE_DCP else None
+                        ),
+                        "dcp_pruned": (
+                            False if harness == HARNESS_OPENCODE_DCP else None
+                        ),
+                        "dcp_prune_tokens_est": (
+                            0 if harness == HARNESS_OPENCODE_DCP else None
+                        ),
                         "test_duration_ms": 10,
                         "tests_executed": True,
                         "tests_total": tests_total,
@@ -259,6 +268,20 @@ def test_config_writers_isolate_paths_and_do_not_mutate_input(tmp_path: Path) ->
     assert payload["providers"]["9router"]["settings"]["apiKey"] == (
         "{env:" + API_KEY_ENV + "}"
     )
+    dcp_config_path = workspace / ".opencode" / "dcp.jsonc"
+    assert dcp_config_path.is_file()
+    dcp_config = json.loads(dcp_config_path.read_text(encoding="utf-8"))
+    assert dcp_config == harnesses_mod.build_dcp_config()
+    assert dcp_config["enabled"] is True
+    assert dcp_config["debug"] is True
+    assert dcp_config["autoUpdate"] is False
+
+    plain_workspace = tmp_path / "plain-workspace"
+    plain_workspace.mkdir()
+    harnesses_mod.write_opencode_config(
+        plain_workspace, config, EXEC_MODEL, HARNESS_OPENCODE_PLAIN
+    )
+    assert not (plain_workspace / ".opencode" / "dcp.jsonc").exists()
 
 
 def test_opencode_command_builder_pins_standalone_json_mode() -> None:
@@ -556,6 +579,185 @@ def _write_usage_db(path: Path) -> None:
         conn.close()
 
 
+def _write_dcp_log(
+    workspace: Path,
+    *,
+    loaded: bool = True,
+    pruned: bool = False,
+    prune_tokens: int = 0,
+) -> None:
+    home = harnesses_mod.opencode_run_home(workspace)
+    log_file = (
+        home
+        / "config"
+        / "opencode"
+        / "logs"
+        / "dcp"
+        / "daily"
+        / "2026-12-23.log"
+    )
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if loaded:
+        lines.append(
+            "2026-12-23T10:00:00.000Z INFO  index: DCP initialized | "
+            "strategies={...}"
+        )
+    if pruned:
+        lines.append(
+            "2026-12-23T10:00:01.000Z INFO  pipeline: "
+            "Injected compress summary | anchorMessageId=m1 summaryLength=80"
+        )
+    log_file.write_text(
+        ("\n".join(lines) + "\n") if lines else "", encoding="utf-8"
+    )
+    if pruned:
+        state_file = (
+            home
+            / "data"
+            / "opencode"
+            / "storage"
+            / "plugin"
+            / "dcp"
+            / "ses_test.json"
+        )
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            json.dumps(
+                {
+                    "stats": {
+                        "pruneTokenCounter": 0,
+                        "totalPruneTokens": int(prune_tokens),
+                    },
+                    "prune": {
+                        "tools": {},
+                        "messages": {
+                            "byMessageId": {"m1": {"activeBlockIds": [1]}},
+                            "blocksById": {"1": {"active": True}},
+                            "activeBlockIds": [1],
+                        },
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+
+def test_read_dcp_evidence_requires_init_marker_and_reports_pruning(
+    tmp_path: Path,
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    evidence = harnesses_mod.read_dcp_evidence(empty)
+    assert evidence["loaded"] is False
+    assert evidence["pruned"] is False
+    assert evidence["prune_tokens_est"] == 0
+    assert evidence["log_files"] == []
+
+    loaded_only = tmp_path / "loaded"
+    loaded_only.mkdir()
+    _write_dcp_log(loaded_only, loaded=True, pruned=False)
+    evidence = harnesses_mod.read_dcp_evidence(loaded_only)
+    assert evidence["loaded"] is True
+    assert evidence["pruned"] is False
+    assert evidence["prune_tokens_est"] == 0
+    assert len(evidence["log_files"]) == 1
+
+    pruned = tmp_path / "pruned"
+    pruned.mkdir()
+    _write_dcp_log(pruned, loaded=True, pruned=True, prune_tokens=777)
+    evidence = harnesses_mod.read_dcp_evidence(pruned)
+    assert evidence["loaded"] is True
+    assert evidence["pruned"] is True
+    assert evidence["prune_tokens_est"] == 777
+    assert "log:compress-summary" in evidence["prune_sources"]
+    assert "state:message-blocks" in evidence["prune_sources"]
+    assert "state:totalPruneTokens" in evidence["prune_sources"]
+    assert len(evidence["state_files"]) == 1
+
+    strategy = tmp_path / "strategy"
+    strategy.mkdir()
+    log_file = (
+        harnesses_mod.opencode_run_home(strategy)
+        / "config"
+        / "opencode"
+        / "logs"
+        / "dcp"
+        / "daily"
+        / "2026-12-23.log"
+    )
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(
+        "2026-12-23T10:00:00Z INFO index: DCP V2 initialized\n"
+        "2026-12-23T10:00:01Z DEBUG prune: "
+        "Marked 2 duplicate tool calls for pruning\n",
+        encoding="utf-8",
+    )
+    evidence = harnesses_mod.read_dcp_evidence(strategy)
+    assert evidence["loaded"] is True
+    assert evidence["pruned"] is True
+    assert "log:tool-prune-strategy" in evidence["prune_sources"]
+
+    sweep = tmp_path / "sweep"
+    sweep.mkdir()
+    sweep_log = (
+        harnesses_mod.opencode_run_home(sweep)
+        / "config"
+        / "opencode"
+        / "logs"
+        / "dcp"
+        / "daily"
+        / "2026-12-23.log"
+    )
+    sweep_log.parent.mkdir(parents=True, exist_ok=True)
+    sweep_log.write_text(
+        "2026-12-23T10:00:00Z INFO index: DCP initialized\n"
+        "2026-12-23T10:00:01Z INFO sweep: Sweep command completed | "
+        "toolsSwept=3 tokensSaved=450\n",
+        encoding="utf-8",
+    )
+    evidence = harnesses_mod.read_dcp_evidence(sweep)
+    assert evidence["loaded"] is True
+    assert evidence["pruned"] is True
+    assert "log:sweep" in evidence["prune_sources"]
+
+
+def test_opencode_command_env_isolates_xdg_home_per_run(tmp_path: Path) -> None:
+    config = _config()
+    envs: list[dict[str, str]] = []
+    homes: list[Path] = []
+    for name in ("workspace-one", "workspace-two"):
+        workspace = tmp_path / name
+        workspace.mkdir()
+        config_path = harnesses_mod.write_opencode_config(
+            workspace, config, EXEC_MODEL, HARNESS_OPENCODE_DCP
+        )
+        envs.append(
+            harnesses_mod._opencode_command_env(
+                workspace, config_path, tmp_path / "tools"
+            )
+        )
+        homes.append(harnesses_mod.opencode_run_home(workspace))
+    assert homes[0] != homes[1]
+    for env, home in zip(envs, homes, strict=True):
+        for xdg, subdir in (
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_STATE_HOME", "state"),
+        ):
+            assert Path(env[xdg]) == (home / subdir).resolve()
+            assert Path(env[xdg]).is_dir()
+    for xdg in (
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+    ):
+        assert envs[0][xdg] != envs[1][xdg]
+
+
 def test_read_delta_usage_aggregates_sqlite_rows(tmp_path: Path) -> None:
     config = _config()
     missing = harnesses_mod.read_delta_usage(
@@ -694,20 +896,40 @@ def test_run_harness_opencode_plain_and_dcp_commands(
         assert env["OPENCODE_CONFIG"] == str(
             (Path(item["cwd"]) / "opencode.json").resolve()
         )
-        for xdg in (
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_CACHE_HOME",
-            "XDG_STATE_HOME",
+        expected_home = harnesses_mod.opencode_run_home(Path(item["cwd"]))
+        for xdg, subdir in (
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_STATE_HOME", "state"),
         ):
-            assert str((tools_dir / "opencode_home").resolve()) in env[xdg]
+            assert Path(env[xdg]) == (expected_home / subdir).resolve()
+            assert "opencode_home" not in str(Path(env[xdg])).lower()
         payload = json.loads(
             (Path(item["cwd"]) / "opencode.json").read_text(encoding="utf-8")
         )
         if expect_plugin:
             assert payload["plugins"] == [str(plugin_dir.resolve())]
+            dcp_config = json.loads(
+                (Path(item["cwd"]) / ".opencode" / "dcp.jsonc").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert dcp_config == {
+                "enabled": True,
+                "debug": True,
+                "autoUpdate": False,
+            }
         else:
             assert "plugins" not in payload
+
+    plain_home = Path(
+        captured[0]["env"]["XDG_CONFIG_HOME"]
+    ).parent
+    dcp_home = Path(captured[1]["env"]["XDG_CONFIG_HOME"]).parent
+    assert plain_home != dcp_home
+    assert plain_home.name.endswith("-opencode-home")
+    assert dcp_home.name.endswith("-opencode-home")
 
 
 def test_run_harness_timeout_returns_structured_outcome(
@@ -792,6 +1014,22 @@ def test_mock_mode_runs_full_90_matrix_offline_and_is_never_gate(
     assert all(row["usage_status"] == "mock_synthetic" for row in rows)
     assert all(row["effective_cost_verified"] is not None for row in rows)
     assert all(row["error"] is None for row in rows)
+    assert all(row["dcp_plugin_loaded"] is None for row in rows)
+    assert all(row["dcp_pruned"] is None for row in rows)
+    assert report["dcp_summary"] == {
+        "runs": 30,
+        "plugin_loaded_runs": 0,
+        "plugin_not_loaded_runs": 0,
+        "plugin_status_unknown_runs": 30,
+        "pruned_runs": 0,
+        "not_pruned_runs": 0,
+        "prune_status_unknown_runs": 30,
+        "prune_tokens_est_total": 0,
+    }
+    table = report_mod.format_table(report)
+    assert "dcp_evidence: plugin_loaded_runs=0/30" in table
+    assert "plugin_status_unknown=30" in table
+    assert "prune_status_unknown=30" in table
     aggregate = report["aggregate"]
     assert aggregate["runs"] == 90
     assert aggregate["runs_executed"] == 0
@@ -877,6 +1115,8 @@ def test_live_run_orchestrates_isolated_workspaces_and_usage(
         else:
             assert opencode_toolchain is not None
             assert Path(tools_dir).is_dir()
+            if harness == HARNESS_OPENCODE_DCP:
+                _write_dcp_log(ws, loaded=True, pruned=False)
             stdout = json.dumps(
                 {
                     "type": "step_finish",
@@ -955,6 +1195,171 @@ def test_live_run_orchestrates_isolated_workspaces_and_usage(
         assert row["cached_tokens"] == 200
         assert row["output_tokens"] == 50
         assert row["effective_cost_verified"] is not None
+        assert row["error"] is None
+    assert rows[HARNESS_OPENCODE_DCP]["dcp_plugin_loaded"] is True
+    assert rows[HARNESS_OPENCODE_DCP]["dcp_pruned"] is False
+    assert rows[HARNESS_OPENCODE_PLAIN]["dcp_plugin_loaded"] is None
+    assert rows[HARNESS_DELTA]["dcp_pruned"] is None
+
+
+def test_live_run_interleaves_harnesses_per_run_and_isolates_homes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+    calls: list[str] = []
+    workspaces: list[Path] = []
+    homes: list[Path] = []
+
+    def fake_harness_runner(harness, workspace, prompt, **kwargs):
+        ws = Path(workspace)
+        calls.append(harness)
+        workspaces.append(ws)
+        homes.append(harnesses_mod.opencode_run_home(ws))
+        if harness == HARNESS_DELTA:
+            _write_usage_db(ws / ".delta_harness" / "global_usage.db")
+            stdout = ""
+        else:
+            if harness == HARNESS_OPENCODE_DCP:
+                _write_dcp_log(ws, loaded=True, pruned=True, prune_tokens=555)
+            stdout = json.dumps(
+                {
+                    "type": "step_finish",
+                    "part": {
+                        "type": "step_finish",
+                        "tokens": {
+                            "input": 3000,
+                            "output": 50,
+                            "cache": {"read": 200, "write": 0},
+                        },
+                    },
+                }
+            )
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=0,
+            timed_out=False,
+            duration_ms=15,
+            stdout=stdout,
+            stderr="",
+        )
+
+    def fake_toolchain_resolver(tools_dir, *, opencode_bin=None, npm_bin=None):
+        plugin_dir = (
+            Path(tools_dir) / "node_modules" / "@tarquinen" / "opencode-dcp"
+        )
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        return harnesses_mod.OpencodeToolchain(
+            binary=Path(tools_dir) / "opencode.exe",
+            version=OPENCODE_VERSION,
+            plugin_version=DCP_PLUGIN_VERSION,
+            plugin_dir=plugin_dir,
+        )
+
+    report = bench.run_benchmark(
+        mock=False,
+        runs=2,
+        scenarios=["A"],
+        run_id="live-interleave",
+        timeout_sec=30.0,
+        tools_dir=tmp_path / "tools",
+        harness_runner=fake_harness_runner,
+        test_runner=lambda workspace, *, scenario=None, **kwargs: _fake_test_outcome(
+            scenario
+        ),
+        toolchain_resolver=fake_toolchain_resolver,
+    )
+    assert calls == [
+        HARNESS_DELTA,
+        HARNESS_OPENCODE_PLAIN,
+        HARNESS_OPENCODE_DCP,
+        HARNESS_OPENCODE_PLAIN,
+        HARNESS_OPENCODE_DCP,
+        HARNESS_DELTA,
+    ]
+    assert len(set(workspaces)) == 6
+    assert len(set(homes)) == 6
+    assert [row["harness"] for row in report["results"]] == calls
+    assert [row["run_index"] for row in report["results"]] == [1, 1, 1, 2, 2, 2]
+    assert [
+        row["dcp_plugin_loaded"]
+        for row in report["results"]
+        if row["harness"] == HARNESS_OPENCODE_DCP
+    ] == [True, True]
+    assert [
+        row["dcp_pruned"]
+        for row in report["results"]
+        if row["harness"] == HARNESS_OPENCODE_DCP
+    ] == [True, True]
+    summary = report["dcp_summary"]
+    assert summary["plugin_loaded_runs"] == 2
+    assert summary["pruned_runs"] == 2
+    assert summary["prune_tokens_est_total"] == 1110
+    assert "dcp_evidence: plugin_loaded_runs=2/2" in report_mod.format_table(report)
+
+
+def test_live_dcp_run_without_load_evidence_fails_and_invalidates_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+
+    def fake_harness_runner(harness, workspace, prompt, **kwargs):
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=0,
+            timed_out=False,
+            duration_ms=10,
+            stdout=json.dumps(
+                {
+                    "type": "step_finish",
+                    "part": {
+                        "type": "step_finish",
+                        "tokens": {
+                            "input": 3000,
+                            "output": 50,
+                            "cache": {"read": 200, "write": 0},
+                        },
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    def fake_toolchain_resolver(tools_dir, *, opencode_bin=None, npm_bin=None):
+        plugin_dir = (
+            Path(tools_dir) / "node_modules" / "@tarquinen" / "opencode-dcp"
+        )
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        return harnesses_mod.OpencodeToolchain(
+            binary=Path(tools_dir) / "opencode.exe",
+            version=OPENCODE_VERSION,
+            plugin_version=DCP_PLUGIN_VERSION,
+            plugin_dir=plugin_dir,
+        )
+
+    report = bench.run_benchmark(
+        mock=False,
+        runs=1,
+        scenarios=["C"],
+        harnesses=[HARNESS_OPENCODE_DCP],
+        run_id="live-no-dcp-log",
+        tools_dir=tmp_path / "tools",
+        harness_runner=fake_harness_runner,
+        test_runner=lambda workspace, *, scenario=None, **kwargs: _fake_test_outcome(
+            scenario
+        ),
+        toolchain_resolver=fake_toolchain_resolver,
+    )
+    row = report["results"][0]
+    assert row["dcp_plugin_loaded"] is False
+    assert row["dcp_pruned"] is False
+    assert row["dcp_prune_tokens_est"] == 0
+    assert "did not load" in (row["error"] or "")
+    assert report["gate_valid"] is False
+    assert any(
+        "DCP plugin load was not proven by logs" in item
+        for item in report["gate_blockers"]
+    )
+    assert report["dcp_summary"]["plugin_not_loaded_runs"] == 1
 
 
 def test_live_run_requires_api_key_and_reports_missing_precondition(
@@ -1048,13 +1453,74 @@ def test_gate_valid_full_live_matrix_with_real_semantics() -> None:
     assert dcp["opencode_plain_pass_rate"] == pytest.approx(1.0)
     assert dcp["opencode_dcp_pass_rate"] == pytest.approx(1.0)
     assert dcp["opencode_dcp_failures"] == 0
+    assert dcp["dcp_plugin_loaded_runs"] == 30
+    assert dcp["dcp_pruned_runs"] == 0
+    assert dcp["dcp_prune_tokens_est_total"] == 0
     assert dcp["scenario_C_cost_reduction_vs_plain"]["verified"] > 0.0
     assert dcp["scenario_C_cost_reduction_vs_dcp"]["verified"] > 0.0
+    assert report["dcp_summary"] == {
+        "runs": 30,
+        "plugin_loaded_runs": 30,
+        "plugin_not_loaded_runs": 0,
+        "plugin_status_unknown_runs": 0,
+        "pruned_runs": 0,
+        "not_pruned_runs": 30,
+        "prune_status_unknown_runs": 0,
+        "prune_tokens_est_total": 0,
+    }
+    assert report["aggregate"]["by_harness"][HARNESS_OPENCODE_DCP][
+        "dcp_plugin_loaded_runs"
+    ] == 30
+    assert report["spec"]["dcp_load_verification"] == "logs_must_show_initialized"
+    assert report["spec"]["execution_order"] == "interleaved_per_run_rotated"
+    assert report["spec"]["cache_isolation"] == "per_run_workspace_and_xdg_home"
+    assert "dcp_evidence: plugin_loaded_runs=30/30" in report_mod.format_table(
+        report
+    )
     comparisons = report["aggregate"]["comparisons"]
     assert comparisons["delta_vs_opencode_plain"]["pass_rate_delta"] == 0.0
     assert comparisons["delta_vs_opencode_dcp"]["scenario_C_cost_reduction"][
         "verified"
     ] > 0.0
+
+
+def test_gate_rejects_dcp_rows_without_load_or_prune_evidence() -> None:
+    config = _config()
+    unloaded_rows = _full_rows(config, runs=10)
+    unloaded_row = next(
+        row
+        for row in unloaded_rows
+        if row["harness"] == HARNESS_OPENCODE_DCP
+        and row["scenario"] == "A"
+        and row["run_index"] == 1
+    )
+    unloaded_row["dcp_plugin_loaded"] = False
+    unloaded_report = _build_matrix_report(config, unloaded_rows, runs=10)
+    assert unloaded_report["gate_valid"] is False
+    assert unloaded_report["gate_status"] == "invalid"
+    assert unloaded_report["gate"]["gate_valid"] is False
+    assert any(
+        "DCP plugin load was not proven by logs for: A#1" in item
+        for item in unloaded_report["gate_blockers"]
+    )
+
+    unknown_rows = _full_rows(config, runs=10)
+    unknown_row = next(
+        row
+        for row in unknown_rows
+        if row["harness"] == HARNESS_OPENCODE_DCP
+        and row["scenario"] == "B"
+        and row["run_index"] == 2
+    )
+    unknown_row["dcp_pruned"] = None
+    unknown_report = _build_matrix_report(config, unknown_rows, runs=10)
+    assert unknown_report["gate_valid"] is False
+    assert unknown_report["gate_status"] == "invalid"
+    assert any(
+        "DCP pruning status is missing for: B#2" in item
+        for item in unknown_report["gate_blockers"]
+    )
+    assert unknown_report["dcp_summary"]["prune_status_unknown_runs"] == 1
 
 
 def test_gate_failure_when_cost_reduction_below_threshold() -> None:
