@@ -1,0 +1,1275 @@
+"""DeltaHarness CLI/TUI: single-lane loop, token meter, status (FR-15)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+
+from delta_harness import __version__
+from delta_harness.compiler import jit_rules, repo_map
+from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
+from delta_harness.config import find_config, load_config
+from delta_harness.guard import (
+    BudgetGuard,
+    GuardViolation,
+    RepeatedErrorLoop,
+    normalize_error,
+)
+from delta_harness.ledger import capsule, db, epoch
+from delta_harness.router import (
+    API_KEY_ENV,
+    NineRouterClient,
+    RouterError,
+    RouterHTTPError,
+    api_key_issue,
+    resolve_model_binding,
+)
+from delta_harness.tools import (
+    LOCKED_TOOL_NAMES,
+    FileRefNotFound,
+    ToolError,
+    inspect_receipt,
+    patch_symbol,
+    read_file,
+    read_zoom,
+    rehydrate_ref,
+    replace_text,
+    shell,
+    tool_schemas,
+    write_file,
+)
+from delta_harness.tools.path_guard import PathGuard
+from delta_harness.tools.receipts import ReceiptNotFound
+
+app = typer.Typer(
+    name="delta-harness",
+    help="DeltaHarness v0.1 - token-saving single-lane coding harness.",
+    add_completion=False,
+    no_args_is_help=False,
+)
+
+SYSTEM_PROMPT = (
+    "You are DeltaHarness in single-lane executor mode. Use the provided tools "
+    "(read_file, write_file, replace_text, shell, inspect_receipt, rehydrate_ref, "
+    "read_zoom, patch_symbol) carefully. Prefer read_zoom (L0/L1/L2) to inspect "
+    "large source files and patch_symbol for symbol-scoped edits. Large tool "
+    "outputs arrive as RCPT-XX pointers; call inspect_receipt or rehydrate_ref "
+    "when you need more detail. Shell commands and protected files require "
+    "manual user confirmation. Never repeat the same failing action three times."
+)
+
+
+@dataclass
+class MeterState:
+    config: Mapping[str, Any]
+    guard: BudgetGuard
+    active_model_id: str
+    context_limit: int
+    output_limit: int
+    session_cost_idr: float = 0.0
+    cost_unknown: bool = False
+    total_input: int = 0
+    total_cached: int = 0
+    total_output: int = 0
+    last_usage_status: str = "unknown"
+    _last_usage: Any = field(default=None, repr=False)
+
+    def pricing_for(self) -> Mapping[str, Any] | None:
+        models = self.config.get("models", {}) or {}
+        for role in ("executor", "planner"):
+            cfg = models.get(role)
+            if isinstance(cfg, Mapping) and cfg.get("id") == self.active_model_id:
+                if cfg.get("price_miss_per_1m") is not None:
+                    return cfg
+        return None
+
+    def estimate_cost_idr(self, usage: Any) -> float | None:
+        pricing = self.pricing_for()
+        if pricing is None:
+            return None
+        status = getattr(usage, "usage_status", "unknown")
+        if status in ("unknown", "failed"):
+            return None
+        input_tokens = getattr(usage, "input_tokens", None)
+        output_tokens = getattr(usage, "output_tokens", None)
+        if input_tokens is None or output_tokens is None:
+            return None
+        cached = int(getattr(usage, "cached_tokens", 0) or 0)
+        cache_write = int(getattr(usage, "cache_write_tokens", 0) or 0)
+        t_miss = max(0, int(input_tokens) - cached - cache_write)
+        price_miss = float(pricing.get("price_miss_per_1m", 0))
+        price_hit = float(pricing.get("price_hit_per_1m", 0))
+        price_write = float(pricing.get("price_write_per_1m", 0))
+        price_out = float(pricing.get("price_out_per_1m", 0))
+        return (
+            t_miss * price_miss
+            + cached * price_hit
+            + cache_write * price_write
+            + int(output_tokens) * price_out
+        ) / 1_000_000.0
+
+    def update(self, result: Any, *, estimate_tokens: int = 0) -> None:
+        usage = result.usage
+        self._last_usage = usage
+        status = str(getattr(usage, "usage_status", "unknown"))
+        self.last_usage_status = status
+        if status in ("unknown", "failed"):
+            self.cost_unknown = True
+        else:
+            cost = self.estimate_cost_idr(usage)
+            if cost is None:
+                self.cost_unknown = True
+            else:
+                self.session_cost_idr += cost
+        if status == "exact" and usage.input_tokens is not None:
+            self.total_input += int(usage.input_tokens)
+            self.total_cached += int(usage.cached_tokens or 0)
+            self.total_output += int(usage.output_tokens or 0)
+        self.guard.add_usage(usage, estimate_tokens=estimate_tokens)
+
+    def lines(self, usage: Any | None = None) -> list[str]:
+        if usage is None:
+            usage = self._last_usage
+        input_tokens = getattr(usage, "input_tokens", None) if usage is not None else None
+        cached = getattr(usage, "cached_tokens", None) if usage is not None else None
+        output_tokens = getattr(usage, "output_tokens", None) if usage is not None else None
+        if input_tokens is None:
+            context_line = f"Konteks: tidak diketahui / {self.context_limit} token"
+        else:
+            context_line = f"Konteks: {int(input_tokens)} / {self.context_limit} token"
+        if input_tokens and cached is not None:
+            ratio = f"{100.0 * int(cached) / int(input_tokens):.1f}%"
+        else:
+            ratio = "tidak diketahui"
+        budget_value = self.guard.task_budget_used
+        budget_text = (
+            f"{int(budget_value)}"
+            if float(budget_value).is_integer()
+            else f"{budget_value:.2f}"
+        )
+        lines = [
+            context_line,
+            f"Cache hit: {ratio}",
+            f"Turn: {self.guard.turns_used} / {self.guard.max_turns_per_task}",
+            f"Budget tugas: {budget_text} / {self.guard.max_tokens_per_task} token",
+        ]
+        if output_tokens is not None:
+            lines.append(
+                f"Output: {int(output_tokens)} token | status: {self.last_usage_status}"
+            )
+        else:
+            lines.append(f"Output: tidak diketahui | status: {self.last_usage_status}")
+        if self.cost_unknown:
+            lines.append("Biaya sesi (estimasi): tidak diketahui")
+        else:
+            models_cfg = self.config.get("models", {}) or {}
+            currency = (
+                (models_cfg.get("executor") or {}).get("currency", "IDR")
+                if isinstance(models_cfg.get("executor"), Mapping)
+                else "IDR"
+            )
+            prefix = "Rp" if currency == "IDR" else str(currency)
+            lines.append(
+                f"Biaya sesi (estimasi, {currency}): {prefix} {self.session_cost_idr:,.2f}"
+            )
+        return lines
+
+    def render(self, console: Console, usage: Any | None = None) -> None:
+        if usage is not None:
+            self._last_usage = usage
+        body = "\n".join(self.lines(usage))
+        console.print(Panel(body, title="Meter Token", expand=False))
+
+
+def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    """Compatibility wrapper around the canonical capsule estimator."""
+    return capsule.estimate_messages_tokens(messages)
+
+
+def tool_error_json(
+    code: str, message: str, *, tool: str | None = None
+) -> str:
+    payload: dict[str, Any] = {"ok": False, "error": code, "message": message}
+    if tool:
+        payload["tool"] = tool
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def non_interactive_confirm(prompt: str) -> bool:
+    """Show the full confirmation request but always deny without a human."""
+    try:
+        print(prompt, flush=True)
+    except OSError:
+        pass
+    return False
+
+
+def _arg_str(
+    arguments: Mapping[str, Any], key: str, *, required: bool = True
+) -> str | None:
+    value = arguments.get(key)
+    if value is None:
+        if required:
+            raise ToolError(f"missing required argument: {key}", code="invalid_arguments")
+        return None
+    if not isinstance(value, str):
+        raise ToolError(
+            f"argument {key!r} must be a string", code="invalid_arguments"
+        )
+    if required and not value:
+        raise ToolError(
+            f"argument {key!r} must not be empty", code="invalid_arguments"
+        )
+    return value
+
+
+def _arg_int(
+    arguments: Mapping[str, Any],
+    key: str,
+    *,
+    default: int | None = None,
+    minimum: int = 1,
+) -> int | None:
+    value = arguments.get(key, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ToolError(
+            f"argument {key!r} must be an integer", code="invalid_arguments"
+        )
+    if value < minimum:
+        raise ToolError(
+            f"argument {key!r} must be >= {minimum}", code="invalid_arguments"
+        )
+    return value
+
+
+def execute_tool_call(
+    name: str,
+    arguments: Mapping[str, Any],
+    *,
+    path_guard: PathGuard,
+    vault: LocalTokenVault,
+    conn: sqlite3.Connection,
+    session_id: str,
+    config: Mapping[str, Any],
+    workspace: str | os.PathLike[str],
+    confirm_fn: Callable[[str], bool] | None,
+    epoch_number: int = 1,
+    lane: str = "executor",
+) -> str:
+    """Dispatch one locked tool call; raises ToolError on failure."""
+    if name not in LOCKED_TOOL_NAMES:
+        raise ToolError(f"unknown or unlocked tool: {name}", code="unknown_tool")
+    if name == "read_file":
+        path = _arg_str(arguments, "path")
+        assert path is not None
+        start_line = _arg_int(arguments, "start_line")
+        end_line = _arg_int(arguments, "end_line")
+        return read_file(
+            path,
+            start_line,
+            end_line,
+            guard=path_guard,
+            vault=vault,
+            conn=conn,
+            session_id=session_id,
+            config=config,
+            workspace=workspace,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "write_file":
+        path = _arg_str(arguments, "path")
+        content = _arg_str(arguments, "content", required=False)
+        if content is None:
+            if "content" not in arguments or arguments.get("content") is None:
+                raise ToolError(
+                    "missing required argument: content", code="invalid_arguments"
+                )
+        return write_file(
+            path or "",
+            content or "",
+            guard=path_guard,
+            vault=vault,
+            config=config,
+            workspace=workspace,
+            confirm_fn=confirm_fn,
+            conn=conn,
+            session_id=session_id,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "replace_text":
+        path = _arg_str(arguments, "path")
+        old_text = _arg_str(arguments, "old_text", required=False)
+        new_text = _arg_str(arguments, "new_text", required=False)
+        if old_text is None or new_text is None:
+            raise ToolError(
+                "replace_text requires old_text and new_text strings",
+                code="invalid_arguments",
+            )
+        return replace_text(
+            path or "",
+            old_text,
+            new_text,
+            guard=path_guard,
+            vault=vault,
+            config=config,
+            workspace=workspace,
+            confirm_fn=confirm_fn,
+            conn=conn,
+            session_id=session_id,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "shell":
+        command = _arg_str(arguments, "command")
+        assert command is not None
+        timeout_sec = _arg_int(arguments, "timeout_sec", default=60) or 60
+        return shell(
+            command,
+            timeout_sec,
+            vault=vault,
+            conn=conn,
+            session_id=session_id,
+            config=config,
+            workspace=workspace,
+            confirm_fn=confirm_fn,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "inspect_receipt":
+        receipt_id = _arg_str(arguments, "receipt_id")
+        assert receipt_id is not None
+        grep = _arg_str(arguments, "grep", required=False) or None
+        lines = _arg_int(arguments, "lines", default=30) or 30
+        try:
+            return str(
+                inspect_receipt(
+                    conn,
+                    receipt_id,
+                    vault=vault,
+                    grep=grep,
+                    lines=lines,
+                    session_id=session_id,
+                    config=config,
+                )
+            )
+        except ReceiptNotFound as exc:
+            raise ToolError(str(exc), code="receipt_not_found") from exc
+    if name == "rehydrate_ref":
+        file_id = _arg_str(arguments, "file_id")
+        line_range = _arg_str(arguments, "line_range", required=False)
+        try:
+            return str(
+                rehydrate_ref(
+                    conn,
+                    file_id or "",
+                    line_range,
+                    vault=vault,
+                    session_id=session_id,
+                    lane=lane,
+                    config=config,
+                )
+            )
+        except FileRefNotFound as exc:
+            raise ToolError(str(exc), code="file_ref_not_found") from exc
+        except ValueError as exc:
+            raise ToolError(str(exc), code="invalid_range") from exc
+    if name == "read_zoom":
+        path = _arg_str(arguments, "path")
+        assert path is not None
+        raw_level = arguments.get("level", "L0")
+        if isinstance(raw_level, bool) or not isinstance(raw_level, (str, int)):
+            raise ToolError(
+                "argument 'level' must be one of L0, L1, L2, L3",
+                code="invalid_arguments",
+            )
+        symbol = _arg_str(arguments, "symbol", required=False)
+        return read_zoom(
+            path,
+            raw_level,
+            symbol,
+            guard=path_guard,
+            vault=vault,
+            conn=conn,
+            session_id=session_id,
+            config=config,
+            workspace=workspace,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "patch_symbol":
+        path = _arg_str(arguments, "path")
+        symbol_name = _arg_str(arguments, "symbol_name")
+        new_code_or_diff = _arg_str(arguments, "new_code_or_diff")
+        assert path is not None
+        assert symbol_name is not None
+        assert new_code_or_diff is not None
+        return patch_symbol(
+            path,
+            symbol_name,
+            new_code_or_diff,
+            guard=path_guard,
+            vault=vault,
+            config=config,
+            workspace=workspace,
+            confirm_fn=confirm_fn,
+            conn=conn,
+            session_id=session_id,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    raise ToolError(f"unknown or unlocked tool: {name}", code="unknown_tool")
+
+
+class HarnessSession:
+    """Single-lane executor session with locked tools, ledger and meter."""
+
+    def __init__(
+        self,
+        *,
+        config: Mapping[str, Any],
+        config_path: Path | None = None,
+        workspace: str | os.PathLike[str] | None = None,
+        model_override: str | None = None,
+        client: Any | None = None,
+        vault: LocalTokenVault | None = None,
+        console: Console | None = None,
+        confirm_fn: Callable[[str], bool] | None = None,
+        interactive: bool = True,
+        session_id: str | None = None,
+        ledger_path: str | os.PathLike[str] | None = None,
+        usage_db_path: str | os.PathLike[str] | None = None,
+        project_hash: str = "project",
+    ) -> None:
+        self.config = config
+        self.config_path = Path(config_path).resolve() if config_path else None
+        if workspace is not None:
+            self.workspace = Path(workspace).resolve()
+        elif self.config_path is not None:
+            self.workspace = self.config_path.parent
+        else:
+            self.workspace = Path.cwd()
+        self.model_override = model_override
+        self.interactive = interactive
+        self.console = console or Console()
+        if confirm_fn is not None:
+            self.confirm_fn: Callable[[str], bool] | None = confirm_fn
+        elif interactive:
+            self.confirm_fn = None  # tools use default_confirm (manual stdin)
+        else:
+            self.confirm_fn = non_interactive_confirm
+        self.vault = (
+            vault
+            if vault is not None
+            else LocalTokenVault(repo_root=self.workspace)
+        )
+        self.session_id = session_id or f"S-{uuid.uuid4().hex[:12]}"
+        self.project_hash = project_hash
+        self.lane = "executor"
+        self.system_prompt = SYSTEM_PROMPT
+
+        models_cfg = self.config.get("models", {}) or {}
+        role = str(models_cfg.get("default_single_lane_role", "executor") or "executor")
+        if role not in ("executor", "planner"):
+            role = "executor"
+        self.active_role = role
+        self.binding = resolve_model_binding(
+            self.config, self.active_role, model_override=model_override
+        )
+        self.active_model_id = self.binding.model_id
+
+        ledger_cfg = self.config.get("ledger", {}) or {}
+        self.safety_margin_tokens = int(
+            ledger_cfg.get("safety_margin_tokens", epoch.SAFETY_MARGIN_TOKENS)
+        )
+        raw_ledger: Any = (
+            ledger_path
+            if ledger_path is not None
+            else ledger_cfg.get("db_path", ".delta_harness/ledger.db")
+        )
+        self.ledger_path = Path(raw_ledger)
+        if not self.ledger_path.is_absolute():
+            self.ledger_path = self.workspace / self.ledger_path
+
+        runtime_cfg = self.config.get("runtime", {}) or {}
+        raw_usage: Any = (
+            usage_db_path
+            if usage_db_path is not None
+            else runtime_cfg.get("global_usage_db")
+        )
+        self.usage_db_path: Path | None = None
+        if raw_usage:
+            self.usage_db_path = Path(raw_usage)
+            if not self.usage_db_path.is_absolute():
+                self.usage_db_path = self.workspace / self.usage_db_path
+
+        db.init_ledger_db(self.ledger_path)
+        self.conn = db.connect(self.ledger_path)
+        if self.usage_db_path is not None:
+            db.init_global_usage_db(self.usage_db_path)
+
+        all_schemas = tool_schemas()
+        locked = set(LOCKED_TOOL_NAMES)
+        self.tool_schemas = [
+            schema
+            for schema in all_schemas
+            if schema.get("function", {}).get("name") in locked
+        ]
+        names = tuple(
+            str(schema["function"]["name"]) for schema in self.tool_schemas
+        )
+        if names != LOCKED_TOOL_NAMES:
+            raise RuntimeError("locked toolset mismatch")
+        self.locked_tool_names = names
+        self.toolset_digest = self.vault.internal_hash(
+            json.dumps(list(names), sort_keys=True)
+        )
+        self.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
+            __version__,
+            self.active_model_id,
+            self.system_prompt,
+            self.toolset_digest,
+        )
+        db.insert_session(
+            self.conn,
+            session_id=self.session_id,
+            pinned_prefix_hash=self.pinned_prefix_hash,
+            active_mode="coding",
+            status="active",
+        )
+        self.conn.commit()
+        # Never reuse a [SEC_XX] placeholder that already exists anywhere in
+        # the ledger SQLite (including other sessions in the same DB).
+        self.vault.seed_from_ledger(self.conn)
+
+        self.path_guard = PathGuard(self.workspace, config=self.config)
+        self.jit_store = jit_rules.JitRuleStore.from_workspace(
+            self.workspace, self.config
+        )
+        self.repo_map_l0 = repo_map.build_repo_map_l0(
+            self.workspace, config=self.config, vault=self.vault
+        )
+        checkpoint_segment = jit_rules.load_checkpoint_segment(
+            self.workspace, self.config
+        )
+        rendered_checkpoint = checkpoint_segment.render()
+        checkpoint_handoff: ScrubbedText | None = None
+        if rendered_checkpoint.strip():
+            checkpoint_origin = self.workspace / checkpoint_segment.source
+            checkpoint_handoff = self.vault.scrub(
+                jit_rules.CHECKPOINT_SNAPSHOT_MARKER + rendered_checkpoint,
+                origin_path=checkpoint_origin,
+            )
+        if self.repo_map_l0.strip() or checkpoint_handoff is not None:
+            db.insert_epoch_snapshot(
+                self.conn,
+                session_id=self.session_id,
+                lane=self.lane,
+                epoch_number=1,
+                mode_at_epoch="coding",
+                pinned_prefix_hash=self.pinned_prefix_hash,
+                repo_map_l0=(
+                    self.vault.scrub(self.repo_map_l0)
+                    if self.repo_map_l0.strip()
+                    else None
+                ),
+                handoff_summary=checkpoint_handoff,
+                flush_reason="init",
+            )
+            self.conn.commit()
+        self.guard = BudgetGuard(self.config, usage_db_path=self.usage_db_path)
+        self.meter = MeterState(
+            config=self.config,
+            guard=self.guard,
+            active_model_id=self.active_model_id,
+            context_limit=self.binding.context_limit,
+            output_limit=self.binding.output_limit,
+        )
+        self._owns_client = client is None
+        self.client: Any = (
+            client
+            if client is not None
+            else NineRouterClient(
+                self.config,
+                usage_db_path=self.usage_db_path,
+                vault=self.vault,
+                session_id=self.session_id,
+                project_hash=self.project_hash,
+            )
+        )
+        self.messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.vault.scrub(SYSTEM_PROMPT).text}
+        ]
+        self.task_id: str | None = None
+        self._turn_counter = 0
+        self.total_turns = 0
+        self._closed = False
+
+    # --- Transcript / task helpers ----------------------------------------
+
+    def _current_epoch(self) -> int:
+        return epoch.get_current_epoch(self.conn, self.session_id, self.lane)
+
+    def _record(
+        self,
+        *,
+        role: str,
+        content: ScrubbedText,
+        tool_calls_json: ScrubbedText | None = None,
+        tool_call_id: str | None = None,
+        task_id: str | None = None,
+        token_estimate: int = 0,
+    ) -> int:
+        self._turn_counter += 1
+        db.insert_execution_transcript(
+            self.conn,
+            session_id=self.session_id,
+            epoch_number=self._current_epoch(),
+            turn_index=self._turn_counter,
+            role=role,
+            content_scrubbed=content,
+            lane=self.lane,
+            agent_role=self.lane,
+            included_in_window=1,
+            token_estimate=token_estimate,
+            tool_calls_json_scrubbed=tool_calls_json,
+            tool_call_id=(
+                self.vault.scrub(tool_call_id).text
+                if tool_call_id is not None
+                else None
+            ),
+            task_id=task_id if task_id is not None else self.task_id,
+        )
+        self.conn.commit()
+        return self._turn_counter
+
+    def _create_task(self, user_message: str) -> str:
+        scrubbed_user = self.vault.scrub(user_message)
+        task_id = f"T-{uuid.uuid4().hex[:12]}"
+        db.insert_task(
+            self.conn, task_id=task_id, session_id=self.session_id, status="active"
+        )
+        self.conn.commit()
+        self.task_id = task_id
+        self.guard.reset_task(task_id)
+        self.messages.append({"role": "user", "content": scrubbed_user.text})
+        self._record(
+            role="user",
+            content=scrubbed_user,
+            task_id=task_id,
+            token_estimate=max(1, len(scrubbed_user.text) // 4),
+        )
+        return task_id
+
+    def _finish_task(self, status: str) -> None:
+        if self.task_id is None:
+            return
+        self.conn.execute(
+            "UPDATE tasks SET status = ?, budget_used = ? WHERE task_id = ?",
+            (status, int(round(self.guard.task_budget_used)), self.task_id),
+        )
+        self.conn.commit()
+
+    # --- JIT rules / checkpoint helpers ------------------------------------
+
+    @staticmethod
+    def _jit_card_id(content: str) -> str | None:
+        first_line = content.splitlines()[0] if content else ""
+        match = re.match(r"^\[JIT RULE (\S+)", first_line)
+        return match.group(1) if match else None
+
+    def _active_jit_card_ids(self) -> set[str]:
+        rows = self.conn.execute(
+            "SELECT content_scrubbed FROM execution_transcript "
+            "WHERE session_id = ? AND lane = ? AND epoch_number = ? "
+            "AND role = 'system_jit' AND included_in_window = 1 "
+            "ORDER BY turn_index ASC, turn_id ASC",
+            (self.session_id, self.lane, self._current_epoch()),
+        ).fetchall()
+        active: set[str] = set()
+        for row in rows:
+            card_id = self._jit_card_id(str(row[0] or ""))
+            if card_id is not None:
+                active.add(card_id)
+        return active
+
+    def _jit_trigger_text(self) -> str:
+        rows = self.conn.execute(
+            "SELECT role, content_scrubbed, tool_calls_json_scrubbed "
+            "FROM execution_transcript "
+            "WHERE session_id = ? AND lane = ? AND included_in_window = 1 "
+            "AND role <> 'system_jit' "
+            "ORDER BY turn_index DESC, turn_id DESC LIMIT 12",
+            (self.session_id, self.lane),
+        ).fetchall()
+        chunks: list[str] = []
+        for row in reversed(rows):
+            role = str(row[0])
+            content = str(row[1] or "")
+            calls = str(row[2] or "")
+            if content:
+                chunks.append(content[:4000])
+            if role == "assistant" and calls:
+                chunks.append(calls[:4000])
+        text = "\n".join(chunks)
+        if len(text) > 24_000:
+            text = text[-24_000:]
+        return text
+
+    def _ensure_jit_rules(self) -> None:
+        limit = max(0, int(self.jit_store.top_k))
+        if limit <= 0 or not self.jit_store.cards:
+            return
+        active = self._active_jit_card_ids()
+        remaining = limit - len(active)
+        if remaining <= 0:
+            return
+        trigger = self._jit_trigger_text()
+        if not trigger.strip():
+            return
+        selected = self.jit_store.select(
+            trigger, top_k=remaining, exclude_ids=active
+        )
+        for card in selected:
+            scrubbed = self.vault.scrub(
+                card.render(), origin_path=self.workspace / card.source
+            )
+            self._record(
+                role="system_jit",
+                content=scrubbed,
+                token_estimate=max(1, len(scrubbed.text) // 4),
+            )
+
+
+# --- Task loop ---------------------------------------------------------
+
+    @staticmethod
+    def _tool_result_error(name: str, text: str) -> str | None:
+        if name == "shell":
+            match = re.search(r"\|\s*exit:\s*(-?\d+)", text)
+            if match and int(match.group(1)) != 0:
+                lines = text.splitlines()
+                return normalize_error(lines[0] if lines else text)
+        return None
+
+    def _process_tool_calls(self, tool_calls: list[dict[str, Any]]) -> None:
+        current_epoch = self._current_epoch()
+        for call in tool_calls:
+            call_id = str(call["id"])
+            function = call["function"]
+            name = str(function.get("name") or "")
+            arguments_raw = function.get("arguments")
+            error: str | None = None
+            try:
+                if isinstance(arguments_raw, Mapping):
+                    arguments = dict(arguments_raw)
+                elif arguments_raw is None or (
+                    isinstance(arguments_raw, str) and not arguments_raw.strip()
+                ):
+                    arguments = {}
+                elif isinstance(arguments_raw, str):
+                    parsed = json.loads(arguments_raw)
+                    if not isinstance(parsed, Mapping):
+                        raise ValueError("arguments must be a JSON object")
+                    arguments = dict(parsed)
+                else:
+                    raise ValueError("arguments must be a JSON string")
+            except (ValueError, TypeError) as exc:
+                text = tool_error_json(
+                    "invalid_json",
+                    f"invalid tool arguments: {exc}",
+                    tool=name or None,
+                )
+                error = normalize_error(f"invalid_json:{name}:{exc}")
+            else:
+                try:
+                    result = execute_tool_call(
+                        name,
+                        arguments,
+                        path_guard=self.path_guard,
+                        vault=self.vault,
+                        conn=self.conn,
+                        session_id=self.session_id,
+                        config=self.config,
+                        workspace=self.workspace,
+                        confirm_fn=self.confirm_fn,
+                        epoch_number=current_epoch,
+                        lane=self.lane,
+                    )
+                    text = self.vault.scrub(str(result)).text
+                except ToolError as exc:
+                    text = tool_error_json(exc.code, exc.message, tool=name or None)
+                    error = normalize_error(f"{name}:{exc.code}:{exc.message}")
+                except Exception as exc:  # never crash the loop on tool bugs
+                    text = tool_error_json("internal_error", str(exc), tool=name or None)
+                    error = normalize_error(f"{name}:internal_error:{exc}")
+            result_scrubbed = self.vault.scrub(text)
+            self.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": result_scrubbed.text,
+                }
+            )
+            self._record(
+                role="tool",
+                content=result_scrubbed,
+                tool_call_id=call_id,
+                token_estimate=max(1, len(result_scrubbed.text) // 4),
+            )
+            if error is None:
+                error = self._tool_result_error(name, result_scrubbed.text)
+            if error is not None:
+                self.guard.check_error(error)
+
+    async def _task_loop(self) -> str:
+        while True:
+            current_epoch = self._current_epoch()
+            flush_result = epoch.maybe_flush_epoch(
+                self.conn,
+                self.session_id,
+                self.lane,
+                current_epoch,
+                self.vault,
+                self.system_prompt,
+                self.active_model_id,
+                self.toolset_digest,
+                self.binding.context_limit,
+                self.binding.output_limit,
+                safety_margin=self.safety_margin_tokens,
+                repo_map_l0=lambda: repo_map.build_repo_map_l0(
+                    self.workspace, config=self.config, vault=self.vault
+                ),
+            )
+            if flush_result.status == "error":
+                raise GuardViolation(
+                    f"epoch flush failed: {flush_result.message}",
+                    reason="epoch_flush_error",
+                )
+            if flush_result.status == "over_cap":
+                total = (
+                    flush_result.capsule.total_tokens
+                    if flush_result.capsule is not None
+                    else None
+                )
+                threshold = (
+                    self.binding.context_limit
+                    - self.binding.output_limit
+                    - self.safety_margin_tokens
+                )
+                raise GuardViolation(
+                    f"context fence after epoch flush: {flush_result.message}",
+                    reason="context_fence",
+                    limit=threshold,
+                    current=total,
+                )
+            active_capsule = flush_result.capsule
+            if active_capsule is None:  # pragma: no cover - defensive
+                raise GuardViolation(
+                    f"epoch capsule unavailable: {flush_result.message}",
+                    reason="epoch_error",
+                )
+            flush_reason: str | None = None
+            esgl_saved_tokens_est = 0
+            if flush_result.status == "ok":
+                if flush_result.epoch_number is not None:
+                    current_epoch = flush_result.epoch_number
+                flush_reason = "context_limit"
+                esgl_saved_tokens_est = flush_result.esgl_saved_tokens_est
+
+            # The Turn-1 checkpoint lives in Block 2 (init epoch snapshot) and
+            # is dropped from the frozen layer after the first epoch flush.
+            # JIT rule cards are appended to Block 3 and retained until flush.
+            self._ensure_jit_rules()
+            active_capsule = epoch.assemble_capsule(
+                self.conn,
+                self.session_id,
+                self.lane,
+                current_epoch,
+                self.vault,
+                self.system_prompt,
+                self.active_model_id,
+                self.toolset_digest,
+                self.binding.context_limit,
+                self.binding.output_limit,
+                safety_margin=self.safety_margin_tokens,
+            )
+
+            capsule_messages = active_capsule.to_messages()
+            estimated = capsule.estimate_messages_tokens(capsule_messages)
+            self.guard.before_request(
+                estimated_tokens=estimated,
+                context_limit=self.binding.context_limit,
+                output_limit=self.binding.output_limit,
+            )
+            self.guard.start_turn()
+            self.total_turns += 1
+            chat_kwargs: dict[str, Any] = {
+                "messages": [dict(message) for message in capsule_messages],
+                "role": self.active_role,
+                "tools": self.tool_schemas,
+                "session_id": self.session_id,
+                "project_hash": self.project_hash,
+                "task_id": self.task_id,
+                "lane": self.lane,
+                "epoch_number": current_epoch,
+                "flush_reason": flush_reason,
+                "esgl_saved_tokens_est": esgl_saved_tokens_est,
+            }
+            if self.model_override:
+                chat_kwargs["model"] = self.model_override
+            try:
+                result = await self.client.chat(**chat_kwargs)
+            except RouterError as exc:
+                self.guard.check_error(f"9router transport error: {exc}")
+                raise
+            try:
+                self.meter.update(result, estimate_tokens=estimated)
+            except GuardViolation:
+                self.meter.render(self.console, getattr(result, "usage", None))
+                raise
+            self.meter.render(self.console, getattr(result, "usage", None))
+            self.guard.check_daily()
+
+            raw_content = getattr(result, "content", "") or ""
+            content_scrubbed = self.vault.scrub(str(raw_content))
+            raw_tool_calls = getattr(result, "tool_calls", None) or None
+            if not raw_tool_calls:
+                self.messages.append(
+                    {"role": "assistant", "content": content_scrubbed.text}
+                )
+                self._record(
+                    role="assistant",
+                    content=content_scrubbed,
+                    token_estimate=max(1, len(content_scrubbed.text) // 4),
+                )
+                return content_scrubbed.text
+
+            normalized_calls: list[dict[str, Any]] = []
+            for call in raw_tool_calls:
+                raw_call = call if isinstance(call, Mapping) else {}
+                raw_function = raw_call.get("function")
+                function = raw_function if isinstance(raw_function, Mapping) else {}
+                call_id = raw_call.get("id") or f"call_{uuid.uuid4().hex[:12]}"
+                name = str(function.get("name") or "")
+                raw_arguments = function.get("arguments")
+                if isinstance(raw_arguments, str):
+                    arguments_text = raw_arguments
+                else:
+                    arguments_text = json.dumps(
+                        raw_arguments, ensure_ascii=False, sort_keys=True
+                    )
+                normalized_calls.append(
+                    {
+                        "id": str(call_id),
+                        "type": "function",
+                        "function": {"name": name, "arguments": arguments_text},
+                    }
+                )
+            calls_scrubbed = self.vault.scrub(
+                json.dumps(normalized_calls, ensure_ascii=False, sort_keys=True)
+            )
+            self.messages.append(
+                {
+                    "role": "assistant",
+                    "content": content_scrubbed.text or None,
+                    "tool_calls": normalized_calls,
+                }
+            )
+            self._record(
+                role="assistant",
+                content=content_scrubbed,
+                tool_calls_json=calls_scrubbed,
+                token_estimate=max(1, len(content_scrubbed.text) // 4),
+            )
+            self._process_tool_calls(normalized_calls)
+
+    def process_message(self, user_message: str) -> str:
+        return asyncio.run(self.handle_user_message(user_message))
+
+    async def handle_user_message(self, user_message: str) -> str:
+        if self._closed:
+            raise RuntimeError("session is closed")
+        if not str(user_message or "").strip():
+            return ""
+        self._create_task(user_message)
+        try:
+            response = await self._task_loop()
+        except RepeatedErrorLoop as exc:
+            self._finish_task("paused")
+            return (
+                f"Loop Guard: {exc}. Berhenti dan menunggu pengguna; "
+                "kirim pesan baru untuk memulai tugas baru."
+            )
+        except GuardViolation as exc:
+            self._finish_task("cancelled")
+            return f"Guard: {exc}. Permintaan dihentikan."
+        except RouterError as exc:
+            self._finish_task("paused")
+            message = f"9Router error: {exc}"
+            if isinstance(exc, RouterHTTPError) and exc.status_code == 401:
+                message += (
+                    f" (periksa {API_KEY_ENV}: env harus berisi key asli dari "
+                    "dashboard 9Router tanpa tanda kurung; jalankan "
+                    "`delta-harness status` untuk melihat peringatan placeholder)"
+                )
+            return message
+        except Exception as exc:
+            self._finish_task("cancelled")
+            return f"session error: {exc}"
+        self._finish_task("completed")
+        return response if isinstance(response, str) else str(response)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.conn.execute(
+                "UPDATE sessions SET status = ?, total_turns = ?, "
+                "total_tokens_used = ?, "
+                "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                "WHERE session_id = ?",
+                (
+                    "completed",
+                    self.total_turns,
+                    int(round(self.guard.session_budget_used)),
+                    self.session_id,
+                ),
+            )
+            self.conn.commit()
+        except sqlite3.Error:
+            pass
+        finally:
+            self.conn.close()
+
+
+# --- CLI ---------------------------------------------------------------------
+
+
+def _resolve_config_option(
+    config: Path | None,
+) -> tuple[dict[str, Any], Path]:
+    if config is not None:
+        path = Path(config).resolve()
+        return load_config(path), path
+    found = find_config()
+    if found is None:
+        raise FileNotFoundError("harness.config.json not found")
+    resolved = found.resolve()
+    return load_config(resolved), resolved
+
+
+def _print_status(
+    console: Console, config_path: Path | None, model_override: str | None
+) -> None:
+    try:
+        cfg, path = _resolve_config_option(config_path)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]Config error: {exc}[/red]")
+        raise typer.Exit(code=1)
+    workspace = path.parent
+    models_cfg = cfg.get("models", {}) or {}
+    role = str(models_cfg.get("default_single_lane_role", "executor") or "executor")
+    try:
+        binding = resolve_model_binding(cfg, role, model_override=model_override)
+        model_id = binding.model_id
+    except ValueError:
+        role_cfg = models_cfg.get(role) if isinstance(models_cfg, Mapping) else None
+        model_id = str(role_cfg.get("id", "tidak diketahui")) if isinstance(role_cfg, Mapping) else "tidak diketahui"
+    ledger_cfg = cfg.get("ledger", {}) or {}
+    runtime_cfg = cfg.get("runtime", {}) or {}
+    gateway_cfg = cfg.get("gateway", {}) or {}
+
+    ledger_path = Path(ledger_cfg.get("db_path", ".delta_harness/ledger.db"))
+    if not ledger_path.is_absolute():
+        ledger_path = workspace / ledger_path
+    usage_raw = runtime_cfg.get("global_usage_db")
+    usage_text = "tidak dikonfigurasi"
+    if usage_raw:
+        usage_path = Path(usage_raw)
+        if not usage_path.is_absolute():
+            usage_path = workspace / usage_path
+        usage_text = str(usage_path)
+    raw_key = os.environ.get(API_KEY_ENV)
+    key_state = "unset"
+    key_warning: str | None = None
+    if raw_key is not None and raw_key.strip():
+        key_state = "set"
+        issue = api_key_issue(raw_key)
+        if issue is not None:
+            key_warning = f"Peringatan: {API_KEY_ENV} {issue}."
+    lines = [
+        f"DeltaHarness v{__version__}",
+        f"Config: {path}",
+        f"Workspace: {workspace}",
+        f"Model aktif ({role}): {model_id}",
+        f"Gateway: {gateway_cfg.get('base_url', 'http://localhost:20128/v1')} "
+        f"(versi {gateway_cfg.get('version', '0.6.3')})",
+        f"Ledger DB: {ledger_path}",
+        f"Global usage DB: {usage_text}",
+        f"{API_KEY_ENV}: {key_state}",
+    ]
+    if key_warning is not None:
+        lines.append(key_warning)
+    console.print("\n".join(lines))
+
+
+@app.command("status")
+def status_command(
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json."
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Override the active model id."
+    ),
+) -> None:
+    """Show active config, database paths, model and API key presence."""
+    _print_status(Console(), config, model)
+
+
+@app.command("info")
+def info_command(
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json."
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Override the active model id."
+    ),
+) -> None:
+    """Alias for status."""
+    _print_status(Console(), config, model)
+
+
+def run_session(
+    *,
+    prompt: str | None = None,
+    config_path: Path | None = None,
+    model_override: str | None = None,
+    non_interactive: bool = False,
+    workspace: Path | None = None,
+    client: Any | None = None,
+    console: Console | None = None,
+    confirm_fn: Callable[[str], bool] | None = None,
+    session_id: str | None = None,
+    ledger_path: Path | None = None,
+    usage_db_path: Path | None = None,
+) -> tuple[int, str]:
+    """Run a CLI session; separated from Typer so tests can inject a client."""
+    console = console or Console()
+    try:
+        cfg, path = _resolve_config_option(config_path)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]Config error: {exc}[/red]")
+        return 1, ""
+    ws = Path(workspace).resolve() if workspace is not None else path.parent
+    interactive = (not non_interactive) and prompt is None
+    session = HarnessSession(
+        config=cfg,
+        config_path=path,
+        workspace=ws,
+        model_override=model_override,
+        client=client,
+        console=console,
+        confirm_fn=confirm_fn,
+        interactive=interactive,
+        session_id=session_id,
+        ledger_path=ledger_path,
+        usage_db_path=usage_db_path,
+    )
+    outputs: list[str] = []
+    exit_code = 0
+    try:
+        if prompt is not None:
+            response = session.process_message(prompt)
+            console.print(response)
+            outputs.append(response)
+        elif non_interactive:
+            data = ""
+            try:
+                if not sys.stdin.isatty():
+                    data = sys.stdin.read()
+            except (OSError, ValueError):
+                data = ""
+            if data.strip():
+                response = session.process_message(data)
+                console.print(response)
+                outputs.append(response)
+            else:
+                console.print(
+                    "[yellow]Non-interactive membutuhkan --prompt/-p atau stdin.[/yellow]"
+                )
+        else:
+            console.print(
+                f"[bold]DeltaHarness v{__version__}[/bold] | "
+                f"model: {session.active_model_id} | sesi: {session.session_id} | "
+                "/exit untuk keluar"
+            )
+            while True:
+                try:
+                    user_input = input("You> ")
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if user_input.strip().lower() in {"/exit", "/quit"}:
+                    break
+                if not user_input.strip():
+                    continue
+                response = session.process_message(user_input)
+                console.print(f"Assistant> {response}")
+                outputs.append(response)
+    finally:
+        session.close()
+    return exit_code, "\n".join(outputs)
+
+
+@app.callback(invoke_without_command=True)
+def _root(
+    ctx: typer.Context,
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Override model id (default: models.executor)."
+    ),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json."
+    ),
+    prompt: Optional[str] = typer.Option(
+        None, "--prompt", "-p", help="One prompt for a single non-shell task."
+    ),
+    non_interactive: bool = typer.Option(
+        False,
+        "--non-interactive",
+        help="Disable confirmations; shell and protected paths are denied.",
+    ),
+) -> None:
+    """Start the single-lane DeltaHarness session."""
+    if ctx.invoked_subcommand is not None:
+        return
+    code, _ = run_session(
+        prompt=prompt,
+        config_path=config,
+        model_override=model,
+        non_interactive=non_interactive,
+    )
+    if code != 0:
+        raise typer.Exit(code=code)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()

@@ -51,13 +51,13 @@ EXPECTED_LLM_USAGE_EVENTS_COLUMNS = [
     ("provider", "TEXT", 1, 0),
     ("model_id", "TEXT", 1, 0),
     ("raw_input_tokens", "INTEGER", 0, 0),
-    ("buffer_subtracted", "INTEGER", 1, 0),
+    ("gateway_buffer_applied", "INTEGER", 1, 0),
+    ("gateway_version", "TEXT", 0, 0),
     ("input_tokens", "INTEGER", 0, 0),
     ("cached_tokens", "INTEGER", 0, 0),
     ("output_tokens", "INTEGER", 0, 0),
     ("tier0_saved_tokens_est", "INTEGER", 1, 0),
     ("esgl_saved_tokens_est", "INTEGER", 1, 0),
-    ("cost_idr_est", "REAL", 0, 0),
     ("cost_usd_est", "REAL", 0, 0),
     ("usage_status", "TEXT", 1, 0),
     ("latency_ms", "INTEGER", 0, 0),
@@ -81,6 +81,7 @@ EXPECTED_MODEL_PRICING_HISTORY_COLUMNS = [
     ("currency", "TEXT", 1, 0),
     ("price_miss_per_1m", "REAL", 1, 0),
     ("price_hit_per_1m", "REAL", 1, 0),
+    ("price_write_per_1m", "REAL", 1, 0),
     ("price_out_per_1m", "REAL", 1, 0),
     ("effective_from", "TEXT", 1, 0),
 ]
@@ -162,6 +163,9 @@ def test_foreign_keys_are_enabled_on_every_connection(tmp_path) -> None:
     try:
         assert first.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert second.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert first.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert second.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert first.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
     finally:
         first.close()
         second.close()
@@ -221,5 +225,42 @@ def test_model_pricing_history_columns_match_prd(tmp_path) -> None:
             _columns(conn, "model_pricing_history")
             == EXPECTED_MODEL_PRICING_HISTORY_COLUMNS
         )
+    finally:
+        conn.close()
+
+
+def test_tasks_table_precedes_foreign_key_referencing_tables(tmp_path) -> None:
+    db_path = tmp_path / "ledger.db"
+    init_ledger_db(db_path)
+
+    conn = connect(db_path)
+    try:
+        table_order = [
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
+            )
+        ]
+        assert table_order.index("tasks") < table_order.index("execution_transcript")
+        assert table_order.index("tasks") < table_order.index("plan_artifacts")
+        assert table_order.index("file_blobs") < table_order.index("file_ledger")
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("table", ["execution_transcript", "plan_artifacts"])
+def test_task_id_foreign_key_targets_tasks(tmp_path, table: str) -> None:
+    db_path = tmp_path / "ledger.db"
+    init_ledger_db(db_path)
+
+    conn = connect(db_path)
+    try:
+        foreign_keys = conn.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+        task_fk = [row for row in foreign_keys if row["from"] == "task_id"]
+        assert len(task_fk) == 1
+        assert task_fk[0]["table"] == "tasks"
+        assert task_fk[0]["to"] == "task_id"
+        assert task_fk[0]["on_delete"].upper() == "SET NULL"
     finally:
         conn.close()

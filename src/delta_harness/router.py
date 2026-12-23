@@ -1,0 +1,980 @@
+"""Async 9Router adapter (OpenAI-compatible) and usage telemetry (FR-01, FR-05).
+
+The client talks to 9Router (``http://localhost:20128/v1``) using the OpenAI
+Chat Completions shape.  It supports non-streaming and streaming responses
+(``stream_options.include_usage``), normalizes cache/reasoning token fields
+across provider formats, corrects the 9Router ``0.6.3`` prompt buffer, and
+records exactly one telemetry row per logical ``request_id`` in
+``global_usage.db`` for every outcome (success, retry, fallback, failure).
+
+API keys are read directly from ``os.environ['NINE_ROUTER_API_KEY']`` at
+request time and are never logged or written to the usage database.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+import uuid
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
+from delta_harness.config import load_config
+from delta_harness.ledger import db
+
+__all__ = [
+    "API_KEY_ENV",
+    "ChatResult",
+    "ModelBinding",
+    "NineRouterClient",
+    "RouterError",
+    "RouterHTTPError",
+    "RouterTransportError",
+    "UsageMetrics",
+    "api_key_issue",
+    "normalize_usage",
+    "resolve_model_binding",
+]
+
+API_KEY_ENV = "NINE_ROUTER_API_KEY"
+DEFAULT_BASE_URL = "http://localhost:20128/v1"
+DEFAULT_BUFFER_TOKENS = 2000
+DEFAULT_GATEWAY_VERSION = "0.6.3"
+DEFAULT_WORKER_LIMITS = (120_000, 16_000)
+_RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+
+def api_key_issue(value: str | None) -> str | None:
+    """Return a static warning for malformed API keys without exposing the key."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if "<" in stripped or ">" in stripped:
+        return (
+            "berisi tanda kurung sudut '<' atau '>' (kemungkinan placeholder "
+            "contoh README); set key asli tanpa kurung"
+        )
+    if any(char.isspace() for char in stripped):
+        return "mengandung spasi; set key asli tanpa spasi"
+    return None
+
+
+class RouterError(RuntimeError):
+    """Base error for 9Router calls."""
+
+
+class RouterHTTPError(RouterError):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(f"9Router HTTP {status_code}: {message}")
+        self.status_code = status_code
+
+
+class RouterTransportError(RouterError):
+    """Network / timeout failure while talking to 9Router."""
+
+
+@dataclass(frozen=True)
+class ModelBinding:
+    role: str
+    agent_tier: str
+    model_id: str
+    provider: str
+    context_limit: int = 120_000
+    output_limit: int = 16_000
+    reasoning_effort: str | None = None
+    fallback_model: str | None = None
+    currency: str | None = None
+
+
+@dataclass(frozen=True)
+class UsageMetrics:
+    raw_input_tokens: int | None = None
+    gateway_buffer_applied: int = 0
+    gateway_version: str | None = None
+    input_tokens: int | None = None
+    cached_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    output_tokens: int | None = None
+    usage_status: str = "unknown"
+    cost_usd_est: float | None = None
+    buffer_clamped: bool = False
+    t_miss: int | None = None
+
+
+@dataclass
+class ChatResult:
+    request_id: str
+    content: str
+    model_id: str
+    provider: str
+    agent_tier: str
+    usage: UsageMetrics
+    tool_calls: list[dict[str, Any]] | None = None
+    finish_reason: str | None = None
+    latency_ms: int = 0
+    attempts: int = 1
+    fallback_used: bool = False
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def usage_status(self) -> str:
+        return self.usage.usage_status
+
+    @property
+    def input_tokens(self) -> int | None:
+        return self.usage.input_tokens
+
+    @property
+    def raw_input_tokens(self) -> int | None:
+        return self.usage.raw_input_tokens
+
+    @property
+    def gateway_buffer_applied(self) -> int:
+        return self.usage.gateway_buffer_applied
+
+    @property
+    def cached_tokens(self) -> int | None:
+        return self.usage.cached_tokens
+
+    @property
+    def cache_write_tokens(self) -> int | None:
+        return self.usage.cache_write_tokens
+
+    @property
+    def reasoning_tokens(self) -> int | None:
+        return self.usage.reasoning_tokens
+
+    @property
+    def output_tokens(self) -> int | None:
+        return self.usage.output_tokens
+
+    @property
+    def t_miss(self) -> int | None:
+        return self.usage.t_miss
+
+    @property
+    def cost_usd_est(self) -> float | None:
+        return self.usage.cost_usd_est
+
+
+def _provider_for(model_id: str) -> str:
+    if "/" in model_id:
+        return model_id.split("/", 1)[0] or "unknown"
+    return "9router"
+
+
+def _load_config(config: Mapping[str, Any] | str | Path | None) -> dict[str, Any]:
+    if config is None:
+        return load_config()
+    if isinstance(config, Mapping):
+        return dict(config)
+    return load_config(config)
+
+
+def resolve_model_binding(
+    config: Mapping[str, Any],
+    role: str = "executor",
+    *,
+    model_override: str | None = None,
+    use_fallback: bool = False,
+) -> ModelBinding:
+    """Map a logical role to a concrete 9Router model and limits (FR-01)."""
+    models = config.get("models", {})
+    normalized = (role or "executor").strip().lower()
+    if normalized == "worker":
+        normalized = "worker_free"
+
+    if normalized == "fallback":
+        return _binding_for(config, "fallback", model_override)
+
+    if normalized == "worker_free":
+        free_models = list(models.get("worker_free") or [])
+        if model_override:
+            model_id = model_override
+        elif free_models:
+            model_id = free_models[0]
+        else:
+            raise ValueError("models.worker_free is empty in config")
+        ctx, out = DEFAULT_WORKER_LIMITS
+        return ModelBinding(
+            role="worker_free",
+            agent_tier="worker_free",
+            model_id=model_id,
+            provider=_provider_for(model_id),
+            context_limit=ctx,
+            output_limit=out,
+        )
+
+    if normalized not in ("planner", "executor", "subagent"):
+        raise ValueError(f"unknown model role: {role!r}")
+
+    base_role = "executor" if normalized == "subagent" else normalized
+    role_cfg = models.get(base_role)
+    if not isinstance(role_cfg, Mapping) or not role_cfg.get("id"):
+        raise ValueError(f"models.{base_role}.id is missing in config")
+
+    tier = "subagent" if normalized == "subagent" else normalized
+    fallback_model = role_cfg.get("fallback")
+    if use_fallback:
+        if not fallback_model:
+            raise ValueError(f"models.{base_role}.fallback is not configured")
+        return ModelBinding(
+            role="fallback",
+            agent_tier="fallback",
+            model_id=str(fallback_model),
+            provider=_provider_for(str(fallback_model)),
+            context_limit=int(role_cfg.get("context_limit", 120_000)),
+            output_limit=int(role_cfg.get("output_limit", 16_000)),
+            reasoning_effort=role_cfg.get("reasoning_effort"),
+            fallback_model=None,
+            currency=role_cfg.get("currency"),
+        )
+
+    model_id = str(model_override or role_cfg["id"])
+    return ModelBinding(
+        role=normalized,
+        agent_tier=tier,
+        model_id=model_id,
+        provider=_provider_for(model_id),
+        context_limit=int(role_cfg.get("context_limit", 120_000)),
+        output_limit=int(role_cfg.get("output_limit", 16_000)),
+        reasoning_effort=role_cfg.get("reasoning_effort"),
+        fallback_model=str(fallback_model) if fallback_model else None,
+        currency=role_cfg.get("currency"),
+    )
+
+
+def _binding_for(
+    config: Mapping[str, Any], role: str, model_override: str | None
+) -> ModelBinding:
+    models = config.get("models", {})
+    role_cfg = models.get("executor") or {}
+    fallback_model = model_override or role_cfg.get("fallback")
+    if not fallback_model:
+        raise ValueError("no fallback model configured")
+    return ModelBinding(
+        role=role,
+        agent_tier="fallback",
+        model_id=str(fallback_model),
+        provider=_provider_for(str(fallback_model)),
+        context_limit=int(role_cfg.get("context_limit", 120_000)),
+        output_limit=int(role_cfg.get("output_limit", 16_000)),
+        reasoning_effort=role_cfg.get("reasoning_effort"),
+        fallback_model=None,
+        currency=role_cfg.get("currency"),
+    )
+
+
+# --- Usage normalization -----------------------------------------------------
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _first_int(*values: Any) -> int | None:
+    for value in values:
+        parsed = _as_int(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _nested_int(usage: Mapping[str, Any], container: str, key: str) -> int | None:
+    nested = usage.get(container)
+    if isinstance(nested, Mapping):
+        return _as_int(nested.get(key))
+    return None
+
+
+def normalize_usage(
+    raw_usage: Mapping[str, Any] | None,
+    *,
+    buffer_tokens: int = DEFAULT_BUFFER_TOKENS,
+    gateway_version: str | None = DEFAULT_GATEWAY_VERSION,
+) -> UsageMetrics:
+    """Normalize provider usage fields and correct the 9Router prompt buffer.
+
+    ``raw_input_tokens`` is what the gateway reports (already inflated by the
+    9Router prompt buffer).  ``gateway_buffer_applied`` is the actual buffer
+    subtracted, clamped so ``input_tokens`` can never become negative.  Missing
+    or incomplete usage yields ``NULL`` token fields and ``usage_status``
+    ``"unknown"`` instead of zeroes.  ``cost_usd_est`` stays ``None`` until a
+    USD conversion rate exists (config prices are in IDR).
+    """
+    if not raw_usage:
+        return UsageMetrics(usage_status="unknown", cost_usd_est=None)
+
+    raw_input = _first_int(
+        raw_usage.get("raw_input_tokens"),
+        raw_usage.get("prompt_tokens"),
+        raw_usage.get("input_tokens"),
+    )
+    output = _first_int(
+        raw_usage.get("completion_tokens"), raw_usage.get("output_tokens")
+    )
+    if raw_input is None or output is None:
+        return UsageMetrics(usage_status="unknown", cost_usd_est=None)
+
+    buffer = max(0, int(buffer_tokens))
+    buffer_applied = min(buffer, max(0, raw_input))
+    clamped = 0 < raw_input < buffer
+    input_tokens = max(0, raw_input - buffer_applied)
+
+    cached = _first_int(
+        _nested_int(raw_usage, "prompt_tokens_details", "cached_tokens"),
+        _nested_int(raw_usage, "input_tokens_details", "cached_tokens"),
+        raw_usage.get("prompt_cache_hit_tokens"),
+        raw_usage.get("cache_read_input_tokens"),
+        raw_usage.get("cached_tokens"),
+    )
+    cache_write = _first_int(
+        raw_usage.get("cache_creation_input_tokens"),
+        raw_usage.get("cache_write_tokens"),
+        raw_usage.get("prompt_cache_write_tokens"),
+        _nested_int(raw_usage, "prompt_tokens_details", "cache_write_tokens"),
+        _nested_int(raw_usage, "prompt_tokens_details", "cache_creation_tokens"),
+    )
+    reasoning = _first_int(
+        _nested_int(raw_usage, "completion_tokens_details", "reasoning_tokens"),
+        _nested_int(raw_usage, "output_tokens_details", "reasoning_tokens"),
+        raw_usage.get("reasoning_tokens"),
+    )
+
+    t_miss = max(0, input_tokens - (cached or 0) - (cache_write or 0))
+    return UsageMetrics(
+        raw_input_tokens=raw_input,
+        gateway_buffer_applied=buffer_applied,
+        gateway_version=gateway_version,
+        input_tokens=input_tokens,
+        cached_tokens=cached,
+        cache_write_tokens=cache_write,
+        reasoning_tokens=reasoning,
+        output_tokens=output,
+        usage_status="exact",
+        cost_usd_est=None,
+        buffer_clamped=clamped,
+        t_miss=t_miss,
+    )
+
+
+# --- Payload helpers ---------------------------------------------------------
+
+
+def _scrub_value(value: Any, vault: LocalTokenVault) -> Any:
+    if isinstance(value, str):
+        return vault.scrub(value).text
+    if isinstance(value, list):
+        return [_scrub_value(item, vault) for item in value]
+    if isinstance(value, dict):
+        return {key: _scrub_value(item, vault) for key, item in value.items()}
+    return value
+
+
+def _scrub_messages(
+    messages: list[dict[str, Any]], vault: LocalTokenVault
+) -> list[dict[str, Any]]:
+    return [_scrub_value(dict(message), vault) for message in messages]
+
+
+def _normalize_tool_calls(raw: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    result: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        function = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+        result.append(
+            {
+                "id": item.get("id"),
+                "type": item.get("type", "function"),
+                "function": {
+                    "name": function.get("name"),
+                    "arguments": function.get("arguments"),
+                },
+            }
+        )
+    return result or None
+
+
+class NineRouterClient:
+    """Async OpenAI-compatible client for the local 9Router gateway."""
+
+    def __init__(
+        self,
+        config: Mapping[str, Any] | str | Path | None = None,
+        *,
+        base_url: str | None = None,
+        timeout_sec: float | None = None,
+        gateway_version: str | None = None,
+        buffer_tokens: int | None = None,
+        usage_db_path: str | Path | None = None,
+        vault: LocalTokenVault | None = None,
+        client: httpx.AsyncClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        session_id: str = "session-1",
+        project_hash: str = "project",
+        execution_mode: str = "coding",
+        max_retries: int = 2,
+        retry_backoff_sec: float = 0.0,
+    ) -> None:
+        self.config = _load_config(config)
+        gateway = self.config.get("gateway", {}) or {}
+        runtime = self.config.get("runtime", {}) or {}
+        self.base_url = str(base_url or gateway.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        self.timeout_sec = float(
+            timeout_sec if timeout_sec is not None else gateway.get("timeout_sec", 120)
+        )
+        self.gateway_version = str(
+            gateway_version
+            if gateway_version is not None
+            else gateway.get("version", DEFAULT_GATEWAY_VERSION)
+        )
+        self.buffer_tokens = int(
+            buffer_tokens
+            if buffer_tokens is not None
+            else runtime.get("gateway_prompt_buffer_tokens", DEFAULT_BUFFER_TOKENS)
+        )
+        self.usage_db_path = Path(usage_db_path) if usage_db_path is not None else None
+        self.vault = vault or LocalTokenVault()
+        self._client = client
+        self._transport = transport
+        self.session_id = session_id
+        self.project_hash = project_hash
+        self.execution_mode = execution_mode
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+        self._usage_db_initialized = False
+
+    # --- Public helpers ---------------------------------------------------
+
+    def resolve(self, role: str = "executor", *, use_fallback: bool = False) -> ModelBinding:
+        return resolve_model_binding(self.config, role, use_fallback=use_fallback)
+
+    def default_binding(self) -> ModelBinding:
+        role = str(
+            (self.config.get("models", {}) or {}).get(
+                "default_single_lane_role", "executor"
+            )
+        )
+        return self.resolve(role)
+
+    def _api_key(self) -> str | None:
+        # Read directly from the process environment at request time; the
+        # subprocess env sanitizer strips this variable from child processes.
+        value = os.environ.get(API_KEY_ENV)
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return None
+        issue = api_key_issue(value)
+        if issue is not None:
+            raise RouterError(f"{API_KEY_ENV} {issue}.")
+        return value
+
+    # --- Transport --------------------------------------------------------
+
+    @asynccontextmanager
+    async def _http(self):
+        if self._client is not None:
+            yield self._client
+            return
+        async with httpx.AsyncClient(
+            timeout=self.timeout_sec, transport=self._transport
+        ) as client:
+            yield client
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        key = self._api_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        return headers
+
+    def _build_body(
+        self,
+        binding: ModelBinding,
+        messages: list[dict[str, Any]],
+        *,
+        stream: bool,
+        max_tokens: int | None,
+        temperature: float | None,
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any,
+        extra_body: Mapping[str, Any] | None,
+        reasoning_effort: str | None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": binding.model_id,
+            "messages": messages,
+            "stream": stream,
+        }
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        if max_tokens is not None:
+            body["max_tokens"] = int(max_tokens)
+        if temperature is not None:
+            body["temperature"] = temperature
+        if tools is not None:
+            body["tools"] = _scrub_value(tools, self.vault)
+        if tool_choice is not None:
+            body["tool_choice"] = _scrub_value(tool_choice, self.vault)
+        if reasoning_effort:
+            body["reasoning_effort"] = reasoning_effort
+        if extra_body:
+            for key, value in extra_body.items():
+                body[key] = _scrub_value(value, self.vault)
+        return body
+
+    async def _post_non_stream(
+        self, body: dict[str, Any]
+    ) -> tuple[dict[str, Any], str | None, str | None]:
+        url = f"{self.base_url}/chat/completions"
+        try:
+            async with self._http() as client:
+                response = await client.post(
+                    url, json=body, headers=self._headers(), timeout=self.timeout_sec
+                )
+        except httpx.HTTPError as exc:
+            raise RouterTransportError(self._safe_error(f"9Router transport error: {exc}")) from exc
+        if response.status_code >= 400:
+            raise RouterHTTPError(
+                response.status_code, self._safe_error(response.text[:500])
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RouterError("9Router returned non-JSON response") from exc
+        if not isinstance(payload, Mapping):
+            raise RouterError("9Router returned an unexpected payload")
+        return dict(payload), response.headers.get("x-request-id"), None
+
+    async def _post_stream(
+        self, body: dict[str, Any]
+    ) -> tuple[str, list[dict[str, Any]] | None, Mapping[str, Any] | None, str | None, str | None, str | None]:
+        url = f"{self.base_url}/chat/completions"
+        content_parts: list[str] = []
+        tool_calls: dict[int, dict[str, Any]] = {}
+        usage: Mapping[str, Any] | None = None
+        model_name: str | None = None
+        finish_reason: str | None = None
+        response_id: str | None = None
+        try:
+            async with self._http() as client:
+                async with client.stream(
+                    "POST", url, json=body, headers=self._headers(), timeout=self.timeout_sec
+                ) as response:
+                    if response.status_code >= 400:
+                        raw = await response.aread()
+                        raise RouterHTTPError(
+                            response.status_code,
+                            self._safe_error(raw.decode("utf-8", "replace")[:500]),
+                        )
+                    async for line in response.aiter_lines():
+                        chunk = self._parse_sse_line(line)
+                        if chunk is None:
+                            continue
+                        if chunk.get("_done"):
+                            break
+                        if chunk.get("id") and response_id is None:
+                            response_id = str(chunk["id"])
+                        if chunk.get("model"):
+                            model_name = str(chunk["model"])
+                        if isinstance(chunk.get("usage"), Mapping):
+                            usage = chunk["usage"]
+                        choices = chunk.get("choices")
+                        if not isinstance(choices, list) or not choices:
+                            continue
+                        choice = choices[0] if isinstance(choices[0], Mapping) else {}
+                        if choice.get("finish_reason") is not None:
+                            finish_reason = str(choice["finish_reason"])
+                        delta = choice.get("delta")
+                        if not isinstance(delta, Mapping):
+                            continue
+                        piece = delta.get("content")
+                        if isinstance(piece, str):
+                            content_parts.append(piece)
+                        self._accumulate_tool_calls(tool_calls, delta.get("tool_calls"))
+        except RouterError:
+            raise
+        except httpx.HTTPError as exc:
+            raise RouterTransportError(self._safe_error(f"9Router transport error: {exc}")) from exc
+        normalized_tools = [
+            tool_calls[index] for index in sorted(tool_calls)
+        ] or None
+        return (
+            "".join(content_parts),
+            normalized_tools,
+            usage,
+            finish_reason,
+            model_name,
+            response_id,
+        )
+
+    @staticmethod
+    def _parse_sse_line(line: str) -> dict[str, Any] | None:
+        stripped = line.strip()
+        if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
+            return None
+        data = stripped[5:].strip()
+        if not data:
+            return None
+        if data == "[DONE]":
+            return {"_done": True}
+        try:
+            parsed = __import__("json").loads(data)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @staticmethod
+    def _accumulate_tool_calls(
+        accumulator: dict[int, dict[str, Any]], raw_calls: Any
+    ) -> None:
+        if not isinstance(raw_calls, list):
+            return
+        for position, raw in enumerate(raw_calls):
+            if not isinstance(raw, Mapping):
+                continue
+            index = _as_int(raw.get("index"))
+            if index is None:
+                index = position
+            entry = accumulator.setdefault(
+                index,
+                {
+                    "id": raw.get("id"),
+                    "type": raw.get("type", "function"),
+                    "function": {"name": "", "arguments": ""},
+                },
+            )
+            if raw.get("id"):
+                entry["id"] = raw["id"]
+            if raw.get("type"):
+                entry["type"] = raw["type"]
+            function = raw.get("function")
+            if isinstance(function, Mapping):
+                if function.get("name"):
+                    entry["function"]["name"] += str(function["name"])
+                if function.get("arguments"):
+                    entry["function"]["arguments"] += str(function["arguments"])
+
+    def _safe_error(self, message: str) -> str:
+        return self.vault.scrub(str(message)).text
+
+    # --- Telemetry --------------------------------------------------------
+
+    def _ensure_usage_db(self) -> None:
+        assert self.usage_db_path is not None
+        if not self._usage_db_initialized:
+            db.init_global_usage_db(self.usage_db_path)
+            self._usage_db_initialized = True
+
+    @staticmethod
+    def _scrub_optional_text(
+        value: str | ScrubbedText | None, vault: LocalTokenVault
+    ) -> ScrubbedText | None:
+        if value is None:
+            return None
+        if isinstance(value, ScrubbedText):
+            return value
+        return vault.scrub(str(value))
+
+    def _record(
+        self,
+        *,
+        request_id: str,
+        binding: ModelBinding,
+        usage: UsageMetrics,
+        latency_ms: int,
+        session_id: str,
+        project_hash: str,
+        execution_mode: str,
+        task_id: str | ScrubbedText | None,
+        run_id: str | ScrubbedText | None,
+        scenario: str | ScrubbedText | None,
+        variant: str | ScrubbedText | None,
+        lane: str | None,
+        epoch_number: int | None,
+        flush_reason: str | None,
+        tier0_saved_tokens_est: int,
+        esgl_saved_tokens_est: int,
+    ) -> None:
+        if self.usage_db_path is None:
+            return
+        self._ensure_usage_db()
+        conn = db.connect(self.usage_db_path)
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM llm_usage_events WHERE source = ? AND request_id = ?",
+                ("delta_harness", request_id),
+            ).fetchone()
+            if exists is not None:
+                return
+            db.insert_usage_event(
+                conn,
+                request_id=request_id,
+                project_hash=project_hash,
+                session_id=session_id,
+                execution_mode=execution_mode,
+                agent_tier=binding.agent_tier,
+                provider=binding.provider,
+                model_id=binding.model_id,
+                source="delta_harness",
+                raw_input_tokens=usage.raw_input_tokens,
+                gateway_buffer_applied=usage.gateway_buffer_applied,
+                gateway_version=usage.gateway_version,
+                input_tokens=usage.input_tokens,
+                cached_tokens=usage.cached_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                output_tokens=usage.output_tokens,
+                tier0_saved_tokens_est=int(tier0_saved_tokens_est or 0),
+                esgl_saved_tokens_est=int(esgl_saved_tokens_est or 0),
+                cost_usd_est=None,
+                usage_status=usage.usage_status,
+                latency_ms=latency_ms,
+                task_id=self._scrub_optional_text(task_id, self.vault),
+                run_id=self._scrub_optional_text(run_id, self.vault),
+                scenario=self._scrub_optional_text(scenario, self.vault),
+                variant=self._scrub_optional_text(variant, self.vault),
+                lane=lane,
+                epoch_number=epoch_number,
+                flush_reason=flush_reason,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    # --- Chat -------------------------------------------------------------
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        role: str = "executor",
+        model: str | None = None,
+        stream: bool = False,
+        request_id: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        reasoning_effort: str | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+        allow_fallback: bool = True,
+        session_id: str | None = None,
+        project_hash: str | None = None,
+        execution_mode: str | None = None,
+        task_id: str | ScrubbedText | None = None,
+        run_id: str | ScrubbedText | None = None,
+        scenario: str | ScrubbedText | None = None,
+        variant: str | ScrubbedText | None = None,
+        lane: str | None = None,
+        epoch_number: int | None = None,
+        flush_reason: str | None = None,
+        tier0_saved_tokens_est: int = 0,
+        esgl_saved_tokens_est: int = 0,
+    ) -> ChatResult:
+        """Send one logical chat request; always records one usage row."""
+        request_id = request_id or f"req-{uuid.uuid4().hex}"
+        session_id = session_id or self.session_id
+        project_hash = project_hash or self.project_hash
+        execution_mode = execution_mode or self.execution_mode
+        if execution_mode not in ("coding", "workflow", "multi-agent"):
+            execution_mode = "coding"
+
+        binding = resolve_model_binding(self.config, role, model_override=model)
+        candidates: list[tuple[ModelBinding, bool]] = [(binding, False)]
+        fallback_binding: ModelBinding | None = None
+        if allow_fallback and binding.fallback_model and role.lower() not in (
+            "fallback",
+            "worker_free",
+        ):
+            fallback_binding = resolve_model_binding(
+                self.config, "fallback", model_override=binding.fallback_model
+            )
+            if fallback_binding.model_id != binding.model_id:
+                candidates.append((fallback_binding, True))
+
+        scrubbed_messages = _scrub_messages(messages, self.vault)
+        started = time.perf_counter()
+        attempts = 0
+        last_binding = binding
+        last_error: RouterError | None = None
+        fallback_used = False
+
+        for candidate_index, (candidate, is_fallback) in enumerate(candidates):
+            last_binding = candidate
+            for retry in range(self.max_retries + 1):
+                attempts += 1
+                try:
+                    result = await self._attempt(
+                        candidate,
+                        scrubbed_messages,
+                        stream=stream,
+                        request_id=request_id,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        reasoning_effort=reasoning_effort,
+                        extra_body=extra_body,
+                    )
+                except RouterError as exc:
+                    last_error = exc
+                    if isinstance(exc, RouterHTTPError):
+                        retryable = exc.status_code in _RETRYABLE_STATUS
+                    elif isinstance(exc, RouterTransportError):
+                        retryable = True
+                    else:
+                        retryable = False
+                    if retryable and retry < self.max_retries:
+                        if self.retry_backoff_sec:
+                            await asyncio.sleep(self.retry_backoff_sec * (retry + 1))
+                        continue
+                    break
+                latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+                fallback_used = is_fallback
+                if is_fallback:
+                    candidate = candidate
+                result.latency_ms = latency_ms
+                result.attempts = attempts
+                result.fallback_used = fallback_used
+                self._record(
+                    request_id=request_id,
+                    binding=candidate,
+                    usage=result.usage,
+                    latency_ms=latency_ms,
+                    session_id=session_id,
+                    project_hash=project_hash,
+                    execution_mode=execution_mode,
+                    task_id=task_id,
+                    run_id=run_id,
+                    scenario=scenario,
+                    variant=variant,
+                    lane=lane,
+                    epoch_number=epoch_number,
+                    flush_reason=flush_reason,
+                    tier0_saved_tokens_est=tier0_saved_tokens_est,
+                    esgl_saved_tokens_est=esgl_saved_tokens_est,
+                )
+                return result
+            if candidate_index == len(candidates) - 1:
+                break
+
+        latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+        self._record(
+            request_id=request_id,
+            binding=last_binding,
+            usage=UsageMetrics(usage_status="failed", cost_usd_est=None),
+            latency_ms=latency_ms,
+            session_id=session_id,
+            project_hash=project_hash,
+            execution_mode=execution_mode,
+            task_id=task_id,
+            run_id=run_id,
+            scenario=scenario,
+            variant=variant,
+            lane=lane,
+            epoch_number=epoch_number,
+            flush_reason=flush_reason,
+            tier0_saved_tokens_est=tier0_saved_tokens_est,
+            esgl_saved_tokens_est=esgl_saved_tokens_est,
+        )
+        if last_error is not None:
+            raise last_error
+        raise RouterError("9Router request failed without an error")
+
+    async def _attempt(
+        self,
+        binding: ModelBinding,
+        messages: list[dict[str, Any]],
+        *,
+        stream: bool,
+        request_id: str,
+        max_tokens: int | None,
+        temperature: float | None,
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any,
+        reasoning_effort: str | None,
+        extra_body: Mapping[str, Any] | None,
+    ) -> ChatResult:
+        body = self._build_body(
+            binding,
+            messages,
+            stream=stream,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
+            extra_body=extra_body,
+            reasoning_effort=reasoning_effort,
+        )
+        if stream:
+            (
+                content,
+                tool_calls,
+                raw_usage,
+                finish_reason,
+                model_name,
+                response_id,
+            ) = await self._post_stream(body)
+        else:
+            payload, response_id, _ = await self._post_non_stream(body)
+            model_name = str(payload.get("model") or binding.model_id)
+            if payload.get("id"):
+                response_id = str(payload["id"])
+            choices = payload.get("choices")
+            choice = (
+                choices[0]
+                if isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+                else {}
+            )
+            message = choice.get("message") if isinstance(choice.get("message"), Mapping) else {}
+            content_value = message.get("content")
+            content = content_value if isinstance(content_value, str) else ""
+            tool_calls = _normalize_tool_calls(message.get("tool_calls"))
+            finish_reason = (
+                str(choice["finish_reason"])
+                if choice.get("finish_reason") is not None
+                else None
+            )
+            raw_usage = payload.get("usage") if isinstance(payload.get("usage"), Mapping) else None
+
+        usage = normalize_usage(
+            raw_usage,
+            buffer_tokens=self.buffer_tokens,
+            gateway_version=self.gateway_version,
+        )
+        return ChatResult(
+            request_id=request_id,
+            content=content,
+            model_id=str(model_name or binding.model_id),
+            provider=_provider_for(str(model_name or binding.model_id)),
+            agent_tier=binding.agent_tier,
+            usage=usage,
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            extra={"response_id": response_id} if response_id else {},
+        )

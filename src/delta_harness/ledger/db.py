@@ -1,18 +1,27 @@
-"""SQLite connection helpers and schema initialisation.
+"""SQLite connection helpers, schema initialisation and v0.1 insert helpers.
 
-This module only covers the database skeleton required by v0.1 task 1:
-creating the per-project ledger database and the global usage database
-using the exact schemas from PRD sections 6.1 and 6.2.
+All connections opened through :func:`connect` receive the PRAGMAs required by
+the PRD (``synchronous=NORMAL``, ``foreign_keys=ON``, ``busy_timeout=5000``).
+Lock-style operations must run inside :func:`immediate_transaction`
+(``BEGIN IMMEDIATE``).
 
-Callers must always pass an explicit database path; there is no implicit
-default to ``D:\\.delta_harness`` so tests and development runs stay inside
-temporary directories.
+Insert helpers only accept :class:`~delta_harness.compiler.vault.ScrubbedText`
+for free-text columns so secrets cannot reach SQLite by accident.  Callers
+remain responsible for committing/transaction boundaries.
 """
 
 from __future__ import annotations
 
+import re
 import sqlite3
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
+from typing import Any
+
+from delta_harness.compiler.vault import ScrubbedText
 
 _SCHEMA_DIR = Path(__file__).resolve().parent
 LEDGER_SCHEMA_PATH = _SCHEMA_DIR / "ledger_schema.sql"
@@ -65,3 +74,801 @@ def init_global_usage_db(db_path: str | Path) -> Path:
     Safe to call repeatedly: the schema is written with IF NOT EXISTS.
     """
     return _init_db(db_path, GLOBAL_USAGE_SCHEMA_PATH)
+
+
+@contextmanager
+def immediate_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run a block inside ``BEGIN IMMEDIATE`` (used for lock operations).
+
+    Commits on success and rolls back on error.  Any implicit transaction
+    already open on ``conn`` is committed first so ``BEGIN IMMEDIATE`` is valid.
+    """
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+# --- Scrub enforcement ------------------------------------------------------
+
+
+def _scrubbed(value: ScrubbedText, field_name: str) -> str:
+    if not isinstance(value, ScrubbedText):
+        raise TypeError(
+            f"{field_name} must be ScrubbedText, got {type(value).__name__}"
+        )
+    return value.text
+
+
+def _scrubbed_optional(value: ScrubbedText | None, field_name: str) -> str | None:
+    if value is None:
+        return None
+    return _scrubbed(value, field_name)
+
+
+def _from_scrubbed(value: str) -> ScrubbedText:
+    """Rewrap a scrubbed SQLite column for in-process callers.
+
+    Values in the ledger are written only through :func:`_scrubbed`; resume
+    queries therefore re-wrap them so callers never handle raw strings.
+    """
+    if not isinstance(value, str):
+        raise TypeError(f"expected scrubbed text column, got {type(value).__name__}")
+    return ScrubbedText._trusted(value)
+
+
+def _from_scrubbed_optional(value: str | None) -> ScrubbedText | None:
+    if value is None:
+        return None
+    return _from_scrubbed(value)
+
+
+def wrap_scrubbed_row(
+    row: sqlite3.Row, fields: Sequence[str]
+) -> dict[str, Any]:
+    """Convert selected text columns of a row into :class:`ScrubbedText`."""
+    data: dict[str, Any] = dict(row)
+    for field_name in fields:
+        if field_name in data and isinstance(data[field_name], str):
+            data[field_name] = _from_scrubbed(data[field_name])
+    return data
+
+
+# --- Per-project ledger inserts --------------------------------------------
+
+
+def insert_session(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    pinned_prefix_hash: str,
+    active_mode: str = "coding",
+    status: str = "active",
+) -> None:
+    conn.execute(
+        "INSERT INTO sessions (session_id, active_mode, status, pinned_prefix_hash) "
+        "VALUES (?, ?, ?, ?)",
+        (session_id, active_mode, status, pinned_prefix_hash),
+    )
+
+
+def insert_task(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    session_id: str,
+    status: str = "active",
+    budget_used: int = 0,
+    escalation_count: int = 0,
+) -> None:
+    conn.execute(
+        "INSERT INTO tasks "
+        "(task_id, session_id, status, budget_used, escalation_count) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (task_id, session_id, status, budget_used, escalation_count),
+    )
+
+
+def insert_epoch_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    epoch_number: int,
+    mode_at_epoch: str,
+    pinned_prefix_hash: str,
+    lane: str = "executor",
+    repo_map_l0: ScrubbedText | None = None,
+    handoff_summary: ScrubbedText | None = None,
+    capsule_token_estimate: int = 0,
+    flush_reason: str | None = "init",
+) -> None:
+    conn.execute(
+        "INSERT INTO epoch_snapshots "
+        "(session_id, lane, epoch_number, mode_at_epoch, pinned_prefix_hash, "
+        "repo_map_l0, handoff_summary, capsule_token_estimate, flush_reason) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            session_id,
+            lane,
+            epoch_number,
+            mode_at_epoch,
+            pinned_prefix_hash,
+            _scrubbed_optional(repo_map_l0, "repo_map_l0"),
+            _scrubbed_optional(handoff_summary, "handoff_summary"),
+            capsule_token_estimate,
+            flush_reason,
+        ),
+    )
+
+
+def insert_execution_transcript(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    epoch_number: int,
+    turn_index: int,
+    role: str,
+    content_scrubbed: ScrubbedText,
+    lane: str = "executor",
+    agent_role: str = "executor",
+    included_in_window: int = 1,
+    token_estimate: int = 0,
+    tool_calls_json_scrubbed: ScrubbedText | None = None,
+    tool_call_id: str | None = None,
+    task_id: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO execution_transcript "
+        "(session_id, lane, epoch_number, turn_index, agent_role, role, "
+        "content_scrubbed, included_in_window, token_estimate, "
+        "tool_calls_json_scrubbed, tool_call_id, task_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            session_id,
+            lane,
+            epoch_number,
+            turn_index,
+            agent_role,
+            role,
+            _scrubbed(content_scrubbed, "content_scrubbed"),
+            included_in_window,
+            token_estimate,
+            _scrubbed_optional(tool_calls_json_scrubbed, "tool_calls_json_scrubbed"),
+            tool_call_id,
+            task_id,
+        ),
+    )
+
+
+def insert_plan_artifact(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    plan_id: str,
+    planner_model: str,
+    target_files_json: ScrubbedText,
+    plan_markdown_scrubbed: ScrubbedText,
+    version: int = 1,
+    status: str = "draft",
+    user_feedback_scrubbed: ScrubbedText | None = None,
+    token_estimate: int = 0,
+    task_id: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO plan_artifacts "
+        "(plan_id, session_id, version, planner_model, status, "
+        "target_files_json, plan_markdown_scrubbed, user_feedback_scrubbed, "
+        "token_estimate, task_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            plan_id,
+            session_id,
+            version,
+            planner_model,
+            status,
+            _scrubbed(target_files_json, "target_files_json"),
+            _scrubbed(plan_markdown_scrubbed, "plan_markdown_scrubbed"),
+            _scrubbed_optional(user_feedback_scrubbed, "user_feedback_scrubbed"),
+            token_estimate,
+            task_id,
+        ),
+    )
+
+
+def insert_agent_learning(
+    conn: sqlite3.Connection,
+    *,
+    learning_id: str,
+    signature_hash: str,
+    category: str,
+    scope_tags: ScrubbedText,
+    rule_line_scrubbed: ScrubbedText | None = None,
+    dep_constraint: str | None = None,
+    hits: int = 1,
+    tier_status: str = "cold",
+) -> None:
+    conn.execute(
+        "INSERT INTO agent_learnings "
+        "(learning_id, signature_hash, category, scope_tags, dep_constraint, "
+        "rule_line_scrubbed, hits, tier_status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            learning_id,
+            signature_hash,
+            category,
+            _scrubbed(scope_tags, "scope_tags"),
+            dep_constraint,
+            _scrubbed_optional(rule_line_scrubbed, "rule_line_scrubbed"),
+            hits,
+            tier_status,
+        ),
+    )
+
+
+def insert_file_registry(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    file_id: str,
+    canonical_path: ScrubbedText,
+) -> None:
+    conn.execute(
+        "INSERT INTO file_registry (session_id, file_id, canonical_path) "
+        "VALUES (?, ?, ?)",
+        (session_id, file_id, _scrubbed(canonical_path, "canonical_path")),
+    )
+
+
+def insert_file_blob(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    content_sha256: str,
+    content_scrubbed: ScrubbedText,
+) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO file_blobs (session_id, content_sha256, content_scrubbed) "
+        "VALUES (?, ?, ?)",
+        (session_id, content_sha256, _scrubbed(content_scrubbed, "content_scrubbed")),
+    )
+
+
+def insert_file_ledger(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    file_id: str,
+    content_sha256: str,
+    zoom_level: str,
+    visible_line_ranges: str,
+    lane: str = "executor",
+    in_active_context: int = 1,
+    rehydrate_count: int = 0,
+    last_seen_epoch: int = 1,
+) -> None:
+    conn.execute(
+        "INSERT INTO file_ledger "
+        "(session_id, file_id, lane, content_sha256, zoom_level, "
+        "visible_line_ranges, in_active_context, rehydrate_count, "
+        "last_seen_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            session_id,
+            file_id,
+            lane,
+            content_sha256,
+            zoom_level,
+            visible_line_ranges,
+            in_active_context,
+            rehydrate_count,
+            last_seen_epoch,
+        ),
+    )
+
+
+def upsert_file_ledger(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    file_id: str,
+    content_sha256: str,
+    zoom_level: str,
+    visible_line_ranges: str,
+    lane: str = "executor",
+    in_active_context: int = 1,
+    rehydrate_count: int = 0,
+    last_seen_epoch: int = 1,
+) -> None:
+    """Insert or replace the per-(session, lane, file) ledger snapshot."""
+    conn.execute(
+        "INSERT INTO file_ledger "
+        "(session_id, file_id, lane, content_sha256, zoom_level, "
+        "visible_line_ranges, in_active_context, rehydrate_count, "
+        "last_seen_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(session_id, lane, file_id) DO UPDATE SET "
+        "content_sha256 = excluded.content_sha256, "
+        "zoom_level = excluded.zoom_level, "
+        "visible_line_ranges = excluded.visible_line_ranges, "
+        "in_active_context = excluded.in_active_context, "
+        "rehydrate_count = excluded.rehydrate_count, "
+        "last_seen_epoch = excluded.last_seen_epoch, "
+        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        (
+            session_id,
+            file_id,
+            lane,
+            content_sha256,
+            zoom_level,
+            visible_line_ranges,
+            in_active_context,
+            rehydrate_count,
+            last_seen_epoch,
+        ),
+    )
+
+
+def insert_action_receipt(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    receipt_id: str,
+    epoch_number: int,
+    tool_name: str,
+    command_or_target: ScrubbedText,
+    summary_pointer: ScrubbedText,
+    raw_bytes: int,
+    compiled_bytes: int,
+    artifact_scrubbed: ScrubbedText,
+    exit_code: int | None = None,
+    top_error: ScrubbedText | None = None,
+    lane: str = "executor",
+    turn_id: int | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO action_receipts "
+        "(receipt_id, session_id, epoch_number, tool_name, command_or_target, "
+        "exit_code, summary_pointer, top_error, raw_bytes, compiled_bytes, "
+        "artifact_scrubbed, lane, turn_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            receipt_id,
+            session_id,
+            epoch_number,
+            tool_name,
+            _scrubbed(command_or_target, "command_or_target"),
+            exit_code,
+            _scrubbed(summary_pointer, "summary_pointer"),
+            _scrubbed_optional(top_error, "top_error"),
+            raw_bytes,
+            compiled_bytes,
+            _scrubbed(artifact_scrubbed, "artifact_scrubbed"),
+            lane,
+            turn_id,
+        ),
+    )
+
+
+def insert_agent_task(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    session_id: str,
+    assigned_agent: str,
+    mode: str,
+    input_spec_json: ScrubbedText,
+    parent_task_id: str | None = None,
+    status: str = "pending",
+    output_payload_json: ScrubbedText | None = None,
+    error_message: ScrubbedText | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO agent_tasks "
+        "(task_id, session_id, parent_task_id, assigned_agent, mode, status, "
+        "input_spec_json, output_payload_json, error_message) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            task_id,
+            session_id,
+            parent_task_id,
+            assigned_agent,
+            mode,
+            status,
+            _scrubbed(input_spec_json, "input_spec_json"),
+            _scrubbed_optional(output_payload_json, "output_payload_json"),
+            _scrubbed_optional(error_message, "error_message"),
+        ),
+    )
+
+
+# --- Window queries and complete session resume -----------------------------
+
+_EPOCH_SCRUBBED_FIELDS = ("repo_map_l0", "handoff_summary")
+_TRANSCRIPT_SCRUBBED_FIELDS = ("content_scrubbed", "tool_calls_json_scrubbed")
+_PLAN_SCRUBBED_FIELDS = (
+    "target_files_json",
+    "plan_markdown_scrubbed",
+    "user_feedback_scrubbed",
+)
+_LEARNING_SCRUBBED_FIELDS = ("scope_tags", "rule_line_scrubbed")
+_REGISTRY_SCRUBBED_FIELDS = ("canonical_path",)
+_BLOB_SCRUBBED_FIELDS = ("content_scrubbed",)
+_RECEIPT_SCRUBBED_FIELDS = (
+    "command_or_target",
+    "summary_pointer",
+    "top_error",
+    "artifact_scrubbed",
+)
+_AGENT_TASK_SCRUBBED_FIELDS = (
+    "input_spec_json",
+    "output_payload_json",
+    "error_message",
+)
+_WORKFLOW_SCRUBBED_FIELDS = ("output_json", "validation_errors")
+_MUTEX_SCRUBBED_FIELDS = ("canonical_path",)
+
+
+def query_included_in_window(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    lane: str = "executor",
+    epoch_number: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return transcript turns still inside the append-only lane window."""
+    sql = (
+        "SELECT * FROM execution_transcript "
+        "WHERE session_id = ? AND lane = ? AND included_in_window = 1"
+    )
+    params: list[Any] = [session_id, lane]
+    if epoch_number is not None:
+        sql += " AND epoch_number = ?"
+        params.append(epoch_number)
+    sql += " ORDER BY turn_id ASC"
+    rows = conn.execute(sql, params).fetchall()
+    return [wrap_scrubbed_row(row, _TRANSCRIPT_SCRUBBED_FIELDS) for row in rows]
+
+
+def set_included_in_window(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    included_in_window: int,
+    lane: str = "executor",
+    turn_ids: Sequence[int] | None = None,
+    epoch_number: int | None = None,
+    before_epoch: int | None = None,
+) -> int:
+    """Mark transcript turns in/out of the lane window; returns row count."""
+    flag = 1 if int(included_in_window) else 0
+    sql = (
+        "UPDATE execution_transcript SET included_in_window = ? "
+        "WHERE session_id = ? AND lane = ? AND included_in_window <> ?"
+    )
+    params: list[Any] = [flag, session_id, lane, flag]
+    if turn_ids is not None:
+        ids = [int(turn_id) for turn_id in turn_ids]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        sql += f" AND turn_id IN ({placeholders})"
+        params.extend(ids)
+    if epoch_number is not None:
+        sql += " AND epoch_number = ?"
+        params.append(int(epoch_number))
+    if before_epoch is not None:
+        sql += " AND epoch_number < ?"
+        params.append(int(before_epoch))
+    cursor = conn.execute(sql, params)
+    return int(cursor.rowcount or 0)
+
+
+_SECRET_PLACEHOLDER_RE = re.compile(r"\[SEC_(\d+)\]")
+
+_SECRET_SCAN_TABLES: tuple[
+    tuple[str, str | None, tuple[str, ...]], ...
+] = (
+    ("action_receipts", "session_id", _RECEIPT_SCRUBBED_FIELDS),
+    ("agent_learnings", None, _LEARNING_SCRUBBED_FIELDS),
+    ("agent_tasks", "session_id", _AGENT_TASK_SCRUBBED_FIELDS),
+    ("epoch_snapshots", "session_id", _EPOCH_SCRUBBED_FIELDS),
+    ("execution_transcript", "session_id", _TRANSCRIPT_SCRUBBED_FIELDS),
+    ("file_blobs", "session_id", _BLOB_SCRUBBED_FIELDS),
+    ("file_mutex_locks", "session_id", _MUTEX_SCRUBBED_FIELDS),
+    ("file_registry", "session_id", _REGISTRY_SCRUBBED_FIELDS),
+    ("plan_artifacts", "session_id", _PLAN_SCRUBBED_FIELDS),
+    ("workflow_steps", "session_id", _WORKFLOW_SCRUBBED_FIELDS),
+)
+
+
+def max_secret_placeholder_id(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str | None = None,
+) -> int:
+    """Return the highest ``[SEC_NN]`` id stored in scrubbed SQLite columns.
+
+    When *session_id* is omitted every session (and session-less table such as
+    ``agent_learnings``) is scanned so a fresh :class:`LocalTokenVault` can
+    never allocate a placeholder that already exists in the database.
+    Missing tables/columns are ignored, which keeps the helper usable across
+    schema versions and against the global usage DB.
+    """
+    tables = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
+    highest = 0
+    for table, session_column, columns in _SECRET_SCAN_TABLES:
+        if table not in tables:
+            continue
+        for column in columns:
+            try:
+                if session_id is not None and session_column is not None:
+                    rows = conn.execute(
+                        f"SELECT {column} FROM {table} "
+                        f"WHERE {session_column} = ? AND {column} IS NOT NULL",
+                        (session_id,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL"
+                    ).fetchall()
+            except sqlite3.Error:
+                continue
+            for row in rows:
+                value = row[0]
+                if value is None:
+                    continue
+                for match in _SECRET_PLACEHOLDER_RE.finditer(str(value)):
+                    candidate = int(match.group(1))
+                    if candidate > highest:
+                        highest = candidate
+    return highest
+
+
+@dataclass(frozen=True)
+class ResumedSession:
+    """Complete session state reloaded from SQLite for ``--session`` resume."""
+
+    session: dict[str, Any]
+    tasks: list[dict[str, Any]]
+    epoch_snapshots: list[dict[str, Any]]
+    transcript: list[dict[str, Any]]
+    plan_artifacts: list[dict[str, Any]]
+    agent_learnings: list[dict[str, Any]]
+    file_registry: list[dict[str, Any]]
+    file_blobs: list[dict[str, Any]]
+    file_ledger: list[dict[str, Any]]
+    action_receipts: list[dict[str, Any]]
+    agent_tasks: list[dict[str, Any]]
+    file_mutex_locks: list[dict[str, Any]]
+    workflow_steps: list[dict[str, Any]]
+
+
+def resume_session(
+    conn: sqlite3.Connection, session_id: str
+) -> ResumedSession | None:
+    """Load every row belonging to a session, wrapping scrubbed fields."""
+    session_row = conn.execute(
+        "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()
+    if session_row is None:
+        return None
+
+    def rows(sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        return conn.execute(sql, params).fetchall()
+
+    epoch_snapshots = [
+        wrap_scrubbed_row(row, _EPOCH_SCRUBBED_FIELDS)
+        for row in rows(
+            "SELECT * FROM epoch_snapshots WHERE session_id = ? "
+            "ORDER BY lane ASC, epoch_number ASC",
+            (session_id,),
+        )
+    ]
+    transcript = [
+        wrap_scrubbed_row(row, _TRANSCRIPT_SCRUBBED_FIELDS)
+        for row in rows(
+            "SELECT * FROM execution_transcript WHERE session_id = ? "
+            "ORDER BY turn_id ASC",
+            (session_id,),
+        )
+    ]
+    plan_artifacts = [
+        wrap_scrubbed_row(row, _PLAN_SCRUBBED_FIELDS)
+        for row in rows(
+            "SELECT * FROM plan_artifacts WHERE session_id = ? "
+            "ORDER BY created_at ASC, version ASC",
+            (session_id,),
+        )
+    ]
+    agent_learnings = [
+        wrap_scrubbed_row(row, _LEARNING_SCRUBBED_FIELDS)
+        for row in rows("SELECT * FROM agent_learnings ORDER BY created_at ASC")
+    ]
+    file_registry = [
+        wrap_scrubbed_row(row, _REGISTRY_SCRUBBED_FIELDS)
+        for row in rows(
+            "SELECT * FROM file_registry WHERE session_id = ? ORDER BY file_id ASC",
+            (session_id,),
+        )
+    ]
+    file_blobs = [
+        wrap_scrubbed_row(row, _BLOB_SCRUBBED_FIELDS)
+        for row in rows(
+            "SELECT fb.* FROM file_blobs fb WHERE fb.session_id = ? "
+            "ORDER BY fb.session_id ASC, fb.content_sha256 ASC",
+            (session_id,),
+        )
+    ]
+    action_receipts = [
+        wrap_scrubbed_row(row, _RECEIPT_SCRUBBED_FIELDS)
+        for row in rows(
+            "SELECT * FROM action_receipts WHERE session_id = ? "
+            "ORDER BY created_at ASC, receipt_id ASC",
+            (session_id,),
+        )
+    ]
+    agent_tasks = [
+        wrap_scrubbed_row(row, _AGENT_TASK_SCRUBBED_FIELDS)
+        for row in rows(
+            "SELECT * FROM agent_tasks WHERE session_id = ? "
+            "ORDER BY created_at ASC, task_id ASC",
+            (session_id,),
+        )
+    ]
+    workflow_steps = [
+        wrap_scrubbed_row(row, _WORKFLOW_SCRUBBED_FIELDS)
+        for row in rows(
+            "SELECT * FROM workflow_steps WHERE session_id = ? "
+            "ORDER BY step_run_id ASC",
+            (session_id,),
+        )
+    ]
+    return ResumedSession(
+        session=dict(session_row),
+        tasks=[dict(row) for row in rows(
+            "SELECT * FROM tasks WHERE session_id = ? ORDER BY task_id ASC",
+            (session_id,),
+        )],
+        epoch_snapshots=epoch_snapshots,
+        transcript=transcript,
+        plan_artifacts=plan_artifacts,
+        agent_learnings=agent_learnings,
+        file_registry=file_registry,
+        file_blobs=file_blobs,
+        file_ledger=[dict(row) for row in rows(
+            "SELECT * FROM file_ledger WHERE session_id = ? "
+            "ORDER BY lane ASC, file_id ASC",
+            (session_id,),
+        )],
+        action_receipts=action_receipts,
+        agent_tasks=agent_tasks,
+        file_mutex_locks=[
+            wrap_scrubbed_row(row, _MUTEX_SCRUBBED_FIELDS)
+            for row in rows(
+                "SELECT * FROM file_mutex_locks WHERE session_id = ? "
+                "ORDER BY canonical_path ASC",
+                (session_id,),
+            )
+        ],
+        workflow_steps=workflow_steps,
+    )
+
+
+# --- Global usage telemetry inserts ----------------------------------------
+
+
+def insert_usage_event(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    project_hash: str,
+    session_id: str,
+    execution_mode: str,
+    agent_tier: str,
+    provider: str,
+    model_id: str,
+    source: str = "delta_harness",
+    raw_input_tokens: int | None = None,
+    gateway_buffer_applied: int = 0,
+    gateway_version: str | None = None,
+    input_tokens: int | None = None,
+    cached_tokens: int | None = None,
+    cache_write_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
+    output_tokens: int | None = None,
+    tier0_saved_tokens_est: int = 0,
+    esgl_saved_tokens_est: int = 0,
+    cost_usd_est: float | None = None,
+    usage_status: str = "exact",
+    latency_ms: int | None = None,
+    recorded_date: str | None = None,
+    task_id: ScrubbedText | None = None,
+    run_id: ScrubbedText | None = None,
+    scenario: ScrubbedText | None = None,
+    variant: ScrubbedText | None = None,
+    lane: str | None = None,
+    epoch_number: int | None = None,
+    flush_reason: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO llm_usage_events "
+        "(request_id, project_hash, session_id, execution_mode, agent_tier, "
+        "source, provider, model_id, raw_input_tokens, gateway_buffer_applied, "
+        "gateway_version, input_tokens, cached_tokens, output_tokens, "
+        "tier0_saved_tokens_est, esgl_saved_tokens_est, cost_usd_est, "
+        "usage_status, latency_ms, recorded_date, task_id, run_id, scenario, "
+        "variant, lane, epoch_number, flush_reason, reasoning_tokens, "
+        "cache_write_tokens) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+        "?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            request_id,
+            project_hash,
+            session_id,
+            execution_mode,
+            agent_tier,
+            source,
+            provider,
+            model_id,
+            raw_input_tokens,
+            gateway_buffer_applied,
+            gateway_version,
+            input_tokens,
+            cached_tokens,
+            output_tokens,
+            tier0_saved_tokens_est,
+            esgl_saved_tokens_est,
+            cost_usd_est,
+            usage_status,
+            latency_ms,
+            recorded_date or date.today().isoformat(),
+            _scrubbed_optional(task_id, "task_id"),
+            _scrubbed_optional(run_id, "run_id"),
+            _scrubbed_optional(scenario, "scenario"),
+            _scrubbed_optional(variant, "variant"),
+            lane,
+            epoch_number,
+            flush_reason,
+            reasoning_tokens,
+            cache_write_tokens,
+        ),
+    )
+
+
+def insert_model_pricing(
+    conn: sqlite3.Connection,
+    *,
+    model_id: str,
+    provider: str,
+    price_miss_per_1m: float,
+    price_hit_per_1m: float,
+    price_out_per_1m: float,
+    effective_from: str,
+    currency: str = "IDR",
+    price_write_per_1m: float = 0.0,
+) -> None:
+    conn.execute(
+        "INSERT INTO model_pricing_history "
+        "(model_id, provider, currency, price_miss_per_1m, price_hit_per_1m, "
+        "price_write_per_1m, price_out_per_1m, effective_from) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            model_id,
+            provider,
+            currency,
+            price_miss_per_1m,
+            price_hit_per_1m,
+            price_write_per_1m,
+            price_out_per_1m,
+            effective_from,
+        ),
+    )

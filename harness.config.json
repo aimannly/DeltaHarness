@@ -1,0 +1,124 @@
+{
+  "gateway": {
+    "base_url": "http://localhost:20128/v1",
+    "timeout_sec": 120,
+    "version": "0.6.3"
+  },
+  "models": {
+    "default_single_lane_role": "executor",
+    "planner": {
+      "id": "kenari/deepseek-v4-1-flash-1214",
+      "context_limit": 120000,
+      "output_limit": 16000,
+      "reasoning_effort": "high",
+      "currency": "IDR",
+      "price_miss_per_1m": 3250,
+      "price_hit_per_1m": 95,
+      "price_write_per_1m": 0,
+      "price_out_per_1m": 6000,
+      "fallback": "kenari/glm-5-3-flash"
+    },
+    "executor": {
+      "id": "kenari/muse-ember-1-1",
+      "context_limit": 120000,
+      "output_limit": 16000,
+      "reasoning_effort": "low",
+      "currency": "IDR",
+      "price_miss_per_1m": 1500,
+      "price_hit_per_1m": 50,
+      "price_write_per_1m": 0,
+      "price_out_per_1m": 5500,
+      "fallback": "kenari/deepseek-v4-1-flash-1214"
+    },
+    "worker_free": [
+      "deepseek-v4.1-flash-free",
+      "oc/muse-ember-1.1-free"
+    ]
+  },
+  "planner_executor": {
+    "require_plan_approval": true,
+    "max_plan_tokens": 800,
+    "escalate_after_same_error": 2,
+    "max_escalations": 2,
+    "read_only_planner": true,
+    "separate_context_lanes": true
+  },
+  "memory": {
+    "checkpoint_file": "AGENTS_CHECKPOINT.md",
+    "checkpoint_max_tokens": 600,
+    "checkpoint_max_lines": 60,
+    "checkpoint_read_once_ttl": true,
+    "learnings_file": "AGENT_LEARNINGS.md",
+    "learnings_max_active_rules": 30,
+    "learnings_promote_after_hits": 2,
+    "learnings_graduate_tier0_hits": 3,
+    "learnings_evict_days": 60,
+    "learnings_jit_top_k": 5,
+    "net_memory_roi_max_pct": 3.0
+  },
+  "guard": {
+    "max_turns_per_task": 30,
+    "max_tokens_per_task": 500000,
+    "max_same_error": 3,
+    "max_tokens_per_day": 2000000,
+    "deny_paths": [
+      "**/.env*",
+      "**/*.pem",
+      "**/*.key",
+      "**/credentials/**",
+      "**/.ssh/**",
+      "**/.aws/**",
+      "**/.npmrc",
+      "**/.git-credentials",
+      "**/.netrc",
+      "**/*.pfx",
+      "**/*.tfstate*"
+    ]
+  },
+  "runtime": {
+    "default_mode": "coding",
+    "approval_policy": "workspace_auto",
+    "global_usage_db": "D:\\.delta_harness\\global_usage.db",
+    "max_concurrent_subagents": 3,
+    "gateway_prompt_buffer_tokens": 2000
+  },
+  "ledger": {
+    "db_path": ".delta_harness/ledger.db",
+    "safety_margin_tokens": 4000,
+    "auto_promote_after_rehydrates": 2
+  },
+  "tool_output": {
+    "max_lines_raw": 200,
+    "max_bytes_raw": 10000,
+    "receipt_preview_lines": 3,
+    "precompile_json_to_tsv": true
+  },
+  "watcher_ignore": [
+    "**/__pycache__/**",
+    "**/.delta_harness/**",
+    "**/.git/**",
+    "**/.venv/**",
+    "**/node_modules/**",
+    "**/*.log",
+    "**/*.png",
+    "**/*.jpg",
+    "**/*.bak"
+  ],
+  "jit_rules": {
+    "sources": [
+      "AGENTS.md",
+      "SECURITY.md",
+      "AGENT_LEARNINGS.md",
+      "AGENTS_CHECKPOINT.md"
+    ],
+    "default_always_on": [
+      "AGENTS.md#core"
+    ]
+  },
+  "vault": {
+    "enabled": true,
+    "redact_entropy_min_hex": 3.0,
+    "redact_entropy_min_base64": 4.5,
+    "custom_patterns_file": ".delta_harness/vault_patterns.toml"
+  }
+}

@@ -16,6 +16,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'completed', 'cancelled')),
+    budget_used INTEGER NOT NULL DEFAULT 0,
+    escalation_count INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS epoch_snapshots (
     epoch_id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -47,7 +56,8 @@ CREATE TABLE IF NOT EXISTS execution_transcript (
     tool_calls_json_scrubbed TEXT,
     tool_call_id TEXT,
     task_id TEXT,
-    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS plan_artifacts (
@@ -64,6 +74,7 @@ CREATE TABLE IF NOT EXISTS plan_artifacts (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     task_id TEXT,
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
+    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE SET NULL,
     PRIMARY KEY (session_id, plan_id, version)
 );
 
@@ -80,15 +91,6 @@ CREATE TABLE IF NOT EXISTS agent_learnings (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
-CREATE TABLE IF NOT EXISTS tasks (
-    task_id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'completed', 'cancelled')),
-    budget_used INTEGER NOT NULL DEFAULT 0,
-    escalation_count INTEGER NOT NULL DEFAULT 0,
-    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
-);
-
 CREATE TABLE IF NOT EXISTS file_registry (
     session_id TEXT NOT NULL,
     file_id TEXT NOT NULL,
@@ -99,8 +101,11 @@ CREATE TABLE IF NOT EXISTS file_registry (
 );
 
 CREATE TABLE IF NOT EXISTS file_blobs (
-    content_sha256 TEXT PRIMARY KEY,
-    content_scrubbed TEXT NOT NULL
+    session_id TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    content_scrubbed TEXT NOT NULL,
+    PRIMARY KEY (session_id, content_sha256),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS file_ledger (
@@ -116,7 +121,8 @@ CREATE TABLE IF NOT EXISTS file_ledger (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
     PRIMARY KEY (session_id, lane, file_id),
-    FOREIGN KEY (session_id, file_id) REFERENCES file_registry(session_id, file_id) ON DELETE CASCADE
+    FOREIGN KEY (session_id, file_id) REFERENCES file_registry(session_id, file_id) ON DELETE CASCADE,
+    FOREIGN KEY (session_id, content_sha256) REFERENCES file_blobs(session_id, content_sha256)
 );
 
 CREATE TABLE IF NOT EXISTS action_receipts (
