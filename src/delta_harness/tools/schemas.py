@@ -13,6 +13,7 @@ LOCKED_TOOL_NAMES: tuple[str, ...] = (
     "rehydrate_ref",
     "read_zoom",
     "patch_symbol",
+    "ripgrep",
 )
 
 
@@ -88,6 +89,47 @@ def read_zoom_schema() -> dict[str, Any]:
                 },
             },
             "required": ["path"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def ripgrep_schema() -> dict[str, Any]:
+    """Schema for the read-only ripgrep search tool."""
+    return {
+        "name": "ripgrep",
+        "description": (
+            "Read-only regex search across workspace files. Respects "
+            "deny_paths and watcher_ignore, scrubs secrets and returns an "
+            "RCPT-XX pointer for large output."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Regular expression to search for.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "File or directory relative to workspace (default .).",
+                },
+                "glob": {
+                    "type": "string",
+                    "description": "Optional file glob filter, e.g. *.py.",
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Case-sensitive search (default true).",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5000,
+                    "description": "Maximum match lines to return.",
+                },
+            },
+            "required": ["pattern"],
             "additionalProperties": False,
         },
     }
@@ -211,6 +253,10 @@ def tool_schemas() -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": patch_symbol_schema(),
+        },
+        {
+            "type": "function",
+            "function": ripgrep_schema(),
         },
     ]
     return tools

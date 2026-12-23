@@ -806,6 +806,7 @@ def test_tool_schemas_cover_locked_toolset() -> None:
         "rehydrate_ref",
         "read_zoom",
         "patch_symbol",
+        "ripgrep",
     )
     for schema in schemas:
         assert schema["type"] == "function"

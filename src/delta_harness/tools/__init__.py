@@ -24,11 +24,13 @@ from delta_harness.tools.receipts import (
     inspect_receipt,
     rehydrate_ref,
 )
+from delta_harness.tools.ripgrep import ripgrep
 from delta_harness.tools.schemas import (
     LOCKED_TOOL_NAMES,
     patch_symbol_schema,
     read_zoom_schema,
     rehydrate_ref_schema,
+    ripgrep_schema,
     tool_schemas,
 )
 from delta_harness.tools.shell import shell
@@ -57,6 +59,8 @@ __all__ = [
     "rehydrate_ref",
     "rehydrate_ref_schema",
     "replace_text",
+    "ripgrep",
+    "ripgrep_schema",
     "shell",
     "tool_schemas",
     "write_file",

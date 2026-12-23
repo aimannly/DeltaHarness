@@ -49,6 +49,7 @@ from delta_harness.tools import (
     read_zoom,
     rehydrate_ref,
     replace_text,
+    ripgrep,
     shell,
     tool_schemas,
     write_file,
@@ -66,8 +67,8 @@ app = typer.Typer(
 SYSTEM_PROMPT = (
     "You are DeltaHarness in single-lane executor mode. Use the provided tools "
     "(read_file, write_file, replace_text, shell, inspect_receipt, rehydrate_ref, "
-    "read_zoom, patch_symbol) carefully. Prefer read_zoom (L0/L1/L2) to inspect "
-    "large source files and patch_symbol for symbol-scoped edits. Large tool "
+    "read_zoom, patch_symbol, ripgrep) carefully. Prefer read_zoom (L0/L1/L2) to inspect "
+    "large source files, ripgrep for broad read-only search, and patch_symbol for symbol-scoped edits. Large tool "
     "outputs arrive as RCPT-XX pointers; call inspect_receipt or rehydrate_ref "
     "when you need more detail. Shell commands and protected files require "
     "manual user confirmation. Never repeat the same failing action three times."
@@ -433,6 +434,38 @@ def execute_tool_call(
             confirm_fn=confirm_fn,
             conn=conn,
             session_id=session_id,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "ripgrep":
+        pattern = _arg_str(arguments, "pattern")
+        assert pattern is not None
+        path = _arg_str(arguments, "path", required=False) or "."
+        glob_filter = _arg_str(arguments, "glob", required=False)
+        raw_case = arguments.get("case_sensitive", True)
+        if not isinstance(raw_case, bool):
+            raise ToolError(
+                "argument 'case_sensitive' must be a boolean",
+                code="invalid_arguments",
+            )
+        max_results = _arg_int(arguments, "max_results", default=500) or 500
+        if max_results > 5000:
+            raise ToolError(
+                "argument 'max_results' must be <= 5000",
+                code="invalid_arguments",
+            )
+        return ripgrep(
+            pattern,
+            path,
+            glob=glob_filter,
+            case_sensitive=raw_case,
+            max_results=max_results,
+            guard=path_guard,
+            vault=vault,
+            conn=conn,
+            session_id=session_id,
+            config=config,
+            workspace=workspace,
             epoch_number=epoch_number,
             lane=lane,
         )
