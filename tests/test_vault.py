@@ -266,6 +266,140 @@ def test_scrub_returns_safe_placeholder_for_all_dummy_secrets() -> None:
     assert "SEC_" in scrubbed.text
 
 
+# --- Credential URLs --------------------------------------------------------
+
+
+def test_credential_url_scrubs_only_password_and_restores_origin(
+    tmp_path: Path,
+) -> None:
+    vault = make_vault()
+    origin = tmp_path / "db.conf"
+    origin.write_text("", encoding="utf-8")
+    url = "postgres://admin:S3cretPass@db.local:5432/app"
+
+    result = vault.scrub(f"DSN={url}", origin_path=origin)
+    assert result.text == "DSN=postgres://admin:[SEC_01]@db.local:5432/app"
+    assert "S3cretPass" not in result.text
+    assert "admin" in result.text
+    assert "db.local:5432/app" in result.text
+    assert vault.restore_for_write(result, origin) == f"DSN={url}"
+
+    other = tmp_path / "other.conf"
+    other.write_text("", encoding="utf-8")
+    with pytest.raises(WriteBackViolation):
+        vault.restore_for_write(result, other)
+
+
+def test_credential_url_password_never_reaches_http_or_sqlite(tmp_path: Path) -> None:
+    import asyncio
+    import json
+
+    import httpx
+
+    from delta_harness.ledger import db
+    from delta_harness.router import NineRouterClient
+    from delta_harness.tools.files import write_file
+    from delta_harness.tools.path_guard import PathGuard
+    from delta_harness.tools.receipts import create_receipt
+
+    vault = make_vault()
+    origin = tmp_path / "db.conf"
+    origin.write_text("", encoding="utf-8")
+    password = "S3cretPass"
+    url = f"postgres://admin:{password}@db.local:5432/app"
+    seen: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "url-1",
+                "model": "kenari/muse-ember-1-1",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 3000, "completion_tokens": 5},
+            },
+        )
+
+    usage_db = tmp_path / "global_usage.db"
+    client = NineRouterClient(
+        make_config_for_router(),
+        usage_db_path=usage_db,
+        vault=vault,
+        transport=httpx.MockTransport(handler),
+        retry_backoff_sec=0.0,
+    )
+    asyncio.run(
+        client.chat(
+            [{"role": "user", "content": f"DSN={url}"}],
+            request_id="req-url",
+        )
+    )
+    payload = seen[0].decode("utf-8")
+    assert password not in payload
+    assert "[SEC_01]" in payload
+
+    ledger_path = tmp_path / "ledger.db"
+    db.init_ledger_db(ledger_path)
+    conn = db.connect(ledger_path)
+    try:
+        db.insert_session(conn, session_id="S-url", pinned_prefix_hash="h")
+        scrubbed = vault.scrub(f"DSN={url}", origin_path=origin)
+        db.insert_execution_transcript(
+            conn,
+            session_id="S-url",
+            epoch_number=1,
+            turn_index=1,
+            role="user",
+            content_scrubbed=scrubbed,
+        )
+        create_receipt(
+            conn,
+            vault,
+            session_id="S-url",
+            tool_name="shell",
+            command_or_target=f"psql {url}",
+            raw_output=f"DSN={url}\nAssertionError: database down",
+            exit_code=1,
+        )
+        conn.commit()
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        ]
+        dump = []
+        for table in tables:
+            for row in conn.execute(f'SELECT * FROM "{table}"'):
+                dump.append(repr(tuple(row)))
+        assert password not in "\n".join(dump)
+    finally:
+        conn.close()
+
+    written = write_file(
+        origin,
+        scrubbed.text,
+        guard=PathGuard(tmp_path),
+        vault=vault,
+        workspace=tmp_path,
+    )
+    assert "wrote" in written
+    assert origin.read_text(encoding="utf-8") == f"DSN={url}"
+
+
+def make_config_for_router() -> dict:
+    from delta_harness.config import load_config
+
+    config_path = Path(__file__).resolve().parents[1] / "harness.config.json"
+    return load_config(config_path)
+
+
 # --- Seeding above persisted [SEC_XX] placeholders --------------------------
 
 

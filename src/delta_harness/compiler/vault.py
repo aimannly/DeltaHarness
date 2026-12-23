@@ -95,6 +95,16 @@ _PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_CREDENTIAL_URL_RE = re.compile(
+    r"""(?ix)
+    \b[a-z][a-z0-9+.-]*://
+    [^/@\s?#:]*
+    :
+    (?P<password>[^@/\s?#"'<>]+)
+    @
+    """
+)
+
 _KEYWORD_ASSIGN_RE = re.compile(
     r"""(?ix)
     (?<![A-Za-z0-9_])
@@ -284,6 +294,9 @@ class LocalTokenVault:
         origin = _canonical_path(origin_path) if origin_path is not None else None
 
         candidates: list[tuple[int, int, int]] = []  # (start, end, priority)
+
+        for match in _CREDENTIAL_URL_RE.finditer(cleaned):
+            candidates.append((match.start("password"), match.end("password"), 4))
 
         for pattern in _PREFIX_PATTERNS:
             for match in pattern.finditer(cleaned):
