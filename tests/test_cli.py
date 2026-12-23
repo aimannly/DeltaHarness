@@ -801,6 +801,58 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
     assert "Meter Token" in stream.getvalue()
 
 
+def test_shell_loop_guard_ignores_receipt_id_in_signature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = {"n": 0}
+
+    def fake_execute(*args: Any, **kwargs: Any) -> str:
+        receipt["n"] += 1
+        return (
+            f"[RCPT-{receipt['n']:02d}] shell: run-task | exit: 1\n"
+            "summary: AssertionError: failed\n"
+            "top_err: AssertionError: failed\n"
+            "raw_bytes: 100 | compiled_bytes: 50"
+        )
+
+    monkeypatch.setattr("delta_harness.cli.execute_tool_call", fake_execute)
+    call = make_tool_call("call-shell", "shell", {"command": "run-task"})
+    fake = FakeClient([make_result(tool_calls=[call]) for _ in range(3)])
+    session, _, _ = make_session(tmp_path, fake)
+    response = session.process_message("repeat failing shell")
+    assert response.startswith("Loop Guard:")
+    assert len(fake.calls) == 3
+    session.close()
+
+
+def test_shell_loop_guard_keeps_different_top_errors_separate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = {"n": 0}
+    errors = iter(["AssertionError: first", "ValueError: second"] * 2)
+
+    def fake_execute(*args: Any, **kwargs: Any) -> str:
+        receipt["n"] += 1
+        top = next(errors)
+        return (
+            f"[RCPT-{receipt['n']:02d}] shell: run-task | exit: 1\n"
+            f"summary: {top}\n"
+            f"top_err: {top}\n"
+            "raw_bytes: 100 | compiled_bytes: 50"
+        )
+
+    monkeypatch.setattr("delta_harness.cli.execute_tool_call", fake_execute)
+    call = make_tool_call("call-shell", "shell", {"command": "run-task"})
+    fake = FakeClient(
+        [make_result(tool_calls=[call]) for _ in range(4)] + [make_result("done")]
+    )
+    session, _, _ = make_session(tmp_path, fake)
+    response = session.process_message("alternate failing shell")
+    assert response == "done"
+    assert len(fake.calls) == 5
+    session.close()
+
+
 def test_malformed_tool_json_is_structured_and_trips_loop_guard(tmp_path: Path) -> None:
     bad_call = [make_tool_call("bad-1", "read_file", "{not json")]
     fake = FakeClient(

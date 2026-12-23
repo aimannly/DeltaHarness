@@ -765,8 +765,17 @@ class HarnessSession:
         if name == "shell":
             match = re.search(r"\|\s*exit:\s*(-?\d+)", text)
             if match and int(match.group(1)) != 0:
-                lines = text.splitlines()
-                return normalize_error(lines[0] if lines else text)
+                lines = [line.strip() for line in text.splitlines() if line.strip()]
+                header = re.sub(
+                    r"^\[RCPT-\d+\]\s*", "", lines[0] if lines else text.strip()
+                )
+                details = [
+                    line
+                    for line in lines[1:]
+                    if line.lower().startswith(("summary:", "top_err:"))
+                ]
+                signature = " | ".join(part for part in [header, *details] if part)
+                return normalize_error(signature)
         return None
 
     def _process_tool_calls(self, tool_calls: list[dict[str, Any]]) -> None:
