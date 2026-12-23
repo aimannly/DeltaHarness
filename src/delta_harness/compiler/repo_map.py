@@ -9,11 +9,15 @@ supported languages.  No network or LLM is involved.
 from __future__ import annotations
 
 import os
-import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from delta_harness.compiler.ignore_patterns import (
+    DEFAULT_WATCHER_IGNORE,
+    is_watched_ignored,
+    watcher_ignore_patterns,
+)
 from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.config import find_config, load_config
 from delta_harness.tools.ast_zoom import Symbol, detect_language, extract_symbols
@@ -25,67 +29,10 @@ __all__ = [
     "repo_map_l0",
 ]
 
-DEFAULT_WATCHER_IGNORE: tuple[str, ...] = (
-    "**/__pycache__/**",
-    "**/.delta_harness/**",
-    "**/.git/**",
-    "**/.venv/**",
-    "**/node_modules/**",
-    "**/*.log",
-    "**/*.png",
-    "**/*.jpg",
-    "**/*.bak",
-)
-
 _MAX_FILE_BYTES_DEFAULT = 262_144
 _MAX_FILES_DEFAULT = 200
 _MAX_CHARS_DEFAULT = 16_000
 _MAX_SYMBOLS_PER_FILE = 8
-
-
-def _glob_regex(pattern: str) -> re.Pattern[str]:
-    pat = str(pattern).replace("\\", "/")
-    if pat.startswith("./"):
-        pat = pat[2:]
-    out: list[str] = ["^"]
-    i = 0
-    while i < len(pat):
-        char = pat[i]
-        if char == "*":
-            if i + 1 < len(pat) and pat[i + 1] == "*":
-                if i + 2 < len(pat) and pat[i + 2] == "/":
-                    out.append("(?:.*/)?")
-                    i += 3
-                else:
-                    out.append(".*")
-                    i += 2
-            else:
-                out.append("[^/]*")
-                i += 1
-        elif char == "?":
-            out.append("[^/]")
-            i += 1
-        else:
-            out.append(re.escape(char))
-            i += 1
-    out.append("$")
-    return re.compile("".join(out), re.IGNORECASE)
-
-
-def is_watched_ignored(rel_path: str, patterns: Sequence[str]) -> bool:
-    """Return True when ``rel_path`` matches any watcher ignore glob."""
-    candidate = str(rel_path).replace("\\", "/")
-    while candidate.startswith("./"):
-        candidate = candidate[2:]
-    for pattern in patterns:
-        regex = _glob_regex(str(pattern))
-        if regex.match(candidate):
-            return True
-        # Directories are tested with a trailing slash while walking so
-        # patterns like ``**/__pycache__/**`` prune the whole subtree.
-        if not candidate.endswith("/") and regex.match(candidate + "/"):
-            return True
-    return False
 
 
 def _resolve_config(
@@ -103,22 +50,7 @@ def _resolve_config(
 
 
 def _ignore_patterns(config: Mapping[str, Any]) -> tuple[str, ...]:
-    raw = config.get("watcher_ignore") if isinstance(config, Mapping) else None
-    if isinstance(raw, (list, tuple)):
-        patterns = [str(item) for item in raw if str(item).strip()]
-    else:
-        patterns = list(DEFAULT_WATCHER_IGNORE)
-    # Repo map L0 must never read denied credential/key files even though it
-    # only emits a one-line outline.  Reuse the path-guard deny globs too.
-    guard = config.get("guard") if isinstance(config, Mapping) else None
-    if isinstance(guard, Mapping):
-        deny = guard.get("deny_paths")
-        if isinstance(deny, (list, tuple)):
-            for item in deny:
-                text = str(item)
-                if text.strip() and text not in patterns:
-                    patterns.append(text)
-    return tuple(patterns)
+    return watcher_ignore_patterns(dict(config) if config else {})
 
 
 def _read_text(path: Path, max_bytes: int) -> str | None:

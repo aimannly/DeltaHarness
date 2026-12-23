@@ -93,12 +93,29 @@ def test_normal_workspace_file_is_allowed(guard: PathGuard, workspace: Path) -> 
         ("PROGRA~1/app.py", "invalid_path:short_name_8_3"),
         ("src/APP~1.py", "invalid_path:short_name_8_3"),
         ("\\\\?\\C:\\project\\DeltaHarness\\.env", "invalid_path:extended_path_prefix"),
-        ("\\\\.\\NUL", "invalid_path:device_path_prefix"),
     ],
 )
 def test_windows_path_bypass_syntax_is_rejected(
     guard: PathGuard, raw: str, reason: str
 ) -> None:
+    result = guard.check(raw, operation="read")
+    assert result.denied
+    assert result.reason == reason
+    with pytest.raises(PathDenied):
+        guard.require(raw, operation="read")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only device path")
+@pytest.mark.parametrize(
+    "raw,reason",
+    [
+        ("\\\\.\\NUL", "invalid_path:device_path_prefix"),
+    ],
+)
+def test_windows_device_path_is_rejected(
+    guard: PathGuard, raw: str, reason: str
+) -> None:
+    """``\\\\.\\NUL`` is rejected on Windows; not applicable to non-Windows."""
     result = guard.check(raw, operation="read")
     assert result.denied
     assert result.reason == reason

@@ -277,6 +277,18 @@ def execute_tool_call(
     """Dispatch one locked tool call; raises ToolError on failure."""
     if name not in LOCKED_TOOL_NAMES:
         raise ToolError(f"unknown or unlocked tool: {name}", code="unknown_tool")
+    runtime_cfg = config.get("runtime", {}) if isinstance(config, Mapping) else {}
+    denied_tools = (
+        runtime_cfg.get("denied_tools", ())
+        if isinstance(runtime_cfg, Mapping)
+        else ()
+    )
+    if isinstance(denied_tools, (list, tuple, set)) and name in {
+        str(item) for item in denied_tools
+    }:
+        raise ToolError(
+            f"tool {name!r} is denied by configuration", code="tool_denied"
+        )
     if name == "read_file":
         path = _arg_str(arguments, "path")
         assert path is not None

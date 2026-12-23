@@ -210,6 +210,10 @@ def test_build_opencode_config_isolated_and_pinned() -> None:
         config, EXEC_MODEL, HARNESS_OPENCODE_PLAIN
     )
     assert plain["model"] == f"9router/{EXEC_MODEL}"
+    assert plain["permissions"] == [
+        {"action": "shell", "resource": "*", "effect": "deny"},
+        {"action": "execute", "resource": "*", "effect": "deny"},
+    ]
     provider = plain["providers"]["9router"]
     assert provider["package"] == "aisdk:@ai-sdk/openai-compatible"
     assert provider["settings"] == {
@@ -227,6 +231,7 @@ def test_build_opencode_config_isolated_and_pinned() -> None:
         config, EXEC_MODEL, HARNESS_OPENCODE_DCP
     )
     assert dcp["plugins"] == [DCP_PLUGIN_SPEC]
+    assert dcp["permissions"] == plain["permissions"]
     assert "plugins" not in harnesses_mod.build_opencode_config(
         config, EXEC_MODEL, HARNESS_OPENCODE_PLAIN
     )
@@ -254,6 +259,8 @@ def test_config_writers_isolate_paths_and_do_not_mutate_input(tmp_path: Path) ->
     assert config_path.is_file()
     assert usage_db == workspace / ".delta_harness" / "global_usage.db"
     assert copied["runtime"]["global_usage_db"] == str(usage_db)
+    assert copied["runtime"]["denied_tools"] == ["shell", "execute"]
+    assert "denied_tools" not in config["runtime"]
     assert copied["ledger"]["db_path"] == ".delta_harness/ledger.db"
     assert copied["models"]["executor"]["id"] == EXEC_MODEL
     written = json.loads(config_path.read_text(encoding="utf-8"))

@@ -6,6 +6,8 @@ import copy
 import json
 import os
 import re
+import subprocess
+import sys
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -1677,3 +1679,71 @@ def test_tool_error_json_shape() -> None:
     }
     simple = json.loads(tool_error_json("oops", "failed"))
     assert simple == {"ok": False, "error": "oops", "message": "failed"}
+
+
+# --- Fresh-process import regression (circular repo_map/ripgrep) -------------
+
+
+def _run_fresh_python(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+
+
+def test_cli_import_in_fresh_process_has_no_circular_import() -> None:
+    result = _run_fresh_python(
+        "-c",
+        "import delta_harness.cli; print('imported')",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "imported" in result.stdout
+
+
+def test_cli_help_in_fresh_process_has_no_circular_import() -> None:
+    result = _run_fresh_python("-m", "delta_harness.cli", "--help")
+    assert result.returncode == 0, result.stderr
+    assert "--model" in result.stdout
+    assert "--config" in result.stdout
+
+
+def test_configured_denied_tools_block_shell_before_confirmation(
+    tmp_path: Path,
+) -> None:
+    from delta_harness.tools.base import ephemeral_ledger
+    from delta_harness.tools.path_guard import PathGuard
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    config = copy.deepcopy(load_config(CONFIG_PATH))
+    config["runtime"]["denied_tools"] = ["shell", "execute"]
+    prompts: list[str] = []
+
+    def confirm(prompt: str) -> bool:
+        prompts.append(prompt)
+        return True
+
+    conn = ephemeral_ledger("S-denied")
+    try:
+        with pytest.raises(ToolError) as excinfo:
+            execute_tool_call(
+                "shell",
+                {"command": _shell_touch("should_not_exist.txt")},
+                path_guard=PathGuard(ws, config=config),
+                vault=LocalTokenVault(),
+                conn=conn,
+                session_id="S-denied",
+                config=config,
+                workspace=ws,
+                confirm_fn=confirm,
+            )
+    finally:
+        conn.close()
+    assert excinfo.value.code == "tool_denied"
+    assert prompts == []
+    assert not (ws / "should_not_exist.txt").exists()

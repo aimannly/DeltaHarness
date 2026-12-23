@@ -53,6 +53,10 @@ DCP_PLUGIN_SPEC = f"{DCP_PLUGIN_PACKAGE}@{DCP_PLUGIN_VERSION}"
 PLUGIN_SPEC = DCP_PLUGIN_SPEC
 REFERENCE_RATIOS: tuple[float, ...] = (0.1, 0.25)
 
+# Fairness: every benchmark harness must be unable to run shell commands so
+# the comparison measures context handling, not one harness's shell access.
+BENCHMARK_DENIED_TOOLS: tuple[str, ...] = ("shell", "execute")
+
 OPENCODE_9ROUTER_PROVIDER = "9router"
 OPENCODE_9ROUTER_PREFIX = f"{OPENCODE_9ROUTER_PROVIDER}/"
 
@@ -171,6 +175,10 @@ def build_opencode_config(
     result: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
         "model": f"{OPENCODE_9ROUTER_PREFIX}{model_id}",
+        "permissions": [
+            {"action": "shell", "resource": "*", "effect": "deny"},
+            {"action": "execute", "resource": "*", "effect": "deny"},
+        ],
         "providers": {
             OPENCODE_9ROUTER_PROVIDER: {
                 "name": "9Router",
@@ -258,6 +266,7 @@ def build_delta_config(
         copied["runtime"] = runtime_cfg
     usage_db = root / ".delta_harness" / "global_usage.db"
     runtime_cfg["global_usage_db"] = str(usage_db)
+    runtime_cfg["denied_tools"] = list(BENCHMARK_DENIED_TOOLS)
     ledger_cfg = copied.setdefault("ledger", {})
     if not isinstance(ledger_cfg, dict):
         ledger_cfg = {}

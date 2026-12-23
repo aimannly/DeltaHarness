@@ -19,7 +19,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from delta_harness.compiler.repo_map import _ignore_patterns, is_watched_ignored
+from delta_harness.compiler.ignore_patterns import (
+    is_watched_ignored,
+    watcher_ignore_patterns,
+)
 from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.procenv import clean_env
 from delta_harness.tools import receipts
@@ -290,7 +293,7 @@ def ripgrep(
     target = _resolve(path or ".", workspace)
     _check_read(target, guard)
 
-    ignore_patterns = _ignore_patterns(cfg or {})
+    ignore_patterns = watcher_ignore_patterns(dict(cfg) if cfg else {})
     files = _discover_files(
         target,
         guard=guard,
