@@ -1,4 +1,4 @@
-"""Tests for the deterministic 3-layer Working Context Capsule (FR-30)."""
+﻿"""Tests for the deterministic 3-layer Working Context Capsule (FR-30)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from delta_harness.ledger.capsule import (
     validate_capsule_integrity,
 )
 
-VERSION = "0.1.0"
+VERSION = "0.3.0"
 MODEL = "kenari/muse-ember-1-1"
 PROMPT = "You are DeltaHarness in single-lane executor mode."
 TOOLSET = "toolset-digest-abc"

@@ -1,4 +1,4 @@
-"""Tests for the context-threshold Epoch Flusher and over-cap guard (FR-06)."""
+﻿"""Tests for the context-threshold Epoch Flusher and over-cap guard (FR-06)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from delta_harness.ledger.epoch import (
 )
 from delta_harness.ledger.file_ledger import register_or_check
 
-VERSION = "0.1.0"
+VERSION = "0.3.0"
 MODEL = "kenari/muse-ember-1-1"
 PROMPT = "You are DeltaHarness in single-lane executor mode."
 TOOLSET = "toolset-digest-abc"

@@ -57,7 +57,7 @@ from delta_harness.tools.receipts import ReceiptNotFound
 
 app = typer.Typer(
     name="delta-harness",
-    help="DeltaHarness v0.1 - token-saving single-lane coding harness.",
+    help=f"DeltaHarness v{__version__} - token-saving single-lane coding harness.",
     add_completion=False,
     no_args_is_help=False,
 )
