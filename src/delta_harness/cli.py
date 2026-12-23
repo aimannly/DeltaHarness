@@ -458,6 +458,7 @@ class HarnessSession:
         ledger_path: str | os.PathLike[str] | None = None,
         usage_db_path: str | os.PathLike[str] | None = None,
         project_hash: str = "project",
+        stream: bool = True,
     ) -> None:
         self.config = config
         self.config_path = Path(config_path).resolve() if config_path else None
@@ -469,6 +470,9 @@ class HarnessSession:
             self.workspace = Path.cwd()
         self.model_override = model_override
         self.interactive = interactive
+        self.stream = bool(stream)
+        self.stream_prefix = ""
+        self.last_response_streamed = False
         self.console = console or Console()
         if confirm_fn is not None:
             self.confirm_fn: Callable[[str], bool] | None = confirm_fn
@@ -960,6 +964,46 @@ class HarnessSession:
             }
             if self.model_override:
                 chat_kwargs["model"] = self.model_override
+            streamed_parts: list[str] = []
+            prefix_printed = False
+
+            def on_delta(piece: str) -> None:
+                nonlocal prefix_printed
+                text = str(piece or "")
+                if not text:
+                    return
+                scrubbed = self.vault.scrub(text).text
+                if not scrubbed:
+                    return
+                if self.stream_prefix and not prefix_printed:
+                    self.console.print(
+                        self.stream_prefix,
+                        end="",
+                        markup=False,
+                        highlight=False,
+                        soft_wrap=True,
+                    )
+                    prefix_printed = True
+                streamed_parts.append(scrubbed)
+                self.console.print(
+                    scrubbed,
+                    end="",
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
+                )
+                try:
+                    stream_file = getattr(self.console, "file", None)
+                    if stream_file is not None and hasattr(stream_file, "flush"):
+                        stream_file.flush()
+                except (OSError, ValueError):
+                    pass
+
+            if self.stream:
+                chat_kwargs["stream"] = True
+                chat_kwargs["on_delta"] = on_delta
+            elif "stream" not in chat_kwargs:
+                chat_kwargs["stream"] = False
             self._pending_tier0_saved_tokens_est = 0
             self._pending_rehydration_count = 0
             try:
@@ -967,6 +1011,8 @@ class HarnessSession:
             except RouterError as exc:
                 self.guard.check_error(f"9router transport error: {exc}")
                 raise
+            if streamed_parts:
+                self.console.print("", markup=False, highlight=False)
             try:
                 self.meter.update(result, estimate_tokens=estimated)
             except GuardViolation:
@@ -979,6 +1025,10 @@ class HarnessSession:
             content_scrubbed = self.vault.scrub(str(raw_content))
             raw_tool_calls = getattr(result, "tool_calls", None) or None
             if not raw_tool_calls:
+                self.last_response_streamed = bool(
+                    streamed_parts
+                    and "".join(streamed_parts) == content_scrubbed.text
+                )
                 self.messages.append(
                     {"role": "assistant", "content": content_scrubbed.text}
                 )
@@ -1036,6 +1086,7 @@ class HarnessSession:
             raise RuntimeError("session is closed")
         if not str(user_message or "").strip():
             return ""
+        self.last_response_streamed = False
         self._create_task(user_message)
         try:
             response = await self._task_loop()
@@ -1274,6 +1325,7 @@ def run_session(
     ws = Path(workspace).resolve() if workspace is not None else path.parent
     interactive = (not non_interactive) and prompt is None
     session = HarnessSession(
+        stream=True,
         config=cfg,
         config_path=path,
         workspace=ws,
@@ -1286,12 +1338,15 @@ def run_session(
         ledger_path=ledger_path,
         usage_db_path=usage_db_path,
     )
+    if interactive:
+        session.stream_prefix = "Assistant> "
     outputs: list[str] = []
     exit_code = 0
     try:
         if prompt is not None:
             response = session.process_message(prompt)
-            console.print(response)
+            if not session.last_response_streamed:
+                console.print(response)
             outputs.append(response)
         elif non_interactive:
             data = ""
@@ -1302,7 +1357,8 @@ def run_session(
                 data = ""
             if data.strip():
                 response = session.process_message(data)
-                console.print(response)
+                if not session.last_response_streamed:
+                    console.print(response)
                 outputs.append(response)
             else:
                 console.print(
@@ -1324,7 +1380,8 @@ def run_session(
                 if not user_input.strip():
                     continue
                 response = session.process_message(user_input)
-                console.print(f"Assistant> {response}")
+                if not session.last_response_streamed:
+                    console.print(f"Assistant> {response}")
                 outputs.append(response)
     finally:
         session.close()

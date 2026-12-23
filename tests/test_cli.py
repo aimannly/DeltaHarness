@@ -439,6 +439,66 @@ def test_run_session_with_prompt_and_fake_client(tmp_path: Path) -> None:
     assert row["status"] == "completed"
 
 
+def test_run_session_streams_tokens_once_with_tool_loop_and_usage(
+    tmp_path: Path,
+) -> None:
+    class StreamingFakeClient(FakeClient):
+        async def chat(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            if not self._responses:
+                raise AssertionError("unexpected extra chat call")
+            item = self._responses.pop(0)
+            callback = kwargs.get("on_delta")
+            content = getattr(item, "content", "") or ""
+            if callback is not None and content:
+                midpoint = max(1, len(content) // 2)
+                callback(content[:midpoint])
+                callback(content[midpoint:])
+            return item
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "small.txt").write_text("hello streamed file\n", encoding="utf-8")
+    fake = StreamingFakeClient(
+        [
+            make_result(
+                tool_calls=[
+                    make_tool_call("s-1", "read_file", {"path": "small.txt"})
+                ]
+            ),
+            make_result("stream final answer"),
+        ]
+    )
+    console, stream = make_console()
+    code, output = run_session(
+        prompt="read it",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=fake,
+        console=console,
+        session_id="S-stream",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 0
+    assert output == "stream final answer"
+    assert len(fake.calls) == 2
+    assert fake.calls[0]["stream"] is True
+    assert callable(fake.calls[0]["on_delta"])
+    assert fake.calls[1]["stream"] is True
+    tool_messages = [
+        message
+        for message in fake.calls[1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert len(tool_messages) == 1
+    assert "hello streamed file" in tool_messages[0]["content"]
+    rendered = stream.getvalue()
+    assert rendered.count("stream final answer") == 1
+    assert "Meter Token" in rendered
+    assert "Turn: 2 / 30" in rendered
+
+
 def test_run_session_prompt_prints_router_error_once(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()

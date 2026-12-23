@@ -14,10 +14,11 @@ request time and are never logged or written to the usage database.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -579,7 +580,9 @@ class NineRouterClient:
         return dict(payload), response.headers.get("x-request-id"), None
 
     async def _post_stream(
-        self, body: dict[str, Any]
+        self,
+        body: dict[str, Any],
+        on_delta: Callable[[str], Any] | None = None,
     ) -> tuple[str, list[dict[str, Any]] | None, Mapping[str, Any] | None, str | None, str | None, str | None]:
         url = f"{self.base_url}/chat/completions"
         content_parts: list[str] = []
@@ -588,6 +591,14 @@ class NineRouterClient:
         model_name: str | None = None
         finish_reason: str | None = None
         response_id: str | None = None
+
+        async def emit(piece: str) -> None:
+            if on_delta is None:
+                return
+            outcome = on_delta(piece)
+            if inspect.isawaitable(outcome):
+                await outcome
+
         try:
             async with self._http() as client:
                 async with client.stream(
@@ -598,6 +609,60 @@ class NineRouterClient:
                         raise RouterHTTPError(
                             response.status_code,
                             self._safe_error(raw.decode("utf-8", "replace")[:500]),
+                        )
+                    content_type = str(
+                        response.headers.get("content-type", "")
+                    ).lower()
+                    if "text/event-stream" not in content_type:
+                        # Some gateways/mocks ignore stream=true and answer with
+                        # a normal JSON completion.  Parse it as one big delta so
+                        # callers still receive content, tool calls and usage.
+                        raw = await response.aread()
+                        try:
+                            payload = __import__("json").loads(raw.decode("utf-8"))
+                        except (UnicodeDecodeError, ValueError) as exc:
+                            raise RouterError(
+                                "9Router returned non-JSON response"
+                            ) from exc
+                        if not isinstance(payload, Mapping):
+                            raise RouterError("9Router returned an unexpected payload")
+                        response_id = (
+                            str(payload["id"]) if payload.get("id") else None
+                        )
+                        if payload.get("model"):
+                            model_name = str(payload["model"])
+                        if isinstance(payload.get("usage"), Mapping):
+                            usage = payload["usage"]
+                        choices = payload.get("choices")
+                        choice = (
+                            choices[0]
+                            if isinstance(choices, list)
+                            and choices
+                            and isinstance(choices[0], Mapping)
+                            else {}
+                        )
+                        if choice.get("finish_reason") is not None:
+                            finish_reason = str(choice["finish_reason"])
+                        message = (
+                            choice.get("message")
+                            if isinstance(choice.get("message"), Mapping)
+                            else {}
+                        )
+                        content_value = message.get("content")
+                        if isinstance(content_value, str):
+                            content_parts.append(content_value)
+                            if content_value:
+                                await emit(content_value)
+                        normalized_tools = _normalize_tool_calls(
+                            message.get("tool_calls")
+                        )
+                        return (
+                            "".join(content_parts),
+                            normalized_tools,
+                            usage,
+                            finish_reason,
+                            model_name,
+                            response_id,
                         )
                     async for line in response.aiter_lines():
                         chunk = self._parse_sse_line(line)
@@ -623,6 +688,8 @@ class NineRouterClient:
                         piece = delta.get("content")
                         if isinstance(piece, str):
                             content_parts.append(piece)
+                            if piece:
+                                await emit(piece)
                         self._accumulate_tool_calls(tool_calls, delta.get("tool_calls"))
         except RouterError:
             raise
@@ -785,6 +852,7 @@ class NineRouterClient:
         role: str = "executor",
         model: str | None = None,
         stream: bool = False,
+        on_delta: Callable[[str], Any] | None = None,
         request_id: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -808,6 +876,8 @@ class NineRouterClient:
         rehydration_count: int = 0,
     ) -> ChatResult:
         """Send one logical chat request; always records one usage row."""
+        if on_delta is not None:
+            stream = True
         request_id = request_id or f"req-{uuid.uuid4().hex}"
         session_id = session_id or self.session_id
         project_hash = project_hash or self.project_hash
@@ -844,6 +914,7 @@ class NineRouterClient:
                         candidate,
                         scrubbed_messages,
                         stream=stream,
+                        on_delta=on_delta,
                         request_id=request_id,
                         max_tokens=max_tokens,
                         temperature=temperature,
@@ -925,6 +996,7 @@ class NineRouterClient:
         messages: list[dict[str, Any]],
         *,
         stream: bool,
+        on_delta: Callable[[str], Any] | None = None,
         request_id: str,
         max_tokens: int | None,
         temperature: float | None,
@@ -952,7 +1024,7 @@ class NineRouterClient:
                 finish_reason,
                 model_name,
                 response_id,
-            ) = await self._post_stream(body)
+            ) = await self._post_stream(body, on_delta)
         else:
             payload, response_id, _ = await self._post_non_stream(body)
             model_name = str(payload.get("model") or binding.model_id)

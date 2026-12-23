@@ -415,6 +415,93 @@ def test_streaming_tool_calls_are_accumulated(tmp_path: Path) -> None:
     }
 
 
+def test_streaming_on_delta_emits_chunks_with_tools_and_usage(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    deltas: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return sse_response(
+            [
+                {"id": "c-delta", "model": "kenari/muse-ember-1-1",
+                 "choices": [{"index": 0, "delta": {"content": "Let me "}}]},
+                {"id": "c-delta", "choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": "call_d", "type": "function",
+                     "function": {"name": "inspect_", "arguments": "{\"receipt"}}
+                ]}}]},
+                {"id": "c-delta", "choices": [{"index": 0, "delta": {"content": "check."}}]},
+                {"id": "c-delta", "choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "function": {"name": "receipt", "arguments": "_id\":\"RCPT-02\"}"}}
+                ]}, "finish_reason": "tool_calls"}]},
+                {"id": "c-delta", "choices": [], "usage": {
+                    "prompt_tokens": 5000, "completion_tokens": 40,
+                    "prompt_tokens_details": {"cached_tokens": 1000},
+                }},
+                "[DONE]",
+            ]
+        )
+
+    client, db_path = make_client(tmp_path, handler)
+    result = asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "use tool"}],
+            stream=True,
+            on_delta=deltas.append,
+            request_id="req-delta",
+        )
+    )
+    assert seen[0]["stream"] is True
+    assert seen[0]["stream_options"] == {"include_usage": True}
+    assert deltas == ["Let me ", "check."]
+    assert result.content == "Let me check."
+    assert result.tool_calls is not None
+    assert result.tool_calls[0]["id"] == "call_d"
+    assert result.tool_calls[0]["function"]["name"] == "inspect_receipt"
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {
+        "receipt_id": "RCPT-02"
+    }
+    assert result.finish_reason == "tool_calls"
+    assert result.usage.usage_status == "exact"
+    assert result.usage.input_tokens == 3000
+    assert result.usage.cached_tokens == 1000
+    assert result.usage.output_tokens == 40
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["request_id"] == "req-delta"
+    assert rows[0]["cached_tokens"] == 1000
+
+
+def test_on_delta_enables_streaming_with_async_callback(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+    deltas: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return sse_response(
+            [
+                {"id": "c-async", "choices": [{"index": 0, "delta": {"content": "a"}}]},
+                {"id": "c-async", "choices": [{"index": 0, "delta": {"content": "b"},
+                 "finish_reason": "stop"}]},
+                "[DONE]",
+            ]
+        )
+
+    async def collect(piece: str) -> None:
+        deltas.append(piece)
+
+    client, _ = make_client(tmp_path, handler)
+    result = asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "hi"}],
+            on_delta=collect,
+            request_id="req-delta-async",
+        )
+    )
+    assert seen[0]["stream"] is True
+    assert deltas == ["a", "b"]
+    assert result.content == "ab"
+
+
 def test_body_uses_binding_output_limit_and_reasoning_effort(tmp_path: Path) -> None:
     seen: list[dict[str, Any]] = []
 
