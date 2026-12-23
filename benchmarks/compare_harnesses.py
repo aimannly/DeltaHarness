@@ -983,26 +983,29 @@ def parse_opencode_usage(
             step_seen = True
             cache = tokens.get("cache")
             cache_mapping = cache if isinstance(cache, Mapping) else {}
-            step_input += _non_negative_int(tokens.get("input"))
-            step_output += _non_negative_int(tokens.get("output"))
-            step_cache_read += _non_negative_int(
+            raw_step_input = _non_negative_int(tokens.get("input"))
+            raw_step_cache_read = _non_negative_int(
                 cache_mapping.get("read", tokens.get("cache_read"))
             )
-            step_cache_write += _non_negative_int(
+            raw_step_cache_write = _non_negative_int(
                 cache_mapping.get("write", tokens.get("cache_write"))
             )
+            # Subtract the gateway prompt buffer from every step_finish event
+            # before summing. A naive total-minus-buffer would under-subtract
+            # for multi-step runs (N steps carry N buffer overheads).
+            step_input += max(
+                0, raw_step_input + raw_step_cache_read + raw_step_cache_write - buffer_tokens
+            )
+            step_output += _non_negative_int(tokens.get("output"))
+            step_cache_read += raw_step_cache_read
+            step_cache_write += raw_step_cache_write
             continue
         candidate = _find_usage_mapping(payload)
         if candidate is not None:
             fallback = candidate
 
     if step_seen and (step_input or step_output or step_cache_read or step_cache_write):
-        # OpenCode stores uncached input separately from cache.read/write.
-        # 9Router inflates report prompt tokens by the configured gateway
-        # prompt buffer; apply the same correction DeltaHarness uses so the
-        # effective-cost comparison is fair.
-        raw_total_input = step_input + step_cache_read + step_cache_write
-        total_input = max(0, raw_total_input - buffer_tokens)
+        total_input = step_input
         cached = step_cache_read
         result = _empty_usage("exact")
         result.update(

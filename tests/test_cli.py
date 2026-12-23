@@ -1747,3 +1747,31 @@ def test_configured_denied_tools_block_shell_before_confirmation(
     assert excinfo.value.code == "tool_denied"
     assert prompts == []
     assert not (ws / "should_not_exist.txt").exists()
+
+
+def test_session_omits_denied_tool_schemas_from_model_request(
+    tmp_path: Path,
+) -> None:
+    config = copy.deepcopy(load_config(CONFIG_PATH))
+    config["runtime"]["denied_tools"] = ["shell", "execute"]
+    fake = FakeClient([make_result("ok")])
+    session, _, _ = make_session(
+        tmp_path, fake, config=config, session_id="S-denied-schema"
+    )
+    try:
+        assert session.locked_tool_names == LOCKED_TOOL_NAMES
+        visible = [
+            schema["function"]["name"] for schema in session.tool_schemas
+        ]
+        assert "shell" not in visible
+        assert "execute" not in visible
+        assert tuple(visible) == tuple(
+            name
+            for name in LOCKED_TOOL_NAMES
+            if name not in {"shell", "execute"}
+        )
+        assert session.process_message("hi") == "ok"
+        sent = [schema["function"]["name"] for schema in fake.calls[0]["tools"]]
+        assert sent == visible
+    finally:
+        session.close()

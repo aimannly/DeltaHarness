@@ -220,6 +220,19 @@ def non_interactive_confirm(prompt: str) -> bool:
     return False
 
 
+def denied_tool_names(config: Mapping[str, Any]) -> set[str]:
+    """Return tools denied via ``runtime.denied_tools`` config."""
+    runtime_cfg = config.get("runtime", {}) if isinstance(config, Mapping) else {}
+    raw = (
+        runtime_cfg.get("denied_tools", ())
+        if isinstance(runtime_cfg, Mapping)
+        else ()
+    )
+    if isinstance(raw, (list, tuple, set)):
+        return {str(item) for item in raw}
+    return set()
+
+
 def _arg_str(
     arguments: Mapping[str, Any], key: str, *, required: bool = True
 ) -> str | None:
@@ -277,15 +290,7 @@ def execute_tool_call(
     """Dispatch one locked tool call; raises ToolError on failure."""
     if name not in LOCKED_TOOL_NAMES:
         raise ToolError(f"unknown or unlocked tool: {name}", code="unknown_tool")
-    runtime_cfg = config.get("runtime", {}) if isinstance(config, Mapping) else {}
-    denied_tools = (
-        runtime_cfg.get("denied_tools", ())
-        if isinstance(runtime_cfg, Mapping)
-        else ()
-    )
-    if isinstance(denied_tools, (list, tuple, set)) and name in {
-        str(item) for item in denied_tools
-    }:
+    if name in denied_tool_names(config):
         raise ToolError(
             f"tool {name!r} is denied by configuration", code="tool_denied"
         )
@@ -577,19 +582,28 @@ class HarnessSession:
 
         all_schemas = tool_schemas()
         locked = set(LOCKED_TOOL_NAMES)
-        self.tool_schemas = [
+        locked_schemas = [
             schema
             for schema in all_schemas
             if schema.get("function", {}).get("name") in locked
         ]
         names = tuple(
-            str(schema["function"]["name"]) for schema in self.tool_schemas
+            str(schema["function"]["name"]) for schema in locked_schemas
         )
         if names != LOCKED_TOOL_NAMES:
             raise RuntimeError("locked toolset mismatch")
         self.locked_tool_names = names
+        denied = denied_tool_names(self.config)
+        self.tool_schemas = [
+            schema
+            for schema in locked_schemas
+            if str(schema["function"]["name"]) not in denied
+        ]
+        visible_names = tuple(
+            str(schema["function"]["name"]) for schema in self.tool_schemas
+        )
         self.toolset_digest = self.vault.internal_hash(
-            json.dumps(list(names), sort_keys=True)
+            json.dumps(list(visible_names), sort_keys=True)
         )
         self.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
             __version__,

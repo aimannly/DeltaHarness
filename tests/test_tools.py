@@ -217,7 +217,6 @@ def test_read_file_denies_deny_paths(
         "src/app.py:secret",
         "src/app.py::$DATA",
         "\\\\?\\D:\\project\\DeltaHarness\\.env",
-        "\\\\.\\NUL",
         "src/app.py.",
         "PROGRA~1/app.py",
     ],
@@ -228,6 +227,26 @@ def test_read_file_denies_windows_bypass_syntax(
     vault: LocalTokenVault,
     raw: str,
 ) -> None:
+    with pytest.raises(ToolDenied) as excinfo:
+        read_file(
+            raw,
+            guard=guard,
+            vault=vault,
+            config=make_config(),
+            workspace=workspace,
+        )
+    assert excinfo.value.code == "path_denied"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only device path")
+@pytest.mark.parametrize("raw", ["\\\\.\\NUL"])
+def test_read_file_denies_windows_device_path(
+    workspace: Path,
+    guard: PathGuard,
+    vault: LocalTokenVault,
+    raw: str,
+) -> None:
+    """``\\\\.\\NUL`` is rejected on Windows; not applicable to non-Windows."""
     with pytest.raises(ToolDenied) as excinfo:
         read_file(
             raw,

@@ -504,7 +504,7 @@ def test_parse_opencode_usage_step_finish_sums_steps() -> None:
                     "part": {
                         "type": "step_finish",
                         "tokens": {
-                            "input": 10,
+                            "input": 2100,
                             "output": 4,
                             "cache": {"read": 100, "write": 0},
                         },
@@ -514,20 +514,93 @@ def test_parse_opencode_usage_step_finish_sums_steps() -> None:
         ]
     )
     usage = harnesses_mod.parse_opencode_usage(output, config, EXEC_MODEL)
-    # Raw input totals 2560 (including the 2000-token 9Router buffer); the
-    # benchmark counts effective prompt tokens after the same buffer correction
-    # DeltaHarness applies.
+    # Each step_finish carries the 2000-token 9Router prompt buffer; subtract
+    # it from every step before summing. Raw per-step input:
+    #   step 1: 2100 + 300 + 50 = 2450 -> 450
+    #   step 2: 2100 + 100 + 0  = 2200 -> 200
+    # Total effective input = 650, cached = 400, output = 24.
     assert usage["usage_status"] == "exact"
-    assert usage["input_tokens"] == 560
+    assert usage["input_tokens"] == 650
     assert usage["cached_tokens"] == 400
     assert usage["output_tokens"] == 24
     assert usage["tier0_saved_tokens_est"] == 0
     assert usage["rehydration_count"] == 0
     expected_costs = harnesses_mod.compute_cost_fields(
-        config, EXEC_MODEL, 560, 400, 24
+        config, EXEC_MODEL, 650, 400, 24
     )
     for key, value in expected_costs.items():
         assert usage[key] == pytest.approx(value)
+
+
+@pytest.mark.parametrize("requests", [1, 2, 5])
+def test_parse_opencode_usage_parity_with_delta_normalization(
+    requests: int,
+) -> None:
+    """N identical requests must normalize identically in both harnesses."""
+    from delta_harness.router import normalize_usage
+
+    config = _config()
+    buffer_tokens = int(config["runtime"]["gateway_prompt_buffer_tokens"])
+    # One realistic OpenCode step: raw uncached input + cache read equals the
+    # gateway-inflated prompt_tokens DeltaHarness receives (including buffer).
+    input_uncached = 4500
+    cache_read = 500
+    raw_prompt = input_uncached + cache_read  # 5000, includes the 2000 buffer
+    output_tokens = 100
+    assert raw_prompt - buffer_tokens == 3000
+
+    events = [
+        json.dumps(
+            {
+                "type": "step_finish",
+                "part": {
+                    "type": "step_finish",
+                    "tokens": {
+                        "input": input_uncached,
+                        "output": output_tokens,
+                        "cache": {"read": cache_read, "write": 0},
+                    },
+                },
+            }
+        )
+        for _ in range(requests)
+    ]
+    opencode = harnesses_mod.parse_opencode_usage(
+        "\n".join(events), config, EXEC_MODEL
+    )
+
+    delta_metrics = [
+        normalize_usage(
+            {
+                "prompt_tokens": raw_prompt,
+                "completion_tokens": output_tokens,
+                "prompt_tokens_details": {"cached_tokens": cache_read},
+            },
+            buffer_tokens=buffer_tokens,
+        )
+        for _ in range(requests)
+    ]
+    assert all(metric.usage_status == "exact" for metric in delta_metrics)
+    delta_input = sum(int(metric.input_tokens or 0) for metric in delta_metrics)
+    delta_cached = sum(int(metric.cached_tokens or 0) for metric in delta_metrics)
+    delta_output = sum(int(metric.output_tokens or 0) for metric in delta_metrics)
+
+    assert opencode["usage_status"] == "exact"
+    assert opencode["input_tokens"] == delta_input == 3000 * requests
+    assert opencode["cached_tokens"] == delta_cached == 500 * requests
+    assert opencode["output_tokens"] == delta_output == 100 * requests
+
+    delta_costs = harnesses_mod.compute_cost_fields(
+        config, EXEC_MODEL, delta_input, delta_cached, delta_output
+    )
+    for key, value in delta_costs.items():
+        assert opencode[key] == pytest.approx(value)
+
+    per_request = harnesses_mod.compute_cost_fields(
+        config, EXEC_MODEL, 3000, 500, 100
+    )
+    for key, value in per_request.items():
+        assert opencode[key] == pytest.approx(value * requests, rel=1e-9, abs=1e-9)
 
 
 def test_parse_opencode_usage_fallback_and_unknown() -> None:
