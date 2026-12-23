@@ -115,6 +115,46 @@ koreksi buffer `2000`, `completion_tokens`, `cached_tokens`,
 `task_pass_rate`, serta biaya efektif `E` pada rasio terverifikasi
 (`95/3250 ≈ 0.029` DeepSeek, `50/1500 ≈ 0.033` Muse) dan rasio acuan `0.1`/`0.25`.
 
+## Benchmark Perbandingan 3-Harness (Task 11 / Gate v0.1)
+
+```powershell
+uv run python benchmarks/bench_compare.py --mock
+```
+
+Benchmark default menjalankan matriks **10 run × 3 skenario × 3 harness = 90 run**:
+Skenario A (bug fix satu file), B (refactor lintas file 3–5 file), dan C
+(debugging log kegagalan >500 baris) pada DeltaHarness, OpenCode `2.6.4` polos
+(`@opencode/cli@2.6.4`), serta OpenCode `2.6.4` + plugin
+`@tarquinen/opencode-dcp@3.2.2`. Setiap run live mendapat repo fixture terisolasi,
+menjalankan harness nyata ke 9Router, lalu mengeksekusi suite `pytest` asli repo
+tersebut untuk menentukan `task_pass_rate` (`pass_rate_source=real_pytest`).
+
+`--mock` adalah smoke test offline: menerapkan solusi referensi fixture dan tetap
+menjalankan `pytest` asli, tetapi tidak memanggil harness live/9Router dan tidak
+mengunduh toolchain. Telemetri biaya mock bersifat sintetis; laporannya selalu
+`gate_valid=false` dan `gate_status=mock_not_gate` (bukan Gate).
+
+Untuk run live (butuh 9Router di `http://localhost:20128/v1` dan API key):
+
+```powershell
+$env:NINE_ROUTER_API_KEY = "<api-key-anda>"
+uv run python benchmarks/bench_compare.py --output-dir benchmarks/results
+```
+
+OpenCode `2.6.4` dan DCP `3.2.2` di-provision sekali secara terisolasi lewat npm
+ke direktori toolchain (default `%TEMP%\delta_harness_bench_tools`, bisa diubah
+dengan `--tools-dir`); versi yang berbeda ditolak. Opsi lain: `--runs`,
+`--scenario`, `--harness`, `--timeout-sec`, `--config`, dan `--model`.
+
+Gate v0.1 hanya sah untuk matriks live lengkap 10×3×3 dengan semua baris
+mengeksekusi pytest asli. Kriteria: penurunan biaya input efektif `E` Skenario C
+DeltaHarness vs OpenCode polos minimal **30%** pada rasio terverifikasi dan kedua
+rasio acuan (`0.1`/`0.25`), jumlah kegagalan task DeltaHarness maksimal 1 lebih
+banyak dari OpenCode polos per 30 run, serta hasil OpenCode + DCP wajib dilaporkan
+(`opencode_dcp_comparison`). Laporan JSON + CSV memuat `gate_valid`,
+`gate_passed`, `gate_blockers`, agregat per harness/skenario/sel, dan field biaya
+efektif `E` tiap run.
+
 ## Keamanan (penting)
 
 - **Sandbox OS belum ada di `v0.1`.** Setiap perintah `shell` wajib menampilkan
@@ -141,3 +181,5 @@ koreksi buffer `2000`, `completion_tokens`, `cached_tokens`,
 | `src/delta_harness/guard.py` | FR-11: budget, loop guard, pagar konteks |
 | `src/delta_harness/cli.py` | CLI/TUI single-lane + Meter Token |
 | `benchmarks/bench_ab.py` | Benchmark A/B/C (mock & live) |
+| `benchmarks/bench_compare.py` | Benchmark 3-harness × 3 skenario (mock & live, Gate v0.1) |
+| `benchmarks/compare_*.py` | Fixture + pytest asli, adapter/provisioning OpenCode 2.6.4/DCP 3.2.2, agregasi & Gate |

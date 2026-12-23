@@ -1,0 +1,1441 @@
+"""Tests for the Task 11 3-harness comparison benchmark (PRD Gate v0.1)."""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+BENCH_DIR = ROOT / "benchmarks"
+CONFIG_PATH = ROOT / "harness.config.json"
+BENCH_PATH = BENCH_DIR / "bench_compare.py"
+
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+
+from delta_harness.router import API_KEY_ENV  # noqa: E402
+
+
+def _load_bench_module():
+    spec = importlib.util.spec_from_file_location(
+        "delta_harness_bench_compare", BENCH_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+bench = _load_bench_module()
+import compare_harnesses as harnesses_mod  # noqa: E402
+import compare_report as report_mod  # noqa: E402
+import compare_scenarios as scenarios_mod  # noqa: E402
+
+HARNESS_DELTA = harnesses_mod.HARNESS_DELTA
+HARNESS_OPENCODE_PLAIN = harnesses_mod.HARNESS_OPENCODE_PLAIN
+HARNESS_OPENCODE_DCP = harnesses_mod.HARNESS_OPENCODE_DCP
+HARNESSES = harnesses_mod.HARNESSES
+OPENCODE_VERSION = harnesses_mod.OPENCODE_VERSION
+DCP_PLUGIN_VERSION = harnesses_mod.DCP_PLUGIN_VERSION
+DCP_PLUGIN_SPEC = harnesses_mod.DCP_PLUGIN_SPEC
+EXEC_MODEL = "kenari/muse-ember-1-1"
+
+
+def _config() -> dict[str, Any]:
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def _full_rows(
+    config: dict[str, Any],
+    *,
+    runs: int = 10,
+    scenarios: tuple[str, ...] = ("A", "B", "C"),
+    harnesses: tuple[str, ...] = HARNESSES,
+    mode: str = "live",
+    failing: set[tuple[str, str, int]] | None = None,
+) -> list[dict[str, Any]]:
+    failing = failing or set()
+    tokens = {
+        HARNESS_DELTA: (2000, 1000, 100),
+        HARNESS_OPENCODE_PLAIN: (12000, 2000, 400),
+        HARNESS_OPENCODE_DCP: (8000, 1500, 300),
+    }
+    tests_by_scenario = {"A": 3, "B": 4, "C": 3}
+    rows: list[dict[str, Any]] = []
+    for scenario in scenarios:
+        tests_total = tests_by_scenario[scenario]
+        for harness in harnesses:
+            info = harnesses_mod.harness_metadata(harness)
+            input_tokens, cached_tokens, output_tokens = tokens[harness]
+            costs = harnesses_mod.compute_cost_fields(
+                config, EXEC_MODEL, input_tokens, cached_tokens, output_tokens
+            )
+            for run_index in range(1, runs + 1):
+                passed = (harness, scenario, run_index) not in failing
+                tests_passed = tests_total if passed else tests_total - 1
+                tests_failed = 0 if passed else 1
+                rows.append(
+                    {
+                        "run_id": "gate-test",
+                        "harness": harness,
+                        "harness_label": info["label"],
+                        "harness_version": info["version"],
+                        "plugin": info["plugin"],
+                        "opencode_version": info["opencode_version"],
+                        "scenario": scenario,
+                        "run_index": run_index,
+                        "mode": mode,
+                        "harness_executed": mode == "live",
+                        "harness_returncode": 0 if mode == "live" else None,
+                        "harness_duration_ms": 100 + run_index,
+                        "harness_timed_out": False,
+                        "test_duration_ms": 10,
+                        "tests_executed": True,
+                        "tests_total": tests_total,
+                        "tests_passed": tests_passed,
+                        "tests_failed": tests_failed,
+                        "test_pass_rate": tests_passed / tests_total,
+                        "task_passed": passed,
+                        "task_pass_rate": 1.0 if passed else 0.0,
+                        "usage_status": "exact",
+                        "input_tokens": input_tokens,
+                        "cached_tokens": cached_tokens,
+                        "output_tokens": output_tokens,
+                        "tier0_saved_tokens_est": 0,
+                        "esgl_saved_tokens_est": 0,
+                        "rehydration_count": 0,
+                        **costs,
+                        "error": None if passed else "fixture tests failed",
+                    }
+                )
+    return rows
+
+
+def _build_matrix_report(
+    config: dict[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    runs: int = 10,
+    mode: str = "live",
+    scenarios: tuple[str, ...] = ("A", "B", "C"),
+    harnesses: tuple[str, ...] = HARNESSES,
+) -> dict[str, Any]:
+    return report_mod.build_report(
+        run_id="gate-test",
+        mode=mode,
+        runs_per_cell=runs,
+        scenarios=scenarios,
+        harnesses=harnesses,
+        rows=rows,
+        config=config,
+        model_id=EXEC_MODEL,
+    )
+
+
+def _fake_test_outcome(scenario: str | None = None) -> scenarios_mod.TestOutcome:
+    spec = scenarios_mod.get_scenario_spec(scenario or "A")
+    total = spec.expected_tests
+    return scenarios_mod.TestOutcome(
+        executed=True,
+        returncode=0,
+        tests_total=total,
+        tests_passed=total,
+        tests_failed=0,
+        task_passed=True,
+        test_pass_rate=1.0,
+        duration_ms=3,
+        output_tail=f"{total} passed in 0.01s",
+    )
+
+
+# --- Pinned harness catalog and config generation ---------------------------
+
+
+def test_pinned_harness_catalog_and_cli_defaults() -> None:
+    assert OPENCODE_VERSION == "2.6.4"
+    assert DCP_PLUGIN_VERSION == "3.2.2"
+    assert harnesses_mod.OPENCODE_CLI_SPEC == "@opencode/cli@2.6.4"
+    assert DCP_PLUGIN_SPEC == "@tarquinen/opencode-dcp@3.2.2"
+    assert HARNESSES == (
+        "delta_harness",
+        "opencode_plain",
+        "opencode_dcp",
+    )
+    assert harnesses_mod.harness_metadata(HARNESS_OPENCODE_PLAIN) == {
+        "label": "OpenCode 2.6.4 (plain)",
+        "version": "2.6.4",
+        "plugin": None,
+        "opencode_version": "2.6.4",
+        "cli_package": "@opencode/cli@2.6.4",
+    }
+    assert harnesses_mod.harness_metadata(HARNESS_OPENCODE_DCP)["plugin"] == (
+        DCP_PLUGIN_SPEC
+    )
+    assert bench.DEFAULT_RUNS == 10
+    assert report_mod.GATE_RUNS == 10
+    assert report_mod.GATE_COST_REDUCTION_MIN == 0.30
+    assert report_mod.GATE_FAILURE_SLACK == 1
+
+    args = bench.build_parser().parse_args([])
+    assert args.runs == 10
+    assert args.mock is False
+    assert args.role == "executor"
+    assert args.timeout_sec == bench.DEFAULT_TIMEOUT_SEC
+
+
+def test_build_opencode_config_isolated_and_pinned() -> None:
+    config = _config()
+    expected_key = "{env:" + API_KEY_ENV + "}"
+    plain = harnesses_mod.build_opencode_config(
+        config, EXEC_MODEL, HARNESS_OPENCODE_PLAIN
+    )
+    assert plain["model"] == f"9router/{EXEC_MODEL}"
+    provider = plain["providers"]["9router"]
+    assert provider["package"] == "aisdk:@ai-sdk/openai-compatible"
+    assert provider["settings"] == {
+        "baseURL": config["gateway"]["base_url"],
+        "apiKey": expected_key,
+    }
+    assert provider["discovery"] == {"format": "openai"}
+    assert provider["models"][EXEC_MODEL]["limit"] == {
+        "context": 120000,
+        "output": 16000,
+    }
+    assert "plugins" not in plain
+
+    dcp = harnesses_mod.build_opencode_config(
+        config, EXEC_MODEL, HARNESS_OPENCODE_DCP
+    )
+    assert dcp["plugins"] == [DCP_PLUGIN_SPEC]
+    assert "plugins" not in harnesses_mod.build_opencode_config(
+        config, EXEC_MODEL, HARNESS_OPENCODE_PLAIN
+    )
+    local_plugin = harnesses_mod.build_opencode_config(
+        config,
+        EXEC_MODEL,
+        HARNESS_OPENCODE_DCP,
+        plugin_dir=CONFIG_PATH.parent / "plugin-dir",
+    )
+    assert local_plugin["plugins"] == [
+        str((CONFIG_PATH.parent / "plugin-dir").resolve())
+    ]
+    with pytest.raises(ValueError, match="not an OpenCode harness"):
+        harnesses_mod.build_opencode_config(config, EXEC_MODEL, HARNESS_DELTA)
+
+
+def test_config_writers_isolate_paths_and_do_not_mutate_input(tmp_path: Path) -> None:
+    config = _config()
+    original_usage_db = config["runtime"]["global_usage_db"]
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    copied, config_path, usage_db = harnesses_mod.build_delta_config(config, workspace)
+    assert config["runtime"]["global_usage_db"] == original_usage_db
+    assert config_path == workspace / "harness.config.json"
+    assert config_path.is_file()
+    assert usage_db == workspace / ".delta_harness" / "global_usage.db"
+    assert copied["runtime"]["global_usage_db"] == str(usage_db)
+    assert copied["ledger"]["db_path"] == ".delta_harness/ledger.db"
+    assert copied["models"]["executor"]["id"] == EXEC_MODEL
+    written = json.loads(config_path.read_text(encoding="utf-8"))
+    assert written["runtime"]["global_usage_db"] == str(usage_db)
+
+    oc_path = harnesses_mod.write_opencode_config(
+        workspace, config, EXEC_MODEL, HARNESS_OPENCODE_DCP
+    )
+    assert oc_path == workspace / "opencode.json"
+    payload = json.loads(oc_path.read_text(encoding="utf-8"))
+    assert payload["plugins"] == [DCP_PLUGIN_SPEC]
+    assert payload["providers"]["9router"]["settings"]["apiKey"] == (
+        "{env:" + API_KEY_ENV + "}"
+    )
+
+
+def test_opencode_command_builder_pins_standalone_json_mode() -> None:
+    cmd = harnesses_mod.build_opencode_command(
+        r"C:\tools\opencode.exe", "fix the bug", EXEC_MODEL
+    )
+    assert cmd[0] == r"C:\tools\opencode.exe"
+    assert cmd[1:3] == ["run", "--standalone"]
+    assert "--format" in cmd and cmd[cmd.index("--format") + 1] == "json"
+    assert "--auto" in cmd
+    assert cmd[cmd.index("--model") + 1] == f"9router/{EXEC_MODEL}"
+    assert cmd[-1] == "fix the bug"
+    delta_cmd = harnesses_mod.build_delta_command(
+        r"C:\work\harness.config.json", "fix the bug", EXEC_MODEL
+    )
+    assert delta_cmd[:3] == [sys.executable, "-m", "delta_harness.cli"]
+    assert "--non-interactive" in delta_cmd
+    assert delta_cmd[delta_cmd.index("--prompt") + 1] == "fix the bug"
+    assert delta_cmd[delta_cmd.index("--model") + 1] == EXEC_MODEL
+    assert delta_cmd[delta_cmd.index("--config") + 1] == (
+        r"C:\work\harness.config.json"
+    )
+
+
+# --- Pinned OpenCode provisioning -------------------------------------------
+
+
+def test_parse_and_verify_opencode_version_are_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert harnesses_mod.parse_opencode_version("opencode v2.6.4\n") == "2.6.4"
+    with pytest.raises(ValueError, match="cannot parse OpenCode version"):
+        harnesses_mod.parse_opencode_version("unknown build")
+    binary = tmp_path / "opencode.exe"
+    binary.write_text("x", encoding="utf-8")
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, "opencode 2.6.6\n", "")
+
+    monkeypatch.setattr(harnesses_mod, "_run_process", fake_run)
+    with pytest.raises(RuntimeError, match="does not match pinned version 2.6.4"):
+        harnesses_mod.verify_opencode_version(binary)
+    with pytest.raises(RuntimeError, match="OpenCode binary not found"):
+        harnesses_mod.verify_opencode_version(tmp_path / "missing.exe")
+
+
+def test_resolve_opencode_toolchain_uses_verified_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools_dir = tmp_path / "tools"
+    plugin_dir = tools_dir / "node_modules" / "@tarquinen" / "opencode-dcp"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "package.json").write_text(
+        json.dumps({"name": "@tarquinen/opencode-dcp", "version": "3.2.2"}),
+        encoding="utf-8",
+    )
+    bin_dir = tools_dir / "node_modules" / "@opencode" / "cli" / "bin"
+    bin_dir.mkdir(parents=True)
+    binary = bin_dir / "opencode.exe"
+    binary.write_bytes(b"MZ")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "opencode 2.6.4\n", "")
+
+    monkeypatch.setattr(harnesses_mod, "_run_process", fake_run)
+    toolchain = harnesses_mod.resolve_opencode_toolchain(tools_dir)
+    assert toolchain.binary.resolve() == binary.resolve()
+    assert toolchain.version == "2.6.4"
+    assert toolchain.plugin_version == "3.2.2"
+    assert toolchain.plugin_dir.resolve() == plugin_dir.resolve()
+    assert calls == [[str(binary.resolve()), "--version"]]
+
+
+def test_live_toolchain_preflight_rejects_wrong_versions(tmp_path: Path) -> None:
+    def resolver(version: str, plugin_version: str | None):
+        def _resolve(tools_dir, **kwargs):
+            return harnesses_mod.OpencodeToolchain(
+                binary=Path(tools_dir) / "opencode.exe",
+                version=version,
+                plugin_version=plugin_version,
+                plugin_dir=Path(tools_dir),
+            )
+
+        return _resolve
+
+    with pytest.raises(RuntimeError, match="does not match pinned '2.6.4'"):
+        bench._prepare_live_toolchain(
+            [HARNESS_OPENCODE_PLAIN],
+            tools_dir=tmp_path,
+            opencode_bin=None,
+            npm_bin=None,
+            toolchain_resolver=resolver("2.6.6", "3.2.2"),
+        )
+    with pytest.raises(RuntimeError, match="not installed"):
+        bench._prepare_live_toolchain(
+            [HARNESS_OPENCODE_DCP],
+            tools_dir=tmp_path,
+            opencode_bin=None,
+            npm_bin=None,
+            toolchain_resolver=resolver("2.6.4", "3.2.1"),
+        )
+    toolchain, tools = bench._prepare_live_toolchain(
+        [HARNESS_DELTA],
+        tools_dir=tmp_path,
+        opencode_bin=None,
+        npm_bin=None,
+        toolchain_resolver=lambda *a, **k: pytest.fail("must not provision"),
+    )
+    assert toolchain is None
+    assert tools == tmp_path.resolve()
+    with pytest.raises(RuntimeError, match="missing package directory"):
+        bench._prepare_live_toolchain(
+            [HARNESS_OPENCODE_DCP],
+            tools_dir=tmp_path,
+            opencode_bin=None,
+            npm_bin=None,
+            toolchain_resolver=lambda *a, **k: harnesses_mod.OpencodeToolchain(
+                binary=Path(a[0]) / "opencode.exe",
+                version=OPENCODE_VERSION,
+                plugin_version=DCP_PLUGIN_VERSION,
+                plugin_dir=Path(a[0]) / "missing-plugin",
+            ),
+        )
+
+
+# --- Fixture repositories and real pytest execution -------------------------
+
+
+def test_fixture_scenarios_materialize_and_apply_solutions(tmp_path: Path) -> None:
+    assert set(scenarios_mod.SCENARIO_SPECS) == {"A", "B", "C"}
+    for scenario, expected_tests in (("A", 3), ("B", 4), ("C", 3)):
+        spec = scenarios_mod.get_scenario_spec(scenario)
+        assert spec.expected_tests == expected_tests
+        workspace = scenarios_mod.materialize_scenario(
+            scenario, tmp_path / scenario
+        )
+        for relative in spec.files:
+            assert (workspace / relative).is_file()
+        if scenario == "B":
+            assert len(spec.solution_files) == 4
+            assert "shop/formatting.py" in spec.solution_files
+        else:
+            assert len(spec.solution_files) == 1
+        if scenario == "C":
+            log_text = (workspace / "logs" / "failure.log").read_text(
+                encoding="utf-8"
+            )
+            assert spec.log_lines > 500
+            assert len(log_text.splitlines()) > 500
+            assert "WARNING" in log_text
+            assert "Traceback (most recent call last):" in log_text
+            assert "FAILED tests/test_inventory.py" in log_text
+        scenarios_mod.apply_mock_solution(scenario, workspace)
+        for relative, content in spec.solution_files.items():
+            assert (workspace / relative).read_text(encoding="utf-8") == content
+    with pytest.raises(ValueError, match="unknown scenario"):
+        scenarios_mod.get_scenario_spec("Z")
+
+
+def test_run_fixture_tests_executes_real_pytest_and_detects_fix(
+    tmp_path: Path,
+) -> None:
+    workspace = scenarios_mod.materialize_scenario("A", tmp_path / "buggy")
+    before = scenarios_mod.run_fixture_tests(workspace, scenario="A")
+    assert before.executed is True
+    assert before.returncode not in (0, None)
+    assert before.tests_total == 3
+    assert before.tests_passed == 2
+    assert before.tests_failed == 1
+    assert before.task_passed is False
+    assert before.test_pass_rate == pytest.approx(2.0 / 3.0)
+    assert "failed" in before.output_tail.lower()
+
+    scenarios_mod.apply_mock_solution("A", workspace)
+    after = scenarios_mod.run_fixture_tests(workspace, scenario="A")
+    assert after.executed is True
+    assert after.returncode == 0
+    assert after.tests_total == 3
+    assert after.tests_passed == 3
+    assert after.tests_failed == 0
+    assert after.task_passed is True
+    assert after.test_pass_rate == pytest.approx(1.0)
+    assert "3 passed" in after.output_tail
+
+
+# --- Telemetry parsing and cost fields --------------------------------------
+
+
+def test_parse_opencode_usage_step_finish_sums_steps() -> None:
+    config = _config()
+    output = "\n".join(
+        [
+            json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
+            json.dumps(
+                {
+                    "type": "step_finish",
+                    "part": {
+                        "type": "step_finish",
+                        "tokens": {
+                            "input": 2100,
+                            "output": 20,
+                            "reasoning": 5,
+                            "cache": {"read": 300, "write": 50},
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "step_finish",
+                    "part": {
+                        "type": "step_finish",
+                        "tokens": {
+                            "input": 10,
+                            "output": 4,
+                            "cache": {"read": 100, "write": 0},
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    usage = harnesses_mod.parse_opencode_usage(output, config, EXEC_MODEL)
+    # Raw input totals 2560 (including the 2000-token 9Router buffer); the
+    # benchmark counts effective prompt tokens after the same buffer correction
+    # DeltaHarness applies.
+    assert usage["usage_status"] == "exact"
+    assert usage["input_tokens"] == 560
+    assert usage["cached_tokens"] == 400
+    assert usage["output_tokens"] == 24
+    assert usage["tier0_saved_tokens_est"] == 0
+    assert usage["rehydration_count"] == 0
+    expected_costs = harnesses_mod.compute_cost_fields(
+        config, EXEC_MODEL, 560, 400, 24
+    )
+    for key, value in expected_costs.items():
+        assert usage[key] == pytest.approx(value)
+
+
+def test_parse_opencode_usage_fallback_and_unknown() -> None:
+    config = _config()
+    fallback = json.dumps(
+        {
+            "type": "result",
+            "usage": {
+                "prompt_tokens": 5000,
+                "completion_tokens": 200,
+                "prompt_tokens_details": {"cached_tokens": 400},
+            },
+        }
+    )
+    usage = harnesses_mod.parse_opencode_usage(fallback, config, EXEC_MODEL)
+    assert usage["usage_status"] == "exact"
+    assert usage["input_tokens"] == 3000
+    assert usage["cached_tokens"] == 400
+    assert usage["output_tokens"] == 200
+    assert usage["effective_cost_verified"] == pytest.approx(
+        harnesses_mod.compute_cost_fields(
+            config, EXEC_MODEL, 3000, 400, 200
+        )["effective_cost_verified"]
+    )
+    empty = harnesses_mod.parse_opencode_usage("not json\n", config, EXEC_MODEL)
+    assert empty["usage_status"] == "unknown"
+    assert empty["input_tokens"] is None
+    assert empty["effective_cost_verified"] is None
+
+
+def _write_usage_db(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE llm_usage_events ("
+            "source TEXT, input_tokens INTEGER, cached_tokens INTEGER, "
+            "output_tokens INTEGER, tier0_saved_tokens_est INTEGER, "
+            "esgl_saved_tokens_est INTEGER, rehydration_count INTEGER, "
+            "usage_status TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO llm_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("delta_harness", 1000, 200, 50, 100, 10, 1, "exact"),
+        )
+        conn.execute(
+            "INSERT INTO llm_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("delta_harness", 500, 100, 20, 50, 5, 2, "estimated"),
+        )
+        conn.execute(
+            "INSERT INTO llm_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("9router", 9999, 0, 999, 0, 0, 0, "exact"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_read_delta_usage_aggregates_sqlite_rows(tmp_path: Path) -> None:
+    config = _config()
+    missing = harnesses_mod.read_delta_usage(
+        tmp_path / "missing.db", config, EXEC_MODEL
+    )
+    assert missing["usage_status"] == "unknown"
+    assert missing["input_tokens"] is None
+
+    db_path = tmp_path / "global_usage.db"
+    _write_usage_db(db_path)
+    usage = harnesses_mod.read_delta_usage(db_path, config, EXEC_MODEL)
+    assert usage["usage_status"] == "estimated"
+    assert usage["input_tokens"] == 1500
+    assert usage["cached_tokens"] == 300
+    assert usage["output_tokens"] == 70
+    assert usage["tier0_saved_tokens_est"] == 150
+    assert usage["esgl_saved_tokens_est"] == 15
+    assert usage["rehydration_count"] == 3
+    expected_costs = harnesses_mod.compute_cost_fields(
+        config, EXEC_MODEL, 1500, 300, 70
+    )
+    for key, value in expected_costs.items():
+        assert usage[key] == pytest.approx(value)
+
+
+# --- Live harness command wiring --------------------------------------------
+
+
+def test_run_harness_writes_isolated_config_and_sanitizes_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    secret = "unit-test-router-token"
+    monkeypatch.setenv(API_KEY_ENV, secret)
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-reach-child")
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd, *, cwd=None, env=None, timeout=None):
+        captured.update(cmd=list(cmd), cwd=cwd, env=dict(env or {}), timeout=timeout)
+        return subprocess.CompletedProcess(cmd, 0, "fixed\n", "")
+
+    monkeypatch.setattr(harnesses_mod, "_run_process", fake_run)
+    workspace = tmp_path / "delta-ws"
+    workspace.mkdir()
+    outcome = harnesses_mod.run_harness(
+        HARNESS_DELTA,
+        workspace,
+        "fix the bug",
+        config=config,
+        model_id=EXEC_MODEL,
+        timeout_sec=12.0,
+    )
+    assert outcome.executed is True
+    assert outcome.returncode == 0
+    assert outcome.stdout == "fixed\n"
+    assert outcome.timed_out is False
+    cmd = captured["cmd"]
+    assert cmd[:3] == [sys.executable, "-m", "delta_harness.cli"]
+    assert cmd[cmd.index("--config") + 1] == str(
+        workspace / "harness.config.json"
+    )
+    assert cmd[cmd.index("--prompt") + 1] == "fix the bug"
+    assert cmd[cmd.index("--model") + 1] == EXEC_MODEL
+    assert "--non-interactive" in cmd
+    assert Path(captured["cwd"]).resolve() == workspace.resolve()
+    assert captured["timeout"] == 12.0
+    env = captured["env"]
+    assert env[API_KEY_ENV] == secret
+    assert "OPENAI_API_KEY" not in env
+    assert env["PYTHONUTF8"] == "1"
+    assert str(harnesses_mod.SRC) in env["PYTHONPATH"].split(os.pathsep)
+    written = json.loads(
+        (workspace / "harness.config.json").read_text(encoding="utf-8")
+    )
+    assert Path(written["runtime"]["global_usage_db"]) == (
+        workspace / ".delta_harness" / "global_usage.db"
+    )
+
+
+def test_run_harness_opencode_plain_and_dcp_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    secret = "unit-test-router-token"
+    monkeypatch.setenv(API_KEY_ENV, secret)
+    tools_dir = tmp_path / "tools"
+    plugin_dir = tools_dir / "node_modules" / "@tarquinen" / "opencode-dcp"
+    plugin_dir.mkdir(parents=True)
+    toolchain = harnesses_mod.OpencodeToolchain(
+        binary=tools_dir / "opencode.exe",
+        version=OPENCODE_VERSION,
+        plugin_version=DCP_PLUGIN_VERSION,
+        plugin_dir=plugin_dir,
+    )
+    captured: list[dict[str, Any]] = []
+
+    def fake_run(cmd, *, cwd=None, env=None, timeout=None):
+        captured.append(
+            {"cmd": list(cmd), "cwd": cwd, "env": dict(env or {}), "timeout": timeout}
+        )
+        return subprocess.CompletedProcess(cmd, 0, '{"type":"step_finish"}\n', "")
+
+    monkeypatch.setattr(harnesses_mod, "_run_process", fake_run)
+    for harness, expect_plugin in (
+        (HARNESS_OPENCODE_PLAIN, False),
+        (HARNESS_OPENCODE_DCP, True),
+    ):
+        workspace = tmp_path / f"ws-{harness}"
+        workspace.mkdir()
+        outcome = harnesses_mod.run_harness(
+            harness,
+            workspace,
+            "fix the bug",
+            config=config,
+            model_id=EXEC_MODEL,
+            opencode_toolchain=toolchain,
+            tools_dir=tools_dir,
+        )
+        assert outcome.executed is True and outcome.returncode == 0
+    assert len(captured) == 2
+    for item, expect_plugin in zip(
+        captured, (False, True), strict=True
+    ):
+        cmd = item["cmd"]
+        assert cmd[0] == str(toolchain.binary)
+        assert cmd[1:3] == ["run", "--standalone"]
+        assert cmd[cmd.index("--format") + 1] == "json"
+        assert "--auto" in cmd
+        assert cmd[cmd.index("--model") + 1] == f"9router/{EXEC_MODEL}"
+        assert cmd[-1] == "fix the bug"
+        env = item["env"]
+        assert env[API_KEY_ENV] == secret
+        assert env["NODE_PATH"].split(os.pathsep)[0] == str(
+            (tools_dir / "node_modules").resolve()
+        )
+        assert env["OPENCODE_CONFIG"] == str(
+            (Path(item["cwd"]) / "opencode.json").resolve()
+        )
+        for xdg in (
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ):
+            assert str((tools_dir / "opencode_home").resolve()) in env[xdg]
+        payload = json.loads(
+            (Path(item["cwd"]) / "opencode.json").read_text(encoding="utf-8")
+        )
+        if expect_plugin:
+            assert payload["plugins"] == [str(plugin_dir.resolve())]
+        else:
+            assert "plugins" not in payload
+
+
+def test_run_harness_timeout_returns_structured_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    workspace = tmp_path / "timeout-ws"
+    workspace.mkdir()
+
+    def raise_timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd, 1.0, output="partial out", stderr="partial err"
+        )
+
+    monkeypatch.setattr(harnesses_mod, "_run_process", raise_timeout)
+    outcome = harnesses_mod.run_harness(
+        HARNESS_DELTA,
+        workspace,
+        "fix",
+        config=config,
+        model_id=EXEC_MODEL,
+        timeout_sec=1.0,
+    )
+    assert outcome.executed is True
+    assert outcome.timed_out is True
+    assert outcome.returncode is None
+    assert outcome.stdout == "partial out"
+    assert outcome.stderr == "partial err"
+    assert "timed out after 1.0s" in (outcome.error or "")
+
+
+# --- Mock mode (offline, non-Gate) ------------------------------------------
+
+
+def test_mock_mode_runs_full_90_matrix_offline_and_is_never_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    calls: list[str] = []
+
+    def fake_test_runner(workspace, *, scenario=None, **kwargs):
+        calls.append(str(scenario))
+        spec = scenarios_mod.get_scenario_spec(scenario)
+        for relative, content in spec.solution_files.items():
+            assert (Path(workspace) / relative).read_text(encoding="utf-8") == content
+        return _fake_test_outcome(scenario)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("mock mode must not provision or invoke live harnesses")
+
+    report = bench.run_benchmark(
+        mock=True,
+        run_id="mock-full",
+        test_runner=fake_test_runner,
+        harness_runner=forbidden,
+        toolchain_resolver=forbidden,
+    )
+    assert calls == ["A", "B", "C"]
+    assert report["run_id"] == "mock-full"
+    assert report["mode"] == "mock"
+    assert report["gate_valid"] is False
+    assert report["gate_passed"] is False
+    assert report["gate_status"] == "mock_not_gate"
+    assert any("mock mode is smoke-only" in item for item in report["gate_blockers"])
+    spec = report["spec"]
+    assert spec["runs_per_cell"] == 10
+    assert spec["scenarios"] == ["A", "B", "C"]
+    assert spec["harnesses"] == list(HARNESSES)
+    assert spec["total_expected_runs"] == 90
+    assert spec["pass_rate_source"] == "real_pytest"
+    assert spec["opencode_version"] == "2.6.4"
+    assert spec["dcp_plugin"] == "@tarquinen/opencode-dcp@3.2.2"
+
+    rows = report["results"]
+    assert len(rows) == 90
+    assert all(row["mode"] == "mock" for row in rows)
+    assert all(row["harness_executed"] is False for row in rows)
+    assert all(row["harness_returncode"] is None for row in rows)
+    assert all(row["tests_executed"] is True for row in rows)
+    assert all(row["task_passed"] is True for row in rows)
+    assert all(row["task_pass_rate"] == 1.0 for row in rows)
+    assert all(row["usage_status"] == "mock_synthetic" for row in rows)
+    assert all(row["effective_cost_verified"] is not None for row in rows)
+    assert all(row["error"] is None for row in rows)
+    aggregate = report["aggregate"]
+    assert aggregate["runs"] == 90
+    assert aggregate["runs_executed"] == 0
+    assert aggregate["tests_executed_runs"] == 90
+    assert aggregate["runs"] == aggregate["expected_runs"]
+    for harness in HARNESSES:
+        assert aggregate["by_harness"][harness]["runs"] == 30
+        for scenario in ("A", "B", "C"):
+            cell = aggregate["by_cell"][f"{harness}:{scenario}"]
+            assert cell["runs"] == 10
+            assert cell["tests_executed_runs"] == 10
+            assert cell["task_pass_rate"] == pytest.approx(1.0)
+
+
+def test_mock_mode_redacts_secret_from_failure_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "unit-test-secret-value"
+    monkeypatch.setenv(API_KEY_ENV, secret)
+
+    def failed_test_runner(workspace, *, scenario=None, **kwargs):
+        return scenarios_mod.TestOutcome(
+            executed=True,
+            returncode=1,
+            tests_total=3,
+            tests_passed=1,
+            tests_failed=2,
+            task_passed=False,
+            test_pass_rate=1.0 / 3.0,
+            duration_ms=4,
+            output_tail=f"2 failed because {secret}",
+        )
+
+    report = bench.run_benchmark(
+        mock=True,
+        runs=1,
+        scenarios=["A"],
+        run_id="mock-fail",
+        test_runner=failed_test_runner,
+        harness_runner=lambda *a, **k: pytest.fail("must not run live"),
+    )
+    assert len(report["results"]) == 3
+    assert all(row["task_passed"] is False for row in report["results"])
+    assert all(row["error"] for row in report["results"])
+    assert all("fixture tests failed" in row["error"] for row in report["results"])
+    assert secret not in json.dumps(report)
+
+
+# --- Live orchestration and gate evaluation ---------------------------------
+
+
+def test_live_run_orchestrates_isolated_workspaces_and_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+    config = _config()
+    prompt = scenarios_mod.get_scenario_spec("C").prompt
+    seen_workspaces: list[Path] = []
+    calls: list[str] = []
+    resolver_calls: list[Path] = []
+
+    def fake_harness_runner(
+        harness,
+        workspace,
+        received_prompt,
+        *,
+        config,
+        model_id,
+        timeout_sec,
+        opencode_toolchain,
+        tools_dir,
+    ):
+        calls.append(harness)
+        ws = Path(workspace)
+        seen_workspaces.append(ws)
+        assert received_prompt == prompt
+        assert config["models"]["executor"]["id"] == EXEC_MODEL
+        assert model_id == EXEC_MODEL
+        assert timeout_sec == 30.0
+        if harness == HARNESS_DELTA:
+            _write_usage_db(ws / ".delta_harness" / "global_usage.db")
+            stdout = ""
+        else:
+            assert opencode_toolchain is not None
+            assert Path(tools_dir).is_dir()
+            stdout = json.dumps(
+                {
+                    "type": "step_finish",
+                    "part": {
+                        "type": "step_finish",
+                        "tokens": {
+                            "input": 3000,
+                            "output": 50,
+                            "cache": {"read": 200, "write": 0},
+                        },
+                    },
+                }
+            )
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=0,
+            timed_out=False,
+            duration_ms=15,
+            stdout=stdout,
+            stderr="",
+        )
+
+    def fake_test_runner(workspace, *, scenario=None, **kwargs):
+        ws = Path(workspace)
+        assert (ws / "app" / "inventory.py").is_file()
+        return _fake_test_outcome(scenario)
+
+    def fake_toolchain_resolver(tools_dir, *, opencode_bin=None, npm_bin=None):
+        resolver_calls.append(Path(tools_dir))
+        plugin_dir = (
+            Path(tools_dir) / "node_modules" / "@tarquinen" / "opencode-dcp"
+        )
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        return harnesses_mod.OpencodeToolchain(
+            binary=Path(tools_dir) / "opencode.exe",
+            version=OPENCODE_VERSION,
+            plugin_version=DCP_PLUGIN_VERSION,
+            plugin_dir=plugin_dir,
+        )
+
+    report = bench.run_benchmark(
+        mock=False,
+        runs=1,
+        scenarios=["C"],
+        run_id="live-unit",
+        timeout_sec=30.0,
+        tools_dir=tmp_path / "tools",
+        harness_runner=fake_harness_runner,
+        test_runner=fake_test_runner,
+        toolchain_resolver=fake_toolchain_resolver,
+    )
+    assert calls == list(HARNESSES)
+    assert len(set(seen_workspaces)) == 3
+    assert all(not path.exists() for path in seen_workspaces)
+    assert len(resolver_calls) == 1
+    assert report["mode"] == "live"
+    assert report["gate_valid"] is False
+    assert report["gate_passed"] is False
+    assert any("runs_per_cell=1" in item for item in report["gate_blockers"])
+    assert len(report["results"]) == 3
+    rows = {row["harness"]: row for row in report["results"]}
+    assert all(row["mode"] == "live" for row in rows.values())
+    assert all(row["harness_executed"] is True for row in rows.values())
+    assert all(row["tests_executed"] is True for row in rows.values())
+    assert all(row["task_passed"] is True for row in rows.values())
+    delta = rows[HARNESS_DELTA]
+    assert delta["usage_status"] == "estimated"
+    assert delta["input_tokens"] == 1500
+    assert delta["cached_tokens"] == 300
+    assert delta["output_tokens"] == 70
+    assert delta["effective_cost_verified"] is not None
+    for harness in (HARNESS_OPENCODE_PLAIN, HARNESS_OPENCODE_DCP):
+        row = rows[harness]
+        assert row["usage_status"] == "exact"
+        assert row["input_tokens"] == 1200
+        assert row["cached_tokens"] == 200
+        assert row["output_tokens"] == 50
+        assert row["effective_cost_verified"] is not None
+
+
+def test_live_run_requires_api_key_and_reports_missing_precondition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    with pytest.raises(RuntimeError, match=API_KEY_ENV):
+        bench.run_benchmark(
+            mock=False,
+            runs=1,
+            scenarios=["A"],
+            harnesses=[HARNESS_DELTA],
+            test_runner=lambda *a, **k: _fake_test_outcome("A"),
+            harness_runner=lambda *a, **k: pytest.fail("must not run"),
+        )
+
+
+def test_live_run_scrubs_secret_from_error_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "unit-test-secret-value"
+    monkeypatch.setenv(API_KEY_ENV, secret)
+
+    def failing_harness(harness, workspace, prompt, **kwargs):
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=1,
+            timed_out=False,
+            duration_ms=9,
+            stdout="",
+            stderr=f"provider rejected key {secret}",
+        )
+
+    def failing_tests(workspace, *, scenario=None, **kwargs):
+        return scenarios_mod.TestOutcome(
+            executed=True,
+            returncode=1,
+            tests_total=3,
+            tests_passed=2,
+            tests_failed=1,
+            task_passed=False,
+            test_pass_rate=2.0 / 3.0,
+            duration_ms=5,
+            output_tail="1 failed, 2 passed",
+        )
+
+    report = bench.run_benchmark(
+        mock=False,
+        runs=1,
+        scenarios=["A"],
+        harnesses=[HARNESS_DELTA],
+        run_id="live-fail",
+        harness_runner=failing_harness,
+        test_runner=failing_tests,
+    )
+    assert len(report["results"]) == 1
+    row = report["results"][0]
+    assert row["harness_executed"] is True
+    assert row["harness_returncode"] == 1
+    assert row["tests_executed"] is True
+    assert row["task_passed"] is False
+    assert "harness exit code 1" in row["error"]
+    assert "fixture tests failed (2/3)" in row["error"]
+    assert secret not in json.dumps(report)
+    assert "[REDACTED]" in row["error"]
+
+
+def test_gate_valid_full_live_matrix_with_real_semantics() -> None:
+    config = _config()
+    rows = _full_rows(config, runs=10)
+    report = _build_matrix_report(config, rows, runs=10)
+    assert report["gate_valid"] is True
+    assert report["gate_passed"] is True
+    assert report["gate_status"] == "passed"
+    assert report["gate_blockers"] == []
+    gate = report["gate"]
+    assert gate["gate_version"] == "v0.1"
+    assert gate["gate_valid"] is True
+    assert gate["gate_passed"] is True
+    criteria = gate["criteria"]
+    assert criteria["task_pass_rate"]["passed"] is True
+    assert criteria["task_pass_rate"]["delta_failures"] == 0
+    assert criteria["task_pass_rate"]["allowed_delta_failures"] == 1
+    cost = criteria["scenario_C_cost_reduction"]
+    assert cost["passed"] is True
+    assert cost["incomplete_cost_rows"] == []
+    assert cost["reduction_by_ratio"]["verified"] >= 0.30
+    assert cost["reduction_by_ratio"]["ref_0.1"] >= 0.30
+    assert cost["reduction_by_ratio"]["ref_0.25"] >= 0.30
+    dcp = gate["opencode_dcp_comparison"]
+    assert dcp["opencode_plain_pass_rate"] == pytest.approx(1.0)
+    assert dcp["opencode_dcp_pass_rate"] == pytest.approx(1.0)
+    assert dcp["opencode_dcp_failures"] == 0
+    assert dcp["scenario_C_cost_reduction_vs_plain"]["verified"] > 0.0
+    assert dcp["scenario_C_cost_reduction_vs_dcp"]["verified"] > 0.0
+    comparisons = report["aggregate"]["comparisons"]
+    assert comparisons["delta_vs_opencode_plain"]["pass_rate_delta"] == 0.0
+    assert comparisons["delta_vs_opencode_dcp"]["scenario_C_cost_reduction"][
+        "verified"
+    ] > 0.0
+
+
+def test_gate_failure_when_cost_reduction_below_threshold() -> None:
+    config = _config()
+    rows = _full_rows(config, runs=10)
+    for row in rows:
+        if row["harness"] == HARNESS_DELTA and row["scenario"] == "C":
+            costs = harnesses_mod.compute_cost_fields(
+                config, EXEC_MODEL, 12000, 2000, 400
+            )
+            row.update(costs)
+    report = _build_matrix_report(config, rows, runs=10)
+    assert report["gate_valid"] is True
+    assert report["gate_passed"] is False
+    assert report["gate_status"] == "failed"
+    cost = report["gate"]["criteria"]["scenario_C_cost_reduction"]
+    assert cost["passed"] is False
+    assert cost["reduction_by_ratio"]["verified"] == pytest.approx(0.0)
+    assert any(
+        "below 30%" in blocker for blocker in report["gate_blockers"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("delta_failures", "expected_passed"),
+    [(1, True), (2, False)],
+)
+def test_gate_failure_slack_allows_at_most_one_extra_failure(
+    delta_failures: int, expected_passed: bool
+) -> None:
+    config = _config()
+    failing = {
+        (HARNESS_DELTA, "A", run_index)
+        for run_index in range(1, delta_failures + 1)
+    }
+    rows = _full_rows(config, runs=10, failing=failing)
+    report = _build_matrix_report(config, rows, runs=10)
+    assert report["gate_valid"] is True
+    gate = report["gate"]
+    assert gate["gate_passed"] is expected_passed
+    criteria = gate["criteria"]["task_pass_rate"]
+    assert criteria["delta_failures"] == delta_failures
+    assert criteria["opencode_plain_failures"] == 0
+    assert criteria["allowed_delta_failures"] == 1
+    assert criteria["passed"] is expected_passed
+    if not expected_passed:
+        assert any("exceed OpenCode plain failures" in item for item in gate["blockers"])
+
+
+@pytest.mark.parametrize("missing_harness", [HARNESS_DELTA, HARNESS_OPENCODE_DCP])
+def test_gate_fails_with_incomplete_scenario_c_telemetry(
+    missing_harness: str,
+) -> None:
+    config = _config()
+    rows = _full_rows(config, runs=10)
+    for row in rows:
+        if row["harness"] == missing_harness and row["scenario"] == "C" and row[
+            "run_index"
+        ] == 1:
+            row["usage_status"] = "unknown"
+            row["effective_cost_verified"] = None
+            row["effective_cost_ref_0.1"] = None
+            row["effective_cost_ref_0.25"] = None
+    report = _build_matrix_report(config, rows, runs=10)
+    assert report["gate_valid"] is True
+    assert report["gate_passed"] is False
+    blockers = " ".join(report["gate_blockers"])
+    assert "incomplete scenario C cost telemetry" in blockers
+    assert f"{missing_harness}:C#1" in blockers
+    cost = report["gate"]["criteria"]["scenario_C_cost_reduction"]
+    assert cost["passed"] is False
+    assert cost["incomplete_cost_rows"] == [f"{missing_harness}:C#1"]
+
+
+def test_gate_rejects_mock_and_incomplete_live_matrices() -> None:
+    config = _config()
+    mock_rows = _full_rows(config, runs=10, mode="mock")
+    mock_report = _build_matrix_report(config, mock_rows, runs=10, mode="mock")
+    assert mock_report["gate_valid"] is False
+    assert mock_report["gate_passed"] is False
+    assert mock_report["gate_status"] == "mock_not_gate"
+
+    too_few = _build_matrix_report(
+        config, _full_rows(config, runs=1), runs=1
+    )
+    assert too_few["gate_valid"] is False
+    assert any("runs_per_cell=1" in item for item in too_few["gate_blockers"])
+
+    full = _full_rows(config, runs=10)
+    dropped = _build_matrix_report(config, full[:-1], runs=10)
+    assert dropped["gate_valid"] is False
+    blockers = " ".join(dropped["gate_blockers"])
+    assert "expected 90 result rows, got 89" in blockers
+    assert "cell opencode_dcp:C expected 10 runs, got 9" in blockers
+
+    mixed = [dict(row) for row in full]
+    mixed[0]["mode"] = "mock"
+    mixed_report = _build_matrix_report(config, mixed, runs=10)
+    assert mixed_report["gate_valid"] is False
+    assert any(
+        "all result rows must be live" in item
+        for item in mixed_report["gate_blockers"]
+    )
+
+    untested = [dict(row) for row in full]
+    untested[0]["tests_executed"] = False
+    untested_report = _build_matrix_report(config, untested, runs=10)
+    assert untested_report["gate_valid"] is False
+    assert any(
+        "real fixture pytest suite" in item
+        for item in untested_report["gate_blockers"]
+    )
+
+    subset_scenarios = ("A", "B")
+    missing_scenario = _build_matrix_report(
+        config,
+        _full_rows(config, runs=10, scenarios=subset_scenarios),
+        runs=10,
+        scenarios=subset_scenarios,
+    )
+    assert missing_scenario["gate_valid"] is False
+    assert any(
+        "scenarios must be" in item for item in missing_scenario["gate_blockers"]
+    )
+
+    subset_harnesses = (HARNESS_DELTA, HARNESS_OPENCODE_PLAIN)
+    missing_harness = _build_matrix_report(
+        config,
+        _full_rows(config, runs=10, harnesses=subset_harnesses),
+        runs=10,
+        harnesses=subset_harnesses,
+    )
+    assert missing_harness["gate_valid"] is False
+    assert any(
+        "harnesses must be" in item for item in missing_harness["gate_blockers"]
+    )
+
+
+# --- Export, formatting and CLI ---------------------------------------------
+
+
+def test_export_report_writes_json_and_csv_and_formats_table(
+    tmp_path: Path,
+) -> None:
+    report = bench.run_benchmark(
+        mock=True,
+        runs=1,
+        scenarios=["A"],
+        run_id="export-run",
+        test_runner=lambda workspace, *, scenario=None, **kwargs: _fake_test_outcome(
+            scenario
+        ),
+        harness_runner=lambda *a, **k: pytest.fail("must not run live"),
+    )
+    json_path, csv_path = report_mod.export_report(
+        report, output_dir=tmp_path / "out"
+    )
+    assert json_path == tmp_path / "out" / "compare_export-run.json"
+    assert csv_path == tmp_path / "out" / "compare_export-run.csv"
+    assert json.loads(json_path.read_text(encoding="utf-8")) == report
+    for field in report_mod.ROW_FIELDS:
+        assert field in report_mod.CSV_FIELDS
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+    assert len(rows) == 3
+    for field in report_mod.ROW_FIELDS:
+        assert field in fieldnames
+    assert {row["harness"] for row in rows} == set(HARNESSES)
+    assert all(row["mode"] == "mock" for row in rows)
+    assert all(row["usage_status"] == "mock_synthetic" for row in rows)
+    assert all(float(row["task_pass_rate"]) == 1.0 for row in rows)
+
+    table = report_mod.format_table(report)
+    assert "run_id=export-run mode=mock gate_valid=False" in table
+    assert "gate_passed=False" in table
+    assert "pass_rate_source=real_pytest" in table
+    assert "opencode=2.6.4" in table
+    assert "dcp_plugin=@tarquinen/opencode-dcp@3.2.2" in table
+    assert "delta_vs_opencode_plain:" in table
+    assert "delta_vs_opencode_dcp:" in table
+    assert "gate_blockers: mock mode is smoke-only" in table
+
+
+def test_main_mock_cli_offline_exports_and_returns_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    monkeypatch.setattr(
+        bench,
+        "run_fixture_tests",
+        lambda workspace, *, scenario=None, **kwargs: _fake_test_outcome(scenario),
+    )
+    monkeypatch.setattr(
+        bench,
+        "run_harness",
+        lambda *a, **k: pytest.fail("mock CLI must not invoke live harnesses"),
+    )
+    monkeypatch.setattr(
+        bench,
+        "resolve_opencode_toolchain",
+        lambda *a, **k: pytest.fail("mock CLI must not provision toolchains"),
+    )
+    code = bench.main(
+        [
+            "--mock",
+            "--runs",
+            "1",
+            "--scenario",
+            "A",
+            "--config",
+            str(CONFIG_PATH),
+            "--output-dir",
+            str(tmp_path),
+            "--run-id",
+            "cli-mock",
+        ]
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "run_id=cli-mock mode=mock gate_valid=False" in captured.out
+    assert "pass_rate_source=real_pytest" in captured.out
+    assert "JSON:" in captured.out and "CSV:" in captured.out
+    json_path = tmp_path / "compare_cli-mock.json"
+    csv_path = tmp_path / "compare_cli-mock.csv"
+    assert json_path.is_file() and csv_path.is_file()
+    loaded = json.loads(json_path.read_text(encoding="utf-8"))
+    assert loaded["mode"] == "mock"
+    assert loaded["gate_valid"] is False
+    assert len(loaded["results"]) == 3
+
+
+def test_main_mock_cli_returns_nonzero_when_fixture_tests_fail(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing_runner(workspace, *, scenario=None, **kwargs):
+        return scenarios_mod.TestOutcome(
+            executed=True,
+            returncode=1,
+            tests_total=3,
+            tests_passed=2,
+            tests_failed=1,
+            task_passed=False,
+            test_pass_rate=2.0 / 3.0,
+            duration_ms=4,
+            output_tail="1 failed, 2 passed",
+        )
+
+    monkeypatch.setattr(bench, "run_fixture_tests", failing_runner)
+    code = bench.main(
+        [
+            "--mock",
+            "--runs",
+            "1",
+            "--scenario",
+            "A",
+            "--harness",
+            HARNESS_DELTA,
+            "--config",
+            str(CONFIG_PATH),
+            "--output-dir",
+            str(tmp_path),
+            "--run-id",
+            "cli-mock-fail",
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "mode=mock gate_valid=False" in captured.out
+    assert (tmp_path / "compare_cli-mock-fail.json").is_file()
+
+
+def test_main_live_partial_run_returns_nonzero_and_missing_key_errors(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    code = bench.main(
+        [
+            "--runs",
+            "1",
+            "--scenario",
+            "A",
+            "--harness",
+            HARNESS_DELTA,
+            "--config",
+            str(CONFIG_PATH),
+            "--output-dir",
+            str(tmp_path / "missing"),
+            "--run-id",
+            "no-key",
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "ERROR:" in captured.err
+    assert API_KEY_ENV in captured.err
+    assert not (tmp_path / "missing" / "compare_no-key.json").exists()
+
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+    monkeypatch.setattr(
+        bench,
+        "run_fixture_tests",
+        lambda workspace, *, scenario=None, **kwargs: _fake_test_outcome(scenario),
+    )
+
+    def fake_harness(harness, workspace, prompt, **kwargs):
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=0,
+            timed_out=False,
+            duration_ms=7,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr(bench, "run_harness", fake_harness)
+    code = bench.main(
+        [
+            "--runs",
+            "1",
+            "--scenario",
+            "A",
+            "--harness",
+            HARNESS_DELTA,
+            "--config",
+            str(CONFIG_PATH),
+            "--output-dir",
+            str(tmp_path / "live"),
+            "--run-id",
+            "live-cli",
+        ]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "run_id=live-cli mode=live gate_valid=False" in captured.out
+    assert "gate_blockers:" in captured.out
+    loaded = json.loads(
+        (tmp_path / "live" / "compare_live-cli.json").read_text(encoding="utf-8")
+    )
+    assert loaded["mode"] == "live"
+    assert loaded["gate_valid"] is False
+    assert len(loaded["results"]) == 1
+
+
+# --- Source hygiene ---------------------------------------------------------
+
+
+def test_benchmark_sources_have_no_hardcoded_secrets() -> None:
+    secret_patterns = (
+        r"sk-[A-Za-z0-9_-]{16,}",
+        r"ghp_[A-Za-z0-9]{20,}",
+        r"github_pat_[A-Za-z0-9_]{20,}",
+        r"xox[baprs]-[A-Za-z0-9-]{10,}",
+        r"AKIA[0-9A-Z]{16}",
+    )
+    for name in (
+        "bench_compare.py",
+        "compare_harnesses.py",
+        "compare_report.py",
+        "compare_scenarios.py",
+    ):
+        source = (BENCH_DIR / name).read_text(encoding="utf-8")
+        for pattern in secret_patterns:
+            assert re.search(pattern, source) is None, (
+                f"{name} contains secret-like pattern {pattern}"
+            )
+        assert "NINE_ROUTER_API_KEY=" not in source
+        assert "shell=True" not in source
+    compare_source = (BENCH_DIR / "bench_compare.py").read_text(encoding="utf-8")
+    assert "API_KEY_ENV" in compare_source
+    assert "os.environ" in compare_source
+    harness_source = (BENCH_DIR / "compare_harnesses.py").read_text(encoding="utf-8")
+    assert "API_KEY_ENV" in harness_source
+    assert "clean_env" in harness_source
+    report_source = (BENCH_DIR / "compare_report.py").read_text(encoding="utf-8")
+    assert "gate_valid" in report_source
+    assert "mock_not_gate" in report_source
+    scenario_source = (BENCH_DIR / "compare_scenarios.py").read_text(encoding="utf-8")
+    assert "real pytest" in scenario_source.lower() or "run_fixture_tests" in scenario_source

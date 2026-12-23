@@ -1,0 +1,752 @@
+"""Head-to-head benchmark: DeltaHarness vs plain OpenCode vs OpenCode + DCP.
+
+Matrix (Task 11 / PRD section 7-ish Gate v0.1):
+
+* harnesses: `delta_harness`, `opencode_plain` (pinned OpenCode 2.6.4) and
+  `opencode_dcp` (same pinned OpenCode plus `@tarquinen/opencode-dcp@3.2.2`);
+* scenarios: A (single-file bug fix), B (cross-file refactor), C (large-log
+  debugging);
+* runs: 10 independent runs per scenario/harness cell (90 runs total).
+
+Each live run gets a fresh isolated fixture repository, executes the real
+harness against it, then runs the repository's real pytest suite to determine
+the task pass rate.  Usage/cost telemetry is read from DeltaHarness's isolated
+SQLite usage DB or parsed from OpenCode's `--format json` event stream.
+
+`--mock` is a smoke path only: it applies the reference fixture solutions and
+runs the real pytest suites without invoking any live harness or 9Router.  Mock
+reports are always marked `gate_valid=false` (mock is not a Gate).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+BENCH_DIR = Path(__file__).resolve().parent
+for _path in (str(SRC), str(BENCH_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from delta_harness import __version__ as HARNESS_VERSION  # noqa: E402
+from delta_harness.compiler.vault import LocalTokenVault  # noqa: E402
+from delta_harness.config import load_config  # noqa: E402
+from delta_harness.router import API_KEY_ENV, api_key_issue  # noqa: E402
+import bench_ab as _bench_ab  # noqa: E402
+from compare_harnesses import (  # noqa: E402
+    DCP_PLUGIN_SPEC,
+    DCP_PLUGIN_VERSION,
+    HARNESS_DELTA,
+    HARNESS_INFO,
+    HARNESS_OPENCODE_DCP,
+    HARNESS_OPENCODE_PLAIN,
+    HARNESSES,
+    OPENCODE_CLI_SPEC,
+    OPENCODE_VERSION,
+    REFERENCE_RATIOS,
+    HarnessOutcome,
+    OpencodeToolchain,
+    compute_cost_fields,
+    harness_metadata,
+    parse_opencode_usage,
+    read_delta_usage,
+    resolve_opencode_toolchain,
+    run_harness,
+    scrub_text,
+)
+from compare_report import (  # noqa: E402
+    GATE_COST_REDUCTION_MIN,
+    GATE_FAILURE_SLACK,
+    GATE_RUNS,
+    SCENARIOS,
+    build_report,
+    evaluate_gate,
+    export_report,
+    format_table,
+)
+from compare_scenarios import (  # noqa: E402
+    ScenarioSpec,
+    TestOutcome,
+    apply_mock_solution,
+    get_scenario_spec,
+    materialize_scenario,
+    run_fixture_tests,
+)
+
+DEFAULT_RUNS = GATE_RUNS
+DEFAULT_TIMEOUT_SEC = 300.0
+DEFAULT_TOOLS_DIRNAME = "delta_harness_bench_tools"
+
+
+def _tail(text: str, limit: int = 300) -> str:
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return "..." + cleaned[-limit:]
+
+
+def _redact_secret_text(text: str, vault: LocalTokenVault | None = None) -> str:
+    raw = str(text or "")
+    key = os.environ.get(API_KEY_ENV)
+    if key:
+        stripped = key.strip()
+        if stripped:
+            raw = raw.replace(stripped, "[REDACTED]")
+    return scrub_text(raw, vault)
+
+
+def _normalize_scenarios(values: Sequence[str] | None) -> tuple[str, ...]:
+    if not values:
+        return SCENARIOS
+    result: list[str] = []
+    for value in values:
+        key = str(value).strip().upper()
+        if not key:
+            continue
+        if key not in SCENARIOS:
+            raise ValueError(f"unknown scenario: {value!r}")
+        if key not in result:
+            result.append(key)
+    if not result:
+        raise ValueError("at least one scenario is required")
+    return tuple(result)
+
+
+def _normalize_harnesses(values: Sequence[str] | None) -> tuple[str, ...]:
+    if not values:
+        return HARNESSES
+    result: list[str] = []
+    for value in values:
+        key = str(value).strip()
+        if not key:
+            continue
+        if key not in HARNESSES:
+            raise ValueError(f"unknown harness: {value!r}")
+        if key not in result:
+            result.append(key)
+    if not result:
+        raise ValueError("at least one harness is required")
+    return tuple(result)
+
+
+def _resolve_model(
+    config: Mapping[str, Any], role: str, model_id: str | None
+) -> str:
+    models_cfg = config.get("models", {}) or {}
+    role_cfg = models_cfg.get(role)
+    if not isinstance(role_cfg, Mapping):
+        raise ValueError(f"unknown role: {role!r}")
+    if model_id is None:
+        resolved = str(role_cfg.get("id") or "")
+        if not resolved:
+            raise ValueError(f"model role {role!r} has no id")
+        return resolved
+    resolved = str(model_id)
+    if not resolved:
+        raise ValueError("model_id must not be empty")
+    return resolved
+
+
+def _base_row(
+    *,
+    run_id: str,
+    harness: str,
+    scenario: str,
+    run_index: int,
+    mode: str,
+) -> dict[str, Any]:
+    info = harness_metadata(harness)
+    return {
+        "run_id": run_id,
+        "harness": harness,
+        "harness_label": info.get("label"),
+        "harness_version": info.get("version"),
+        "plugin": info.get("plugin"),
+        "opencode_version": info.get("opencode_version"),
+        "scenario": scenario,
+        "run_index": run_index,
+        "mode": mode,
+        "harness_executed": False,
+        "harness_returncode": None,
+        "harness_duration_ms": 0,
+        "harness_timed_out": False,
+        "test_duration_ms": 0,
+        "tests_executed": False,
+        "tests_total": 0,
+        "tests_passed": 0,
+        "tests_failed": 0,
+        "test_pass_rate": 0.0,
+        "task_passed": False,
+        "task_pass_rate": 0.0,
+        "usage_status": "unknown",
+        "input_tokens": None,
+        "cached_tokens": None,
+        "output_tokens": None,
+        "tier0_saved_tokens_est": None,
+        "esgl_saved_tokens_est": None,
+        "rehydration_count": None,
+        "effective_cost_verified": None,
+        "effective_cost_ref_0.1": None,
+        "effective_cost_ref_0.25": None,
+        "cost_estimate_idr": None,
+        "error": None,
+    }
+
+
+def _apply_usage(row: dict[str, Any], usage: Mapping[str, Any]) -> None:
+    for key in (
+        "usage_status",
+        "input_tokens",
+        "cached_tokens",
+        "output_tokens",
+        "tier0_saved_tokens_est",
+        "esgl_saved_tokens_est",
+        "rehydration_count",
+        "effective_cost_verified",
+        "effective_cost_ref_0.1",
+        "effective_cost_ref_0.25",
+        "cost_estimate_idr",
+    ):
+        if key in usage:
+            row[key] = usage[key]
+
+
+def _apply_test_outcome(row: dict[str, Any], outcome: TestOutcome) -> None:
+    row["test_duration_ms"] = int(getattr(outcome, "duration_ms", 0) or 0)
+    row["tests_executed"] = bool(getattr(outcome, "executed", False))
+    row["tests_total"] = int(getattr(outcome, "tests_total", 0) or 0)
+    row["tests_passed"] = int(getattr(outcome, "tests_passed", 0) or 0)
+    row["tests_failed"] = int(getattr(outcome, "tests_failed", 0) or 0)
+    row["test_pass_rate"] = float(getattr(outcome, "test_pass_rate", 0.0) or 0.0)
+    passed = bool(getattr(outcome, "task_passed", False))
+    row["task_passed"] = passed
+    row["task_pass_rate"] = 1.0 if passed else 0.0
+
+
+def _mock_usage(
+    harness: str,
+    scenario: str,
+    run_index: int,
+    *,
+    config: Mapping[str, Any],
+    model_id: str,
+) -> dict[str, Any]:
+    """Deterministic synthetic telemetry for the non-Gate mock smoke path."""
+    scenario_scale = {"A": 1.0, "B": 1.35, "C": 1.75}.get(scenario, 1.0)
+    base = {
+        HARNESS_DELTA: (1800, 900, 160),
+        HARNESS_OPENCODE_PLAIN: (6200, 600, 250),
+        HARNESS_OPENCODE_DCP: (4300, 1300, 220),
+    }[harness]
+    input_tokens = int(base[0] * scenario_scale) + (run_index - 1) * 11
+    cached_tokens = min(
+        input_tokens, int(base[1] * scenario_scale) + (run_index - 1) * 5
+    )
+    output_tokens = base[2] + (run_index - 1) % 7
+    cost = compute_cost_fields(config, model_id, input_tokens, cached_tokens, output_tokens)
+    usage: dict[str, Any] = {
+        "usage_status": "mock_synthetic",
+        "input_tokens": input_tokens,
+        "cached_tokens": cached_tokens,
+        "output_tokens": output_tokens,
+        "tier0_saved_tokens_est": 900 if harness == HARNESS_DELTA else 0,
+        "esgl_saved_tokens_est": 400 if harness == HARNESS_DELTA else 0,
+        "rehydration_count": 1 if harness == HARNESS_DELTA else 0,
+    }
+    usage.update(cost)
+    return usage
+
+
+def _run_mock_fixtures(
+    scenarios: Sequence[str],
+    *,
+    test_runner: Callable[..., TestOutcome],
+    vault: LocalTokenVault,
+) -> dict[str, TestOutcome]:
+    outcomes: dict[str, TestOutcome] = {}
+    with tempfile.TemporaryDirectory(prefix="delta-bench-mock-") as temp_dir:
+        root = Path(temp_dir)
+        for scenario in scenarios:
+            workspace = materialize_scenario(scenario, root / scenario)
+            apply_mock_solution(scenario, workspace)
+            outcome = test_runner(workspace, scenario=scenario)
+            outcomes[scenario] = outcome
+            # Keep going on failed fixtures so the report records the honest
+            # test result instead of aborting the whole smoke matrix.
+    return outcomes
+
+
+def _validate_live_preconditions() -> None:
+    key = os.environ.get(API_KEY_ENV)
+    if key is None or not key.strip():
+        raise RuntimeError(
+            f"{API_KEY_ENV} is required for live benchmark mode; "
+            "use --mock for offline smoke runs"
+        )
+    issue = api_key_issue(key)
+    if issue is not None:
+        raise RuntimeError(f"{API_KEY_ENV} {issue}.")
+
+
+def _prepare_live_toolchain(
+    harnesses: Sequence[str],
+    *,
+    tools_dir: str | Path | None,
+    opencode_bin: str | Path | None,
+    npm_bin: str | Path | None,
+    toolchain_resolver: Callable[..., OpencodeToolchain] | None,
+) -> tuple[OpencodeToolchain | None, Path]:
+    resolved_tools = (
+        Path(tools_dir).resolve()
+        if tools_dir is not None
+        else Path(tempfile.gettempdir()) / DEFAULT_TOOLS_DIRNAME
+    )
+    needs_opencode = any(
+        harness in (HARNESS_OPENCODE_PLAIN, HARNESS_OPENCODE_DCP)
+        for harness in harnesses
+    )
+    if not needs_opencode:
+        return None, resolved_tools
+    resolver = toolchain_resolver or resolve_opencode_toolchain
+    toolchain = resolver(
+        resolved_tools,
+        opencode_bin=opencode_bin,
+        npm_bin=npm_bin,
+    )
+    if str(toolchain.version) != OPENCODE_VERSION:
+        raise RuntimeError(
+            f"OpenCode toolchain version {toolchain.version!r} does not match "
+            f"pinned {OPENCODE_VERSION!r}"
+        )
+    if HARNESS_OPENCODE_DCP in harnesses:
+        plugin_version = getattr(toolchain, "plugin_version", None)
+        plugin_dir = getattr(toolchain, "plugin_dir", None)
+        if str(plugin_version) != DCP_PLUGIN_VERSION:
+            raise RuntimeError(
+                f"DCP plugin {DCP_PLUGIN_SPEC} is not installed "
+                f"(found version {plugin_version!r}, dir {plugin_dir!r})"
+            )
+        if plugin_dir is None or not Path(plugin_dir).is_dir():
+            raise RuntimeError(
+                f"DCP plugin {DCP_PLUGIN_SPEC} is not installed "
+                f"(missing package directory: {plugin_dir!r})"
+            )
+    return toolchain, resolved_tools
+
+
+def _compose_error(
+    outcome: HarnessOutcome,
+    test_outcome: TestOutcome,
+    *,
+    vault: LocalTokenVault,
+) -> str | None:
+    errors: list[str] = []
+    if outcome.error:
+        errors.append(str(outcome.error))
+    if not outcome.executed and not outcome.error:
+        errors.append("harness did not execute")
+    if outcome.executed and outcome.returncode not in (0, None):
+        detail = str(outcome.stderr or outcome.stdout or "").strip()
+        message = f"harness exit code {outcome.returncode}"
+        if detail:
+            message += f": {_tail(detail, 300)}"
+        errors.append(message)
+    if not test_outcome.task_passed:
+        detail = _tail(test_outcome.output_tail, 300)
+        message = (
+            f"fixture tests failed "
+            f"({test_outcome.tests_passed}/{test_outcome.tests_total})"
+        )
+        if detail:
+            message += f": {detail}"
+        errors.append(message)
+    if not errors:
+        return None
+    return _redact_secret_text("; ".join(errors), vault)
+
+
+def _run_live_rows(
+    scenarios: Sequence[str],
+    harnesses: Sequence[str],
+    *,
+    runs: int,
+    run_id: str,
+    config: Mapping[str, Any],
+    model_id: str,
+    timeout_sec: float,
+    toolchain: OpencodeToolchain | None,
+    tools_dir: Path,
+    harness_runner: Callable[..., HarnessOutcome],
+    test_runner: Callable[..., TestOutcome],
+    vault: LocalTokenVault,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="delta-bench-live-") as temp_dir:
+        root = Path(temp_dir)
+        for scenario in scenarios:
+            spec: ScenarioSpec = get_scenario_spec(scenario)
+            for harness in harnesses:
+                for run_index in range(1, runs + 1):
+                    workspace = materialize_scenario(
+                        scenario,
+                        root / f"{scenario}-{harness}-run{run_index}",
+                    )
+                    row = _base_row(
+                        run_id=run_id,
+                        harness=harness,
+                        scenario=scenario,
+                        run_index=run_index,
+                        mode="live",
+                    )
+                    outcome = harness_runner(
+                        harness,
+                        workspace,
+                        spec.prompt,
+                        config=config,
+                        model_id=model_id,
+                        timeout_sec=timeout_sec,
+                        opencode_toolchain=toolchain,
+                        tools_dir=tools_dir,
+                    )
+                    row["harness_executed"] = bool(outcome.executed)
+                    row["harness_returncode"] = outcome.returncode
+                    row["harness_duration_ms"] = int(outcome.duration_ms)
+                    row["harness_timed_out"] = bool(outcome.timed_out)
+
+                    if harness == HARNESS_DELTA:
+                        usage = read_delta_usage(
+                            workspace / ".delta_harness" / "global_usage.db",
+                            config,
+                            model_id,
+                        )
+                    else:
+                        usage = parse_opencode_usage(outcome.stdout, config, model_id)
+                    _apply_usage(row, usage)
+
+                    test_outcome = test_runner(workspace, scenario=scenario)
+                    _apply_test_outcome(row, test_outcome)
+                    row["error"] = _compose_error(outcome, test_outcome, vault=vault)
+                    rows.append(row)
+    return rows
+
+
+def _metadata(
+    config: Mapping[str, Any],
+    model_id: str,
+    role: str,
+    *,
+    mode: str,
+    toolchain: OpencodeToolchain | None,
+) -> dict[str, Any]:
+    pricing = _bench_ab.pricing_from_config(config, model_id)
+    runtime_cfg = config.get("runtime", {}) or {}
+    gateway_cfg = config.get("gateway", {}) or {}
+    verified_ratio: float | None
+    try:
+        verified_ratio = _bench_ab.verified_ratio(model_id)
+    except KeyError:
+        verified_ratio = None
+    verified: dict[str, Any] = {
+        "model_id": model_id,
+        "p_hit": pricing.p_hit,
+        "p_miss": pricing.p_miss,
+        "ratio": verified_ratio,
+        "note": (
+            "verified p_hit/p_miss from PRD cache pricing"
+            if verified_ratio is not None
+            else "no verified ratio; reference ratios only"
+        ),
+    }
+    metadata: dict[str, Any] = {
+        "model_role": role,
+        "currency": pricing.currency,
+        "pricing_per_1m": {
+            "miss": pricing.p_miss,
+            "hit": pricing.p_hit,
+            "write": pricing.p_write,
+            "out": pricing.p_out,
+        },
+        "reference_ratios": list(REFERENCE_RATIOS),
+        "verified_ratio": verified,
+        "gateway_version": str(gateway_cfg.get("version", "0.6.3")),
+        "gateway_buffer_tokens": int(
+            runtime_cfg.get("gateway_prompt_buffer_tokens", 2000)
+        ),
+        "pass_rate_source": "real_pytest",
+        "gate_thresholds": {
+            "cost_reduction_min": GATE_COST_REDUCTION_MIN,
+            "failure_slack_per_30_runs": GATE_FAILURE_SLACK,
+        },
+        "harness_catalog": {
+            harness: harness_metadata(harness) for harness in HARNESS_INFO
+        },
+    }
+    if mode == "mock":
+        metadata["mock_note"] = (
+            "Mock mode applies reference fixture solutions and executes real "
+            "pytest suites offline; no live harness/gateway is invoked and "
+            "gate_valid is always false."
+        )
+    elif toolchain is not None:
+        metadata["live_toolchain"] = {
+            "opencode_version": toolchain.version,
+            "opencode_cli": OPENCODE_CLI_SPEC,
+            "dcp_plugin": DCP_PLUGIN_SPEC,
+            "dcp_plugin_version": toolchain.plugin_version,
+        }
+    return metadata
+
+
+def run_benchmark(
+    *,
+    mock: bool = False,
+    config_path: str | Path | None = None,
+    model_id: str | None = None,
+    role: str = "executor",
+    run_id: str | None = None,
+    runs: int = DEFAULT_RUNS,
+    scenarios: Sequence[str] | None = None,
+    harnesses: Sequence[str] | None = None,
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    tools_dir: str | Path | None = None,
+    opencode_bin: str | Path | None = None,
+    npm_bin: str | Path | None = None,
+    harness_runner: Callable[..., HarnessOutcome] | None = None,
+    test_runner: Callable[..., TestOutcome] | None = None,
+    toolchain_resolver: Callable[..., OpencodeToolchain] | None = None,
+) -> dict[str, Any]:
+    """Run the 3-harness x 3-scenario comparison and return the JSON report."""
+    resolved_runs = int(runs)
+    if resolved_runs < 1:
+        raise ValueError("runs must be >= 1")
+    if timeout_sec <= 0:
+        raise ValueError("timeout_sec must be > 0")
+    path = (
+        Path(config_path).resolve()
+        if config_path is not None
+        else (ROOT / "harness.config.json")
+    )
+    config = load_config(path)
+    resolved_role = str(role or "executor").strip().lower()
+    resolved_model = _resolve_model(config, resolved_role, model_id)
+    # Validate pricing up front so bad model ids fail before any run starts.
+    _bench_ab.pricing_from_config(config, resolved_model)
+
+    resolved_scenarios = _normalize_scenarios(scenarios)
+    resolved_harnesses = _normalize_harnesses(harnesses)
+    resolved_run_id = run_id or (
+        f"compare-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-"
+        f"{uuid.uuid4().hex[:6]}"
+    )
+    vault = LocalTokenVault(
+        include_repo_git_shas=False, include_lockfile_hashes=False
+    )
+    runner = harness_runner or run_harness
+    resolved_test_runner = test_runner or run_fixture_tests
+    mode = "mock" if mock else "live"
+    rows: list[dict[str, Any]] = []
+    toolchain: OpencodeToolchain | None = None
+
+    if mock:
+        outcomes = _run_mock_fixtures(
+            resolved_scenarios, test_runner=resolved_test_runner, vault=vault
+        )
+        for scenario in resolved_scenarios:
+            outcome = outcomes[scenario]
+            for harness in resolved_harnesses:
+                for run_index in range(1, resolved_runs + 1):
+                    row = _base_row(
+                        run_id=resolved_run_id,
+                        harness=harness,
+                        scenario=scenario,
+                        run_index=run_index,
+                        mode="mock",
+                    )
+                    _apply_usage(
+                        row,
+                        _mock_usage(
+                            harness,
+                            scenario,
+                            run_index,
+                            config=config,
+                            model_id=resolved_model,
+                        ),
+                    )
+                    _apply_test_outcome(row, outcome)
+                    if not outcome.task_passed:
+                        row["error"] = _redact_secret_text(
+                            "mock reference fixture tests failed: "
+                            + _tail(outcome.output_tail, 300),
+                            vault,
+                        )
+                    rows.append(row)
+    else:
+        _validate_live_preconditions()
+        toolchain, resolved_tools = _prepare_live_toolchain(
+            resolved_harnesses,
+            tools_dir=tools_dir,
+            opencode_bin=opencode_bin,
+            npm_bin=npm_bin,
+            toolchain_resolver=toolchain_resolver,
+        )
+        rows = _run_live_rows(
+            resolved_scenarios,
+            resolved_harnesses,
+            runs=resolved_runs,
+            run_id=resolved_run_id,
+            config=config,
+            model_id=resolved_model,
+            timeout_sec=timeout_sec,
+            toolchain=toolchain,
+            tools_dir=resolved_tools,
+            harness_runner=runner,
+            test_runner=resolved_test_runner,
+            vault=vault,
+        )
+
+    report = build_report(
+        run_id=resolved_run_id,
+        mode=mode,
+        runs_per_cell=resolved_runs,
+        scenarios=resolved_scenarios,
+        harnesses=resolved_harnesses,
+        rows=rows,
+        config=config,
+        model_id=resolved_model,
+        extra_metadata=_metadata(
+            config,
+            resolved_model,
+            resolved_role,
+            mode=mode,
+            toolchain=toolchain,
+        ),
+    )
+    # Keep the report's gate evaluation consistent with the final metadata.
+    gate = evaluate_gate(report)
+    report["gate"] = gate
+    report["gate_valid"] = bool(gate["gate_valid"])
+    report["gate_passed"] = bool(gate["gate_passed"])
+    report["gate_status"] = gate["status"]
+    report["gate_blockers"] = list(gate["blockers"])
+    return report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Task 11 comparison benchmark: DeltaHarness vs OpenCode 2.6.4 "
+            "plain vs OpenCode 2.6.4 + DCP 3.2.2."
+        )
+    )
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        help=(
+            "Offline smoke run: apply reference solutions, run real fixture "
+            "tests, never invoke live harnesses; gate_valid is always false."
+        ),
+    )
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=DEFAULT_RUNS,
+        help="Runs per scenario/harness cell (default: 10; Gate requires 10).",
+    )
+    parser.add_argument(
+        "--scenario",
+        action="append",
+        type=str.upper,
+        choices=list(SCENARIOS),
+        help="Scenario(s) to run (default: A, B, C).",
+    )
+    parser.add_argument(
+        "--harness",
+        action="append",
+        choices=list(HARNESSES),
+        help="Harness(es) to run (default: all three).",
+    )
+    parser.add_argument("--config", default=None, help="Path to harness.config.json.")
+    parser.add_argument("--model", default=None, help="Model id override.")
+    parser.add_argument(
+        "--role", default="executor", choices=["executor", "planner"]
+    )
+    parser.add_argument("--run-id", default=None, help="Explicit run_id.")
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Directory for JSON/CSV output (default: benchmarks/results).",
+    )
+    parser.add_argument("--json-out", default=None, help="Explicit JSON output path.")
+    parser.add_argument("--csv-out", default=None, help="Explicit CSV output path.")
+    parser.add_argument(
+        "--tools-dir",
+        default=None,
+        help="Cache/provision directory for pinned OpenCode 2.6.4 + DCP 3.2.2.",
+    )
+    parser.add_argument(
+        "--opencode-bin",
+        default=None,
+        help="Explicit OpenCode binary (must report version 2.6.4).",
+    )
+    parser.add_argument("--npm-bin", default=None, help="Explicit npm executable.")
+    parser.add_argument(
+        "--timeout-sec",
+        type=float,
+        default=DEFAULT_TIMEOUT_SEC,
+        help="Per-harness run timeout in seconds (default: 300).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        report = run_benchmark(
+            mock=bool(args.mock),
+            config_path=args.config,
+            model_id=args.model,
+            role=args.role,
+            run_id=args.run_id,
+            runs=args.runs,
+            scenarios=args.scenario,
+            harnesses=args.harness,
+            timeout_sec=args.timeout_sec,
+            tools_dir=args.tools_dir,
+            opencode_bin=args.opencode_bin,
+            npm_bin=args.npm_bin,
+        )
+        json_path, csv_path = export_report(
+            report,
+            output_dir=args.output_dir,
+            json_path=args.json_out,
+            csv_path=args.csv_out,
+        )
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        print(f"ERROR: {_redact_secret_text(str(exc))}", file=sys.stderr)
+        return 1
+    print(format_table(report))
+    print(f"JSON: {json_path}")
+    print(f"CSV: {csv_path}")
+    if report.get("mode") == "mock":
+        return (
+            0
+            if all(bool(row.get("task_passed")) for row in report.get("results", []))
+            else 1
+        )
+    if not report.get("gate_passed"):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
