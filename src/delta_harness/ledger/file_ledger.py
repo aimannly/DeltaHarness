@@ -825,12 +825,29 @@ def _record_rehydrate(
         new_ranges = _format_ranges(old_ranges + [(start, end)])
     else:
         new_ranges = _format_ranges(old_ranges)
+    existing_promote_ranges = _parse_ranges(str(row["promote_ranges"] or ""))
+    if end >= start:
+        new_promote_ranges = _format_ranges(
+            existing_promote_ranges + [(start, end)]
+        )
+    else:
+        new_promote_ranges = _format_ranges(existing_promote_ranges)
+    promote_pending = 1 if auto_promoted else int(row["promote_pending"] or 0)
     conn.execute(
         "UPDATE file_ledger SET rehydrate_count = ?, "
-        "visible_line_ranges = ?, in_active_context = 1, "
+        "visible_line_ranges = ?, promote_pending = ?, promote_ranges = ?, "
+        "in_active_context = 1, "
         "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
         "WHERE session_id = ? AND lane = ? AND file_id = ?",
-        (count, new_ranges, session_id, lane, file_id),
+        (
+            count,
+            new_ranges,
+            promote_pending,
+            new_promote_ranges,
+            session_id,
+            lane,
+            file_id,
+        ),
     )
     return RehydrateResult(
         file_id=file_id,

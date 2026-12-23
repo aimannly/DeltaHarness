@@ -33,6 +33,7 @@ from delta_harness.ledger.capsule import (
 )
 from delta_harness.ledger.file_ledger import (
     _invalidate_active_context,
+    _parse_ranges,
     estimate_tokens,
 )
 
@@ -332,16 +333,31 @@ def _build_handoff_summary(
 ) -> str:
     parts: list[str] = []
     promo_rows = conn.execute(
-        "SELECT file_id, visible_line_ranges, rehydrate_count "
-        "FROM file_ledger "
-        "WHERE session_id = ? AND lane = ? AND rehydrate_count >= 2 "
-        "ORDER BY file_id ASC",
+        "SELECT fl.file_id, fl.visible_line_ranges, fl.rehydrate_count, "
+        "fl.promote_ranges, fb.content_scrubbed "
+        "FROM file_ledger fl JOIN file_blobs fb "
+        "ON fb.content_sha256 = fl.content_sha256 "
+        "AND fb.session_id = fl.session_id "
+        "WHERE fl.session_id = ? AND fl.lane = ? AND fl.promote_pending = 1 "
+        "ORDER BY fl.file_id ASC",
         (session_id, lane),
     ).fetchall()
-    for file_id, ranges, count in promo_rows:
+    for file_id, ranges, count, promote_ranges, content in promo_rows:
+        shown_ranges = str(promote_ranges or ranges or "")
         parts.append(
-            f"Promoted: {file_id} ranges={ranges} rehydrates={count}"
+            f"Promoted: {file_id} ranges={shown_ranges} rehydrates={count}"
         )
+        lines = str(content or "").splitlines()
+        excerpts: list[str] = []
+        for start, end in _parse_ranges(str(promote_ranges or ranges or "")):
+            first = max(1, start)
+            last = min(len(lines), end)
+            if last >= first:
+                excerpts.append("\n".join(lines[first - 1 : last]))
+        if excerpts:
+            parts.append(
+                f"[Promoted {file_id} excerpt]\n" + "\n".join(excerpts)
+            )
     error_rows = conn.execute(
         "SELECT content_scrubbed FROM execution_transcript "
         "WHERE session_id = ? AND lane = ? AND epoch_number = ? "
@@ -495,6 +511,13 @@ def flush_epoch(
             handoff_summary=vault.scrub(handoff_text),
             capsule_token_estimate=0,
             flush_reason=reason,
+        )
+        # Promotions are materialized once in the snapshot that follows the
+        # rehydration threshold; clear them so later flushes do not re-embed.
+        conn.execute(
+            "UPDATE file_ledger SET promote_pending = 0, promote_ranges = '' "
+            "WHERE session_id = ? AND lane = ? AND promote_pending = 1",
+            (session_id, lane),
         )
 
         preserved = _preserved_turn_ids(conn, session_id, lane)

@@ -264,18 +264,6 @@ def build_frozen_layer(
     messages.extend(checkpoint_messages)
     messages.extend(handoff_messages)
 
-    promo_rows = conn.execute(
-        "SELECT file_id, visible_line_ranges, rehydrate_count "
-        "FROM file_ledger "
-        "WHERE session_id = ? AND lane = ? AND rehydrate_count >= 2 "
-        "ORDER BY file_id ASC",
-        (session_id, lane),
-    ).fetchall()
-    for file_id, ranges, count in promo_rows:
-        summary = f"[Promoted {file_id}] ranges={ranges} rehydrates={count}"
-        scrubbed = vault.scrub(summary)
-        messages.append({"role": "system", "content": scrubbed.text})
-
     return Layer(
         name="frozen",
         messages=tuple(messages),

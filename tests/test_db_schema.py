@@ -196,6 +196,38 @@ def test_global_usage_migration_adds_rehydration_count_to_legacy_db(
         conn.close()
 
 
+def test_ledger_migration_adds_file_ledger_promotion_columns(tmp_path) -> None:
+    db_path = tmp_path / "legacy_ledger.db"
+    legacy_sql = LEDGER_SCHEMA_PATH.read_text(encoding="utf-8").replace(
+        "    promote_pending INTEGER NOT NULL DEFAULT 0,\n"
+        "    promote_ranges TEXT NOT NULL DEFAULT '',\n",
+        "",
+    )
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(legacy_sql)
+        before = [row[1] for row in conn.execute("PRAGMA table_info(file_ledger)")]
+        assert "promote_pending" not in before
+        assert "promote_ranges" not in before
+    finally:
+        conn.close()
+
+    init_ledger_db(db_path)
+    init_ledger_db(db_path)
+    conn = connect(db_path)
+    try:
+        columns = {
+            row["name"]: row for row in conn.execute("PRAGMA table_info(file_ledger)")
+        }
+        assert columns["promote_pending"]["notnull"] == 1
+        assert columns["promote_pending"]["dflt_value"] == "0"
+        assert columns["promote_ranges"]["type"] == "TEXT"
+        assert columns["promote_ranges"]["notnull"] == 1
+        assert columns["promote_ranges"]["dflt_value"] == "''"
+    finally:
+        conn.close()
+
+
 def test_foreign_keys_are_enabled_on_every_connection(tmp_path) -> None:
     db_path = tmp_path / "ledger.db"
     init_ledger_db(db_path)

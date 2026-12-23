@@ -117,6 +117,8 @@ CREATE TABLE IF NOT EXISTS file_ledger (
     visible_line_ranges TEXT NOT NULL,
     in_active_context INTEGER NOT NULL DEFAULT 1,
     rehydrate_count INTEGER NOT NULL DEFAULT 0,
+    promote_pending INTEGER NOT NULL DEFAULT 0,
+    promote_ranges TEXT NOT NULL DEFAULT '',
     last_seen_epoch INTEGER NOT NULL,
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,

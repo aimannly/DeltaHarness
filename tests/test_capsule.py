@@ -202,7 +202,11 @@ def test_frozen_layer_contains_epochs_and_promoted_files(ledger, vault) -> None:
         epoch_number=2,
         mode_at_epoch="coding",
         pinned_prefix_hash="hash",
-        handoff_summary=vault.scrub("second handoff"),
+        handoff_summary=vault.scrub(
+            "second handoff\n"
+            "Promoted: f01 ranges=L1-5 rehydrates=2\n"
+            "line 001 content"
+        ),
         flush_reason="context_limit",
     )
     db.insert_epoch_snapshot(
@@ -246,8 +250,9 @@ def test_frozen_layer_contains_epochs_and_promoted_files(ledger, vault) -> None:
     contents = [message["content"] for message in frozen.messages]
     assert contents == [
         "[Epoch 1 Handoff] first handoff",
-        "[Epoch 2 Handoff] second handoff",
-        "[Promoted f01] ranges=L1-5 rehydrates=2",
+        "[Epoch 2 Handoff] second handoff\n"
+        "Promoted: f01 ranges=L1-5 rehydrates=2\n"
+        "line 001 content",
     ]
     assert frozen.token_estimate == estimate_messages_tokens(frozen.messages)
     assert all(message["role"] == "system" for message in frozen.messages)

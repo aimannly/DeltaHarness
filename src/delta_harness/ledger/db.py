@@ -61,11 +61,37 @@ def _init_db(db_path: str | Path, schema_path: Path) -> Path:
 
 
 def init_ledger_db(db_path: str | Path) -> Path:
-    """Create or verify the per-project ledger schema at ``db_path``.
+    """Create or migrate the per-project ledger schema at ``db_path``.
 
-    Safe to call repeatedly: the schema is written with IF NOT EXISTS.
+    Safe to call repeatedly: the schema is written with IF NOT EXISTS and
+    legacy databases get additive ``ALTER TABLE`` migrations without losing
+    existing rows.
     """
-    return _init_db(db_path, LEDGER_SCHEMA_PATH)
+    path = _init_db(db_path, LEDGER_SCHEMA_PATH)
+    conn = connect(path)
+    try:
+        columns = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(file_ledger)").fetchall()
+        }
+        changed = False
+        if "promote_pending" not in columns:
+            conn.execute(
+                "ALTER TABLE file_ledger "
+                "ADD COLUMN promote_pending INTEGER NOT NULL DEFAULT 0"
+            )
+            changed = True
+        if "promote_ranges" not in columns:
+            conn.execute(
+                "ALTER TABLE file_ledger "
+                "ADD COLUMN promote_ranges TEXT NOT NULL DEFAULT ''"
+            )
+            changed = True
+        if changed:
+            conn.commit()
+    finally:
+        conn.close()
+    return path
 
 
 def init_global_usage_db(db_path: str | Path) -> Path:

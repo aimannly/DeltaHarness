@@ -20,12 +20,17 @@ from delta_harness.ledger.epoch import (
     maybe_flush_epoch,
     record_esgl_metadata,
 )
-from delta_harness.ledger.file_ledger import register_or_check
+from delta_harness.ledger.file_ledger import (
+    hash_text,
+    record_rehydrate,
+    register_or_check,
+)
 
 VERSION = "0.3.0"
 MODEL = "kenari/muse-ember-1-1"
 PROMPT = "You are DeltaHarness in single-lane executor mode."
 TOOLSET = "toolset-digest-abc"
+GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 
 @pytest.fixture
@@ -426,6 +431,175 @@ def test_flush_invalidates_active_file_ledger_refs(ledger, vault) -> None:
         safety_margin=4_000,
         version=VERSION,
     ).serialize() == result.capsule.serialize()
+
+
+def test_auto_promoted_file_embeds_slice_in_next_snapshot_only(
+    ledger, vault
+) -> None:
+    content_lines = [f"line {i:03d} payload" for i in range(1, 31)]
+    content_lines[14] = f"line 015 token={GHP}"
+    content = "\n".join(content_lines) + "\n"
+    registered = register_or_check(
+        ledger,
+        "S-1",
+        "src/app.py",
+        1,
+        30,
+        vault.scrub(content),
+        hash_text(content),
+        lane="executor",
+        epoch_number=1,
+        vault=vault,
+    )
+    assert registered.file_id == "f01"
+
+    before = assemble_capsule(
+        ledger,
+        "S-1",
+        "executor",
+        1,
+        vault,
+        PROMPT,
+        MODEL,
+        TOOLSET,
+        120_000,
+        16_000,
+        safety_margin=4_000,
+        version=VERSION,
+    ).serialize()
+    cfg = {"ledger": {"auto_promote_after_rehydrates": 2}}
+    first = record_rehydrate(
+        ledger, "S-1", "f01", "L15-20", config=cfg
+    )
+    assert first.auto_promoted is False
+    second = record_rehydrate(
+        ledger, "S-1", "f01", "L15-20", config=cfg
+    )
+    assert second.auto_promoted is True
+
+    before_flush = assemble_capsule(
+        ledger,
+        "S-1",
+        "executor",
+        1,
+        vault,
+        PROMPT,
+        MODEL,
+        TOOLSET,
+        120_000,
+        16_000,
+        safety_margin=4_000,
+        version=VERSION,
+    ).serialize()
+    assert before_flush == before
+    assert "line 015" not in before_flush
+
+    add_turn(ledger, vault, index=1, role="user", content="continue")
+    ledger.commit()
+    result = flush_epoch(
+        ledger,
+        "S-1",
+        "executor",
+        1,
+        vault,
+        PROMPT,
+        MODEL,
+        TOOLSET,
+        120_000,
+        16_000,
+        safety_margin=4_000,
+        version=VERSION,
+    )
+    assert result.status == "ok"
+    row = ledger.execute(
+        "SELECT handoff_summary FROM epoch_snapshots "
+        "WHERE session_id = 'S-1' AND lane = 'executor' AND epoch_number = 2"
+    ).fetchone()
+    handoff = str(row["handoff_summary"])
+    assert "Promoted: f01" in handoff
+    assert "line 015" in handoff
+    assert "line 020" in handoff
+    assert "line 001" not in handoff
+    assert GHP not in handoff
+    assert "[SEC_" in handoff
+    assert result.capsule is not None
+    assert "line 015" in result.capsule.serialize()
+    pending = ledger.execute(
+        "SELECT promote_pending, promote_ranges FROM file_ledger "
+        "WHERE session_id = 'S-1' AND file_id = 'f01'"
+    ).fetchone()
+    assert pending["promote_pending"] == 0
+    assert pending["promote_ranges"] == ""
+
+
+def test_auto_promote_threshold_honored_across_flushes(ledger, vault) -> None:
+    content = "\n".join(f"line {i:03d} payload" for i in range(1, 21)) + "\n"
+    register_or_check(
+        ledger,
+        "S-1",
+        "src/app.py",
+        1,
+        20,
+        vault.scrub(content),
+        hash_text(content),
+        lane="executor",
+        epoch_number=1,
+        vault=vault,
+    )
+    cfg = {"ledger": {"auto_promote_after_rehydrates": 3}}
+    assert (
+        record_rehydrate(ledger, "S-1", "f01", "L5-7", config=cfg).auto_promoted
+        is False
+    )
+    assert (
+        record_rehydrate(ledger, "S-1", "f01", "L5-7", config=cfg).auto_promoted
+        is False
+    )
+    first_flush = flush_epoch(
+        ledger,
+        "S-1",
+        "executor",
+        1,
+        vault,
+        PROMPT,
+        MODEL,
+        TOOLSET,
+        120_000,
+        16_000,
+        safety_margin=4_000,
+        version=VERSION,
+    )
+    assert first_flush.status == "ok"
+    first_handoff = ledger.execute(
+        "SELECT handoff_summary FROM epoch_snapshots WHERE epoch_number = 2"
+    ).fetchone()["handoff_summary"]
+    assert "Promoted:" not in str(first_handoff)
+
+    assert (
+        record_rehydrate(ledger, "S-1", "f01", "L5-7", config=cfg).auto_promoted
+        is True
+    )
+    second_flush = flush_epoch(
+        ledger,
+        "S-1",
+        "executor",
+        2,
+        vault,
+        PROMPT,
+        MODEL,
+        TOOLSET,
+        120_000,
+        16_000,
+        safety_margin=4_000,
+        version=VERSION,
+    )
+    assert second_flush.status == "ok"
+    second_handoff = ledger.execute(
+        "SELECT handoff_summary FROM epoch_snapshots WHERE epoch_number = 3"
+    ).fetchone()["handoff_summary"]
+    assert "Promoted: f01" in str(second_handoff)
+    assert "line 005" in str(second_handoff)
+    assert "line 007" in str(second_handoff)
 
 
 def test_flush_rolls_back_atomically_on_error(ledger, vault, monkeypatch) -> None:
