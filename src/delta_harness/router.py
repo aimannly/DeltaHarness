@@ -532,16 +532,24 @@ class NineRouterClient:
         }
         if stream:
             body["stream_options"] = {"include_usage": True}
-        if max_tokens is not None:
-            body["max_tokens"] = int(max_tokens)
+        effective_max_tokens = (
+            binding.output_limit if max_tokens is None else max_tokens
+        )
+        if effective_max_tokens is not None:
+            body["max_tokens"] = int(effective_max_tokens)
         if temperature is not None:
             body["temperature"] = temperature
         if tools is not None:
             body["tools"] = _scrub_value(tools, self.vault)
         if tool_choice is not None:
             body["tool_choice"] = _scrub_value(tool_choice, self.vault)
-        if reasoning_effort:
-            body["reasoning_effort"] = reasoning_effort
+        effective_reasoning = (
+            binding.reasoning_effort
+            if reasoning_effort is None
+            else reasoning_effort
+        )
+        if effective_reasoning:
+            body["reasoning_effort"] = effective_reasoning
         if extra_body:
             for key, value in extra_body.items():
                 body[key] = _scrub_value(value, self.vault)

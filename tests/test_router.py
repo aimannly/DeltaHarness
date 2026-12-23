@@ -415,6 +415,98 @@ def test_streaming_tool_calls_are_accumulated(tmp_path: Path) -> None:
     }
 
 
+def test_body_uses_binding_output_limit_and_reasoning_effort(tmp_path: Path) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return json_response(
+            {
+                "id": "limits-1",
+                "model": "kenari/muse-ember-1-1",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 4000, "completion_tokens": 10},
+            }
+        )
+
+    client, _ = make_client(tmp_path, handler)
+    asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "defaults"}],
+            request_id="req-bind-defaults",
+        )
+    )
+    assert seen[0]["max_tokens"] == 16000
+    assert seen[0]["reasoning_effort"] == "low"
+
+    asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "override"}],
+            request_id="req-bind-override",
+            max_tokens=777,
+            reasoning_effort="high",
+        )
+    )
+    assert seen[1]["max_tokens"] == 777
+    assert seen[1]["reasoning_effort"] == "high"
+
+
+def test_fallback_body_uses_fallback_binding_limits(tmp_path: Path) -> None:
+    config = make_config()
+    config["models"]["planner"]["output_limit"] = 3210
+    config["models"]["planner"]["reasoning_effort"] = "high"
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen.append(body)
+        if body["model"] == "kenari/deepseek-v4-1-flash-1214":
+            return httpx.Response(400, json={"error": "primary down"})
+        return json_response(
+            {
+                "id": "limits-fb",
+                "model": "kenari/glm-5-3-flash",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "fallback ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 4000, "completion_tokens": 10},
+            }
+        )
+
+    db_path = tmp_path / "global_usage.db"
+    client = NineRouterClient(
+        config,
+        usage_db_path=db_path,
+        vault=make_vault(),
+        transport=httpx.MockTransport(handler),
+        retry_backoff_sec=0.0,
+    )
+    result = asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "planner fallback"}],
+            role="planner",
+            request_id="req-bind-fallback",
+        )
+    )
+    assert result.fallback_used is True
+    assert [body["model"] for body in seen] == [
+        "kenari/deepseek-v4-1-flash-1214",
+        "kenari/glm-5-3-flash",
+    ]
+    assert seen[0]["max_tokens"] == 3210
+    assert seen[0]["reasoning_effort"] == "high"
+    assert seen[1]["max_tokens"] == 16000
+    assert seen[1]["reasoning_effort"] == "low"
+
+
 # --- Retry / fallback / error telemetry -------------------------------------
 
 
