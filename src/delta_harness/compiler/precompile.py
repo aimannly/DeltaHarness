@@ -41,6 +41,14 @@ __all__ = [
 ]
 
 _IDENTICAL_MARKER_RE = re.compile(r"\[x(\d+) identical lines\]")
+_TIMESTAMP_CORE = (
+    r"(?:\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?"
+    r"|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})"
+)
+_TIMESTAMP_PREFIX_RE = re.compile(
+    rf"^\s*(?:\[(?P<bracket>{_TIMESTAMP_CORE})\]|\((?P<paren>{_TIMESTAMP_CORE})\)|(?P<plain>{_TIMESTAMP_CORE}))(?=\s|$)"
+)
 _PY_FRAME_RE = re.compile(r'^\s*File "([^"]+)", line (\d+)(?:, in (.+))?$')
 _JS_FRAME_RE = re.compile(r"^\s+at\s+(.+)$")
 _EXCEPTION_RE = re.compile(
@@ -174,19 +182,57 @@ def prune_stack_traces(text: str) -> tuple[str, bool]:
     return "\n".join(output), changed
 
 
+def _split_timestamp_prefix(line: str) -> tuple[str | None, str]:
+    """Return ``(timestamp, body_without_timestamp)`` or ``(None, line)``."""
+    match = _TIMESTAMP_PREFIX_RE.match(line)
+    if match is None:
+        return None, line
+    timestamp = (
+        match.group("bracket") or match.group("paren") or match.group("plain")
+    )
+    if timestamp is None:
+        return None, line
+    return timestamp, line[match.end() :].lstrip()
+
+
 def dedup_identical_lines(text: str) -> tuple[str, bool]:
-    """Collapse runs of identical consecutive lines into ``[xN identical lines]``."""
+    """Collapse runs of identical consecutive lines into ``[xN identical lines]``.
+
+    Leading log timestamps are ignored when comparing lines, so a retry loop
+    with identical messages but different timestamps still collapses.  The
+    collapsed marker keeps the count plus the first and last timestamps.
+    """
     lines = text.split("\n")
     output: list[str] = []
     changed = False
     index = 0
     while index < len(lines):
         current = lines[index]
+        current_ts, current_body = _split_timestamp_prefix(current)
+        key = current_body if current_ts is not None else current
         run = 1
-        while index + run < len(lines) and lines[index + run] == current:
+        last_ts = current_ts
+        while index + run < len(lines):
+            candidate = lines[index + run]
+            candidate_ts, candidate_body = _split_timestamp_prefix(candidate)
+            if (candidate_ts is None) != (current_ts is None):
+                break
+            candidate_key = (
+                candidate_body if candidate_ts is not None else candidate
+            )
+            if candidate_key != key:
+                break
+            if candidate_ts is not None:
+                last_ts = candidate_ts
             run += 1
         if run > 1 and current.strip():
-            output.append(f"{current} [x{run} identical lines]")
+            if current_ts is not None:
+                output.append(
+                    f"{current} [x{run} identical lines] "
+                    f"(first_ts={current_ts}, last_ts={last_ts})"
+                )
+            else:
+                output.append(f"{current} [x{run} identical lines]")
             changed = True
         elif run > 1:
             # Collapse repeated blank lines to a single blank line.

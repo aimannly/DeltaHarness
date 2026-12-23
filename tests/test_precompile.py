@@ -129,6 +129,89 @@ def test_dedup_keeps_distinct_lines() -> None:
     assert compiled == raw
 
 
+def test_dedup_ignores_timestamp_prefix_and_records_bounds() -> None:
+    lines = [
+        f"2026-12-23 10:00:{second:02d},123 INFO retry heartbeat"
+        for second in range(47)
+    ]
+    lines.append("2026-12-23 10:00:47,000 INFO done")
+    raw = "\n".join(lines)
+    compiled, changed = dedup_identical_lines(raw)
+    assert changed is True
+    assert compiled.count("INFO retry heartbeat") == 1
+    assert "[x47 identical lines]" in compiled
+    assert "first_ts=2026-12-23 10:00:00,123" in compiled
+    assert "last_ts=2026-12-23 10:00:46,123" in compiled
+    assert "2026-12-23 10:00:47,000 INFO done" in compiled
+
+
+def test_dedup_does_not_merge_timestamped_with_plain_lines() -> None:
+    raw = "2026-12-23T10:00:00Z ERROR failed\nERROR failed"
+    compiled, changed = dedup_identical_lines(raw)
+    assert changed is False
+    assert compiled == raw
+
+
+def test_timestamped_log_reduction_and_latency_target() -> None:
+    vault = make_vault()
+    parts = [
+        f"2026-12-23T10:00:{index % 60:02d}Z WARNING retry connection to db pool"
+        for index in range(900)
+    ]
+    parts.extend(
+        f"2026-12-23T10:01:{index % 60:02d}Z INFO distinct event {index}"
+        for index in range(20)
+    )
+    raw = "\n".join(parts)
+    precompile(raw, vault)  # warm-up
+    timings: list[float] = []
+    result = None
+    for _ in range(5):
+        started = time.perf_counter()
+        result = precompile(raw, vault)
+        timings.append((time.perf_counter() - started) * 1000.0)
+    assert result is not None
+    best_ms = min(timings)
+    assert "[x900 identical lines]" in result.compiled.text
+    assert "first_ts=2026-12-23T10:00:00Z" in result.compiled.text
+    assert "last_ts=2026-12-23T10:00:59Z" in result.compiled.text
+    assert result.reduction_pct >= 50.0
+    assert best_ms < 50.0, f"Tier 0 too slow: {best_ms:.2f} ms"
+
+
+def test_timestamped_log_full_artifact_stays_inspectable(ledger) -> None:
+    from delta_harness.tools.receipts import create_receipt, inspect_receipt
+
+    vault = make_vault()
+    lines = [
+        f"2026-12-23 10:00:{second:02d} INFO retry heartbeat"
+        for second in range(40)
+    ]
+    raw = "\n".join(lines)
+    receipt = create_receipt(
+        ledger,
+        vault,
+        session_id="S-1",
+        tool_name="shell",
+        command_or_target="pytest",
+        raw_output=raw,
+        exit_code=1,
+    )
+    assert "[x40 identical lines]" in receipt.compiled_scrubbed.text
+    assert "first_ts=2026-12-23 10:00:00" in receipt.compiled_scrubbed.text
+    assert "last_ts=2026-12-23 10:00:39" in receipt.compiled_scrubbed.text
+    inspected = inspect_receipt(
+        ledger,
+        receipt.receipt_id,
+        vault=vault,
+        session_id="S-1",
+        lines=60,
+    )
+    assert "2026-12-23 10:00:00 INFO retry heartbeat" in inspected.text
+    assert "2026-12-23 10:00:39 INFO retry heartbeat" in inspected.text
+    assert inspected.text.count("INFO retry heartbeat") == 40
+
+
 def test_stack_trace_pruning_keeps_repo_frames_and_root_exception() -> None:
     raw = "\n".join(
         [
