@@ -727,6 +727,7 @@ class NineRouterClient:
         flush_reason: str | None,
         tier0_saved_tokens_est: int,
         esgl_saved_tokens_est: int,
+        rehydration_count: int = 0,
     ) -> None:
         if self.usage_db_path is None:
             return
@@ -759,6 +760,7 @@ class NineRouterClient:
                 output_tokens=usage.output_tokens,
                 tier0_saved_tokens_est=int(tier0_saved_tokens_est or 0),
                 esgl_saved_tokens_est=int(esgl_saved_tokens_est or 0),
+                rehydration_count=int(rehydration_count or 0),
                 cost_usd_est=None,
                 usage_status=usage.usage_status,
                 latency_ms=latency_ms,
@@ -803,6 +805,7 @@ class NineRouterClient:
         flush_reason: str | None = None,
         tier0_saved_tokens_est: int = 0,
         esgl_saved_tokens_est: int = 0,
+        rehydration_count: int = 0,
     ) -> ChatResult:
         """Send one logical chat request; always records one usage row."""
         request_id = request_id or f"req-{uuid.uuid4().hex}"
@@ -886,6 +889,7 @@ class NineRouterClient:
                     flush_reason=flush_reason,
                     tier0_saved_tokens_est=tier0_saved_tokens_est,
                     esgl_saved_tokens_est=esgl_saved_tokens_est,
+                    rehydration_count=rehydration_count,
                 )
                 return result
             if candidate_index == len(candidates) - 1:
@@ -909,6 +913,7 @@ class NineRouterClient:
             flush_reason=flush_reason,
             tier0_saved_tokens_est=tier0_saved_tokens_est,
             esgl_saved_tokens_est=esgl_saved_tokens_est,
+            rehydration_count=rehydration_count,
         )
         if last_error is not None:
             raise last_error

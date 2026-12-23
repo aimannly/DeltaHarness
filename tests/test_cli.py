@@ -853,6 +853,49 @@ def test_shell_loop_guard_keeps_different_top_errors_separate(
     session.close()
 
 
+def test_cli_forwards_tier0_savings_and_rehydrations_once(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "small.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    big_content = "\n".join(["same warning line"] * 240) + "\n"
+    (ws / "big.txt").write_text(big_content, encoding="utf-8")
+
+    responses = [
+        make_result(
+            tool_calls=[make_tool_call("c1", "read_file", {"path": "big.txt"})]
+        ),
+        make_result(
+            tool_calls=[
+                make_tool_call("c2", "read_file", {"path": "src/small.txt"})
+            ]
+        ),
+        make_result(
+            tool_calls=[
+                make_tool_call(
+                    "c3",
+                    "rehydrate_ref",
+                    {"file_id": "f01", "line_range": "L1-1"},
+                )
+            ]
+        ),
+        make_result("done"),
+    ]
+    fake = FakeClient(responses)
+    session, _, _ = make_session(tmp_path, fake, workspace=ws)
+    assert session.process_message("metrics please") == "done"
+    assert fake.calls[0]["tier0_saved_tokens_est"] == 0
+    assert fake.calls[0]["rehydration_count"] == 0
+    assert fake.calls[1]["tier0_saved_tokens_est"] > 0
+    assert fake.calls[1]["rehydration_count"] == 0
+    assert fake.calls[2]["tier0_saved_tokens_est"] == 0
+    assert fake.calls[2]["rehydration_count"] == 0
+    assert fake.calls[3]["tier0_saved_tokens_est"] == 0
+    assert fake.calls[3]["rehydration_count"] == 1
+    session.close()
+
+
 def test_malformed_tool_json_is_structured_and_trips_loop_guard(tmp_path: Path) -> None:
     bad_call = [make_tool_call("bad-1", "read_file", "{not json")]
     fake = FakeClient(

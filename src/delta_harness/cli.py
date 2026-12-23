@@ -21,6 +21,7 @@ from rich.panel import Panel
 
 from delta_harness import __version__
 from delta_harness.compiler import jit_rules, repo_map
+from delta_harness.compiler.precompile import collect_precompile_metrics
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import find_config, load_config
 from delta_harness.guard import (
@@ -620,6 +621,8 @@ class HarnessSession:
         self.task_id: str | None = None
         self._turn_counter = 0
         self.total_turns = 0
+        self._pending_tier0_saved_tokens_est = 0
+        self._pending_rehydration_count = 0
         self._closed = False
 
     # --- Transcript / task helpers ----------------------------------------
@@ -780,74 +783,84 @@ class HarnessSession:
 
     def _process_tool_calls(self, tool_calls: list[dict[str, Any]]) -> None:
         current_epoch = self._current_epoch()
-        for call in tool_calls:
-            call_id = str(call["id"])
-            function = call["function"]
-            name = str(function.get("name") or "")
-            arguments_raw = function.get("arguments")
-            error: str | None = None
-            try:
-                if isinstance(arguments_raw, Mapping):
-                    arguments = dict(arguments_raw)
-                elif arguments_raw is None or (
-                    isinstance(arguments_raw, str) and not arguments_raw.strip()
-                ):
-                    arguments = {}
-                elif isinstance(arguments_raw, str):
-                    parsed = json.loads(arguments_raw)
-                    if not isinstance(parsed, Mapping):
-                        raise ValueError("arguments must be a JSON object")
-                    arguments = dict(parsed)
-                else:
-                    raise ValueError("arguments must be a JSON string")
-            except (ValueError, TypeError) as exc:
-                text = tool_error_json(
-                    "invalid_json",
-                    f"invalid tool arguments: {exc}",
-                    tool=name or None,
-                )
-                error = normalize_error(f"invalid_json:{name}:{exc}")
-            else:
+        with collect_precompile_metrics() as precompile_metrics:
+            for call in tool_calls:
+                call_id = str(call["id"])
+                function = call["function"]
+                name = str(function.get("name") or "")
+                arguments_raw = function.get("arguments")
+                error: str | None = None
+                tool_succeeded = False
                 try:
-                    result = execute_tool_call(
-                        name,
-                        arguments,
-                        path_guard=self.path_guard,
-                        vault=self.vault,
-                        conn=self.conn,
-                        session_id=self.session_id,
-                        config=self.config,
-                        workspace=self.workspace,
-                        confirm_fn=self.confirm_fn,
-                        epoch_number=current_epoch,
-                        lane=self.lane,
+                    if isinstance(arguments_raw, Mapping):
+                        arguments = dict(arguments_raw)
+                    elif arguments_raw is None or (
+                        isinstance(arguments_raw, str) and not arguments_raw.strip()
+                    ):
+                        arguments = {}
+                    elif isinstance(arguments_raw, str):
+                        parsed = json.loads(arguments_raw)
+                        if not isinstance(parsed, Mapping):
+                            raise ValueError("arguments must be a JSON object")
+                        arguments = dict(parsed)
+                    else:
+                        raise ValueError("arguments must be a JSON string")
+                except (ValueError, TypeError) as exc:
+                    text = tool_error_json(
+                        "invalid_json",
+                        f"invalid tool arguments: {exc}",
+                        tool=name or None,
                     )
-                    text = self.vault.scrub(str(result)).text
-                except ToolError as exc:
-                    text = tool_error_json(exc.code, exc.message, tool=name or None)
-                    error = normalize_error(f"{name}:{exc.code}:{exc.message}")
-                except Exception as exc:  # never crash the loop on tool bugs
-                    text = tool_error_json("internal_error", str(exc), tool=name or None)
-                    error = normalize_error(f"{name}:internal_error:{exc}")
-            result_scrubbed = self.vault.scrub(text)
-            self.messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "name": name,
-                    "content": result_scrubbed.text,
-                }
-            )
-            self._record(
-                role="tool",
-                content=result_scrubbed,
-                tool_call_id=call_id,
-                token_estimate=max(1, len(result_scrubbed.text) // 4),
-            )
-            if error is None:
-                error = self._tool_result_error(name, result_scrubbed.text)
-            if error is not None:
-                self.guard.check_error(error)
+                    error = normalize_error(f"invalid_json:{name}:{exc}")
+                else:
+                    try:
+                        result = execute_tool_call(
+                            name,
+                            arguments,
+                            path_guard=self.path_guard,
+                            vault=self.vault,
+                            conn=self.conn,
+                            session_id=self.session_id,
+                            config=self.config,
+                            workspace=self.workspace,
+                            confirm_fn=self.confirm_fn,
+                            epoch_number=current_epoch,
+                            lane=self.lane,
+                        )
+                        text = self.vault.scrub(str(result)).text
+                        tool_succeeded = True
+                    except ToolError as exc:
+                        text = tool_error_json(exc.code, exc.message, tool=name or None)
+                        error = normalize_error(f"{name}:{exc.code}:{exc.message}")
+                    except Exception as exc:  # never crash the loop on tool bugs
+                        text = tool_error_json(
+                            "internal_error", str(exc), tool=name or None
+                        )
+                        error = normalize_error(f"{name}:internal_error:{exc}")
+                if tool_succeeded and name == "rehydrate_ref":
+                    self._pending_rehydration_count += 1
+                result_scrubbed = self.vault.scrub(text)
+                self.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": name,
+                        "content": result_scrubbed.text,
+                    }
+                )
+                self._record(
+                    role="tool",
+                    content=result_scrubbed,
+                    tool_call_id=call_id,
+                    token_estimate=max(1, len(result_scrubbed.text) // 4),
+                )
+                if error is None:
+                    error = self._tool_result_error(name, result_scrubbed.text)
+                if error is not None:
+                    self.guard.check_error(error)
+        self._pending_tier0_saved_tokens_est += int(
+            precompile_metrics.get("tier0_saved_tokens_est", 0)
+        )
 
     async def _task_loop(self) -> str:
         while True:
@@ -941,10 +954,14 @@ class HarnessSession:
                 "lane": self.lane,
                 "epoch_number": current_epoch,
                 "flush_reason": flush_reason,
+                "tier0_saved_tokens_est": self._pending_tier0_saved_tokens_est,
                 "esgl_saved_tokens_est": esgl_saved_tokens_est,
+                "rehydration_count": self._pending_rehydration_count,
             }
             if self.model_override:
                 chat_kwargs["model"] = self.model_override
+            self._pending_tier0_saved_tokens_est = 0
+            self._pending_rehydration_count = 0
             try:
                 result = await self.client.chat(**chat_kwargs)
             except RouterError as exc:

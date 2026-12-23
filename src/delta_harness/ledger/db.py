@@ -69,11 +69,27 @@ def init_ledger_db(db_path: str | Path) -> Path:
 
 
 def init_global_usage_db(db_path: str | Path) -> Path:
-    """Create or verify the global usage telemetry schema at ``db_path``.
+    """Create or migrate the global usage telemetry schema at ``db_path``.
 
-    Safe to call repeatedly: the schema is written with IF NOT EXISTS.
+    Safe to call repeatedly: tables use IF NOT EXISTS and legacy databases get
+    additive ``ALTER TABLE`` migrations without losing existing rows.
     """
-    return _init_db(db_path, GLOBAL_USAGE_SCHEMA_PATH)
+    path = _init_db(db_path, GLOBAL_USAGE_SCHEMA_PATH)
+    conn = connect(path)
+    try:
+        columns = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(llm_usage_events)").fetchall()
+        }
+        if "rehydration_count" not in columns:
+            conn.execute(
+                "ALTER TABLE llm_usage_events "
+                "ADD COLUMN rehydration_count INTEGER NOT NULL DEFAULT 0"
+            )
+            conn.commit()
+    finally:
+        conn.close()
+    return path
 
 
 @contextmanager
@@ -787,6 +803,7 @@ def insert_usage_event(
     output_tokens: int | None = None,
     tier0_saved_tokens_est: int = 0,
     esgl_saved_tokens_est: int = 0,
+    rehydration_count: int = 0,
     cost_usd_est: float | None = None,
     usage_status: str = "exact",
     latency_ms: int | None = None,
@@ -807,9 +824,9 @@ def insert_usage_event(
         "tier0_saved_tokens_est, esgl_saved_tokens_est, cost_usd_est, "
         "usage_status, latency_ms, recorded_date, task_id, run_id, scenario, "
         "variant, lane, epoch_number, flush_reason, reasoning_tokens, "
-        "cache_write_tokens) "
+        "cache_write_tokens, rehydration_count) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-        "?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             request_id,
             project_hash,
@@ -840,6 +857,7 @@ def insert_usage_event(
             flush_reason,
             reasoning_tokens,
             cache_write_tokens,
+            int(rehydration_count or 0),
         ),
     )
 

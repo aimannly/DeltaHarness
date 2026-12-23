@@ -542,6 +542,44 @@ def test_retry_records_exactly_one_row_per_request_id(tmp_path: Path) -> None:
     assert rows[0]["agent_tier"] == "executor"
 
 
+def test_retry_records_tier0_and_rehydration_metrics_once(
+    tmp_path: Path,
+) -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(503, json={"error": "busy"})
+        return json_response(
+            {
+                "id": "metrics-1",
+                "model": "kenari/muse-ember-1-1",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5000, "completion_tokens": 100},
+            }
+        )
+
+    client, db_path = make_client(tmp_path, handler, max_retries=2)
+    asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "metrics"}],
+            request_id="req-metrics",
+            tier0_saved_tokens_est=1250,
+            rehydration_count=2,
+        )
+    )
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["tier0_saved_tokens_est"] == 1250
+    assert rows[0]["rehydration_count"] == 2
+
+
 def test_fallback_records_one_row_with_fallback_tier(tmp_path: Path) -> None:
     models_seen: list[str] = []
 

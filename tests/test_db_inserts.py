@@ -314,6 +314,9 @@ def test_usage_event_records_raw_and_corrected_tokens(
         cache_write_tokens=None,
         reasoning_tokens=123,
         output_tokens=500,
+        tier0_saved_tokens_est=77,
+        esgl_saved_tokens_est=33,
+        rehydration_count=2,
         usage_status="exact",
         recorded_date="2026-12-22",
         scenario=vault.scrub("C"),
@@ -331,6 +334,9 @@ def test_usage_event_records_raw_and_corrected_tokens(
     assert row["reasoning_tokens"] == 123
     assert row["output_tokens"] == 500
     assert row["cost_usd_est"] is None
+    assert row["tier0_saved_tokens_est"] == 77
+    assert row["esgl_saved_tokens_est"] == 33
+    assert row["rehydration_count"] == 2
     assert row["scenario"] == "C"
 
 

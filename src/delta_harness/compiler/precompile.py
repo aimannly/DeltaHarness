@@ -20,7 +20,9 @@ import re
 import sqlite3
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +31,7 @@ from delta_harness.ledger import db
 
 __all__ = [
     "PrecompileResult",
+    "collect_precompile_metrics",
     "compile_artifact",
     "dedup_identical_lines",
     "json_list_to_tsv",
@@ -46,6 +49,20 @@ _EXCEPTION_RE = re.compile(
 )
 _LIBRARY_MARKERS = ("node_modules", "site-packages", "dist-packages")
 _STDLIB_RE = re.compile(r"(?:[\\/]lib[\\/]python\d+(?:\.\d+)?[\\/]|[\\/]Lib[\\/])")
+_PRECOMPILE_METRICS: ContextVar[dict[str, int] | None] = ContextVar(
+    "delta_harness_precompile_metrics", default=None
+)
+
+
+@contextmanager
+def collect_precompile_metrics() -> Iterator[dict[str, int]]:
+    """Collect Tier 0 savings for precompile calls in the current context."""
+    metrics = {"tier0_saved_tokens_est": 0}
+    token = _PRECOMPILE_METRICS.set(metrics)
+    try:
+        yield metrics
+    finally:
+        _PRECOMPILE_METRICS.reset(token)
 
 
 @dataclass(frozen=True)
@@ -366,6 +383,11 @@ def precompile(
     )
     compiled_bytes = len(compiled.text.encode("utf-8"))
     saved_tokens = max(0, (len(artifact.text) - len(compiled_text) + 3) // 4)
+    metrics = _PRECOMPILE_METRICS.get()
+    if metrics is not None:
+        metrics["tier0_saved_tokens_est"] = (
+            metrics.get("tier0_saved_tokens_est", 0) + saved_tokens
+        )
     return PrecompileResult(
         artifact=artifact,
         compiled=compiled,

@@ -72,6 +72,7 @@ EXPECTED_LLM_USAGE_EVENTS_COLUMNS = [
     ("flush_reason", "TEXT", 0, 0),
     ("reasoning_tokens", "INTEGER", 0, 0),
     ("cache_write_tokens", "INTEGER", 0, 0),
+    ("rehydration_count", "INTEGER", 1, 0),
 ]
 
 EXPECTED_MODEL_PRICING_HISTORY_COLUMNS = [
@@ -150,6 +151,47 @@ def test_global_usage_schema_can_be_created_twice(tmp_path) -> None:
             )
         }
         assert {"idx_usage_date_source", "idx_usage_session"} <= indexes
+    finally:
+        conn.close()
+
+
+def test_global_usage_migration_adds_rehydration_count_to_legacy_db(
+    tmp_path,
+) -> None:
+    db_path = tmp_path / "legacy_usage.db"
+    legacy_sql = GLOBAL_USAGE_SCHEMA_PATH.read_text(encoding="utf-8").replace(
+        "    rehydration_count INTEGER NOT NULL DEFAULT 0,\n", ""
+    )
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(legacy_sql)
+        conn.execute(
+            "INSERT INTO llm_usage_events "
+            "(request_id, project_hash, session_id, execution_mode, agent_tier, "
+            "source, provider, model_id, recorded_date) "
+            "VALUES ('legacy-1', 'proj', 'S-old', 'coding', 'executor', "
+            "'delta_harness', 'kenari', 'kenari/muse-ember-1-1', '2026-01-01')"
+        )
+        conn.commit()
+        before = [row[1] for row in conn.execute("PRAGMA table_info(llm_usage_events)")]
+        assert "rehydration_count" not in before
+    finally:
+        conn.close()
+
+    init_global_usage_db(db_path)
+    init_global_usage_db(db_path)
+    conn = connect(db_path)
+    try:
+        columns = {
+            row["name"]: row for row in conn.execute("PRAGMA table_info(llm_usage_events)")
+        }
+        assert columns["rehydration_count"]["type"] == "INTEGER"
+        assert columns["rehydration_count"]["notnull"] == 1
+        assert columns["rehydration_count"]["dflt_value"] == "0"
+        row = conn.execute(
+            "SELECT rehydration_count FROM llm_usage_events WHERE request_id = 'legacy-1'"
+        ).fetchone()
+        assert row["rehydration_count"] == 0
     finally:
         conn.close()
 
