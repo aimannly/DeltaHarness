@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 from io import StringIO
 from pathlib import Path
@@ -82,6 +83,21 @@ def make_tool_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
         "type": "function",
         "function": {"name": name, "arguments": arguments_text},
     }
+
+
+def _shell_echo(text: str) -> str:
+    """Return a portable command that prints *text* to stdout."""
+    if os.name == "nt":
+        escaped = text.replace("'", "''")
+        return f"Write-Output '{escaped}'"
+    escaped = text.replace("'", "'\"'\"'")
+    return f"printf '%s\\n' '{escaped}'"
+
+
+def _shell_touch(name: str) -> str:
+    if os.name == "nt":
+        return f"New-Item -ItemType File -Path {name} -Force | Out-Null"
+    return f"touch {name}"
 
 
 def make_console() -> tuple[Console, StringIO]:
@@ -892,6 +908,7 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
         prompts.append(prompt)
         return True
 
+    shell_command = _shell_echo("shell-ok")
     responses = [
         make_result(
             tool_calls=[make_tool_call("call-1", "read_file", {"path": "src/app.py"})]
@@ -933,7 +950,7 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
         make_result(
             tool_calls=[
                 make_tool_call(
-                    "call-6", "shell", {"command": "Write-Output 'shell-ok'"}
+                    "call-6", "shell", {"command": shell_command}
                 )
             ]
         ),
@@ -948,7 +965,7 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
     # Shell confirmation prompt contains the command and explicit no-sandbox note.
     assert len(prompts) == 1
     assert "Shell command requires manual confirmation (no OS sandbox in v0.1)" in prompts[0]
-    assert "Write-Output 'shell-ok'" in prompts[0]
+    assert shell_command in prompts[0]
 
     # Verify actual tool effects in the workspace.
     assert (ws / "src" / "app.py").read_text(encoding="utf-8").startswith("token = '")
@@ -970,7 +987,7 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
     assert tool_messages[3]["content"].startswith("[RCPT-01] read_file: big.txt")
     assert "big-line-010" in tool_messages[4]["content"]
     assert tool_messages[5]["content"].startswith(
-        "[RCPT-02] shell: Write-Output 'shell-ok' | exit: 0"
+        f"[RCPT-02] shell: {shell_command} | exit: 0"
     )
     assert GHP not in json.dumps(tool_messages, ensure_ascii=False)
 
@@ -1218,12 +1235,7 @@ def test_non_interactive_denies_shell_and_protected_path(
                     make_tool_call(
                         "ni-1",
                         "shell",
-                        {
-                            "command": (
-                                "New-Item -ItemType File "
-                                "-Path should_not_exist.txt -Force | Out-Null"
-                            )
-                        },
+                        {"command": _shell_touch("should_not_exist.txt")},
                     )
                 ]
             ),
@@ -1283,7 +1295,7 @@ def test_execute_prompt_mode_uses_non_interactive_confirm_for_shell(
                     make_tool_call(
                         "p-1",
                         "shell",
-                        {"command": "New-Item -ItemType File -Path blocked.txt -Force | Out-Null"},
+                        {"command": _shell_touch("blocked.txt")},
                     )
                 ]
             ),

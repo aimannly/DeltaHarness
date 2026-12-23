@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,15 @@ def always_yes(_prompt: str) -> bool:
 
 def always_no(_prompt: str) -> bool:
     return False
+
+
+def _echo(text: str) -> str:
+    """Return a portable command that prints *text* to stdout."""
+    if os.name == "nt":
+        escaped = text.replace("'", "''")
+        return f"Write-Output '{escaped}'"
+    escaped = text.replace("'", "'\"'\"'")
+    return f"printf '%s\\n' '{escaped}'"
 
 
 # --- read_file ---------------------------------------------------------------
@@ -623,16 +633,17 @@ def test_shell_denied_when_confirmation_refused(
         prompts.append(prompt)
         return False
 
+    command = _echo("should-not-run")
     with pytest.raises(ToolConfirmationDenied):
         shell(
-            "Write-Output should-not-run",
+            command,
             vault=vault,
             conn=ledger_conn,
             config=make_config(),
             workspace=workspace,
             confirm_fn=confirm,
         )
-    assert prompts and "Write-Output should-not-run" in prompts[0]
+    assert prompts and command in prompts[0]
     count = ledger_conn.execute("SELECT COUNT(*) FROM action_receipts").fetchone()[0]
     assert count == 0
 
@@ -644,7 +655,7 @@ def test_shell_default_confirm_eof_denies(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr("builtins.input", fake_input)
     with pytest.raises(ToolConfirmationDenied):
         shell(
-            "Write-Output nope",
+            _echo("nope"),
             vault=make_vault(),
             config=make_config(),
             confirm_fn=None,
@@ -660,7 +671,7 @@ def test_shell_rejects_vault_placeholders(
         called.append(prompt)
         return True
 
-    placeholder_command = vault.scrub(f"Write-Output {GHP}").text
+    placeholder_command = vault.scrub(_echo(GHP)).text
     assert "[SEC_" in placeholder_command
     with pytest.raises(ToolError) as excinfo:
         shell(
@@ -710,8 +721,12 @@ def test_shell_runs_with_clean_env_and_utf8(
         prompts.append(prompt)
         return True
 
+    if os.name == "nt":
+        command = 'Write-Output "$env:PYTHONUTF8|$env:NINE_ROUTER_API_KEY"'
+    else:
+        command = 'printf "%s|%s\\n" "$PYTHONUTF8" "$NINE_ROUTER_API_KEY"'
     pointer = shell(
-        'Write-Output "$env:PYTHONUTF8|$env:NINE_ROUTER_API_KEY"',
+        command,
         vault=vault,
         conn=ledger_conn,
         session_id="session-1",
@@ -719,7 +734,7 @@ def test_shell_runs_with_clean_env_and_utf8(
         workspace=workspace,
         confirm_fn=confirm,
     )
-    assert prompts and "$env:PYTHONUTF8" in prompts[0]
+    assert prompts and "PYTHONUTF8" in prompts[0]
     assert pointer.startswith("[RCPT-01]")
     row = ledger_conn.execute(
         "SELECT artifact_scrubbed, exit_code FROM action_receipts WHERE receipt_id = 'RCPT-01'"
@@ -733,7 +748,7 @@ def test_shell_output_goes_through_receipt_even_when_small(
     workspace: Path, vault: LocalTokenVault, ledger_conn: sqlite3.Connection
 ) -> None:
     pointer = shell(
-        "Write-Output hello-receipt",
+        _echo("hello-receipt"),
         vault=vault,
         conn=ledger_conn,
         session_id="session-1",
@@ -752,7 +767,7 @@ def test_shell_failing_command_records_exit_code(
     workspace: Path, vault: LocalTokenVault, ledger_conn: sqlite3.Connection
 ) -> None:
     pointer = shell(
-        "Write-Output boom; exit 7",
+        f"{_echo('boom')}; exit 7",
         vault=vault,
         conn=ledger_conn,
         session_id="session-1",
@@ -772,7 +787,7 @@ def test_shell_scrubs_secret_in_output(
     workspace: Path, vault: LocalTokenVault, ledger_conn: sqlite3.Connection
 ) -> None:
     pointer = shell(
-        f"Write-Output '{GHP}'",
+        _echo(GHP),
         vault=vault,
         conn=ledger_conn,
         session_id="session-1",
@@ -788,6 +803,23 @@ def test_shell_scrubs_secret_in_output(
     assert GHP not in row["artifact_scrubbed"]
     assert GHP not in row["summary_pointer"]
     assert "[SEC_01]" in row["artifact_scrubbed"]
+
+
+def test_shell_command_argv_uses_platform_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    from types import SimpleNamespace
+
+    shell_module = importlib.import_module("delta_harness.tools.shell")
+
+    monkeypatch.setattr(shell_module, "os", SimpleNamespace(name="posix"))
+    assert shell_module._command_argv("echo hi") == ["/bin/sh", "-c", "echo hi"]
+
+    monkeypatch.setattr(shell_module, "os", SimpleNamespace(name="nt"))
+    argv = shell_module._command_argv("Write-Output hi")
+    assert argv[0] == "powershell.exe"
+    assert argv[-2:] == ["-Command", "Write-Output hi"]
 
 
 # --- schemas -----------------------------------------------------------------
