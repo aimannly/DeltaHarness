@@ -17,7 +17,7 @@ import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -803,6 +803,107 @@ def resume_session(
         ],
         workflow_steps=workflow_steps,
     )
+
+
+def export_audit(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str | None = None,
+    lane: str | None = None,
+) -> dict[str, Any]:
+    """Export persisted turns per lane, file hashes and scrubbed outputs.
+
+    Only already-scrubbed columns are read from SQLite; secrets are never
+    reconstructed.  Rows are ordered deterministically so exports can be
+    diffed for audit purposes.
+    """
+    if lane is not None and lane not in ("planner", "executor", "worker"):
+        raise ValueError(f"invalid lane: {lane!r}")
+
+    def where_clause(
+        column: str, *, include_lane: bool = True
+    ) -> tuple[str, list[Any]]:
+        parts: list[str] = []
+        params: list[Any] = []
+        if session_id is not None:
+            parts.append(f"{column} = ?")
+            params.append(session_id)
+        if include_lane and lane is not None:
+            parts.append(f"{column} = ?" if column != "session_id" else "lane = ?")
+            params.append(lane)
+        return (f" WHERE {' AND '.join(parts)}" if parts else "", params)
+
+    session_where, session_params = where_clause(
+        "session_id", include_lane=False
+    )
+    session_rows = conn.execute(
+        "SELECT session_id, active_mode, status, pinned_prefix_hash, "
+        "total_turns, total_tokens_used, created_at, updated_at "
+        f"FROM sessions{session_where} ORDER BY session_id ASC",
+        session_params,
+    ).fetchall()
+
+    turn_where, turn_params = where_clause("session_id")
+    turn_rows = conn.execute(
+        "SELECT turn_id, session_id, lane, epoch_number, turn_index, "
+        "agent_role, role, content_scrubbed, tool_calls_json_scrubbed, "
+        "tool_call_id, task_id, included_in_window, token_estimate, created_at "
+        f"FROM execution_transcript{turn_where} "
+        "ORDER BY session_id ASC, lane ASC, epoch_number ASC, "
+        "turn_index ASC, turn_id ASC",
+        turn_params,
+    ).fetchall()
+    turns = [dict(row) for row in turn_rows]
+    turns_by_lane: dict[str, list[dict[str, Any]]] = {}
+    for turn in turns:
+        turns_by_lane.setdefault(str(turn["lane"]), []).append(turn)
+
+    file_where_parts: list[str] = []
+    file_params: list[Any] = []
+    if session_id is not None:
+        file_where_parts.append("fl.session_id = ?")
+        file_params.append(session_id)
+    if lane is not None:
+        file_where_parts.append("fl.lane = ?")
+        file_params.append(lane)
+    file_where = (
+        f" WHERE {' AND '.join(file_where_parts)}" if file_where_parts else ""
+    )
+    file_rows = conn.execute(
+        "SELECT fl.session_id, fl.lane, fl.file_id, fr.canonical_path, "
+        "fl.content_sha256, fl.zoom_level, fl.visible_line_ranges, "
+        "fl.in_active_context, fl.rehydrate_count, fl.last_seen_epoch, "
+        "fl.updated_at "
+        "FROM file_ledger fl JOIN file_registry fr "
+        "ON fr.session_id = fl.session_id AND fr.file_id = fl.file_id"
+        f"{file_where} "
+        "ORDER BY fl.session_id ASC, fl.lane ASC, fl.file_id ASC",
+        file_params,
+    ).fetchall()
+
+    receipt_where, receipt_params = where_clause("session_id")
+    receipt_rows = conn.execute(
+        "SELECT receipt_id, session_id, epoch_number, lane, tool_name, "
+        "command_or_target, exit_code, summary_pointer, top_error, "
+        "raw_bytes, compiled_bytes, artifact_scrubbed, created_at "
+        f"FROM action_receipts{receipt_where} "
+        "ORDER BY session_id ASC, lane ASC, epoch_number ASC, receipt_id ASC",
+        receipt_params,
+    ).fetchall()
+
+    return {
+        "schema_version": 1,
+        "exported_at": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        ),
+        "session_id": session_id,
+        "lane": lane,
+        "sessions": [dict(row) for row in session_rows],
+        "turns": turns,
+        "turns_by_lane": turns_by_lane,
+        "files": [dict(row) for row in file_rows],
+        "receipts": [dict(row) for row in receipt_rows],
+    }
 
 
 # --- Global usage telemetry inserts ----------------------------------------

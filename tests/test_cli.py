@@ -261,6 +261,152 @@ def test_root_command_propagates_session_failure(monkeypatch: pytest.MonkeyPatch
     assert result.exit_code == 2
 
 
+def test_export_command_outputs_turns_files_and_scrubbed_receipts(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    small_content = f"hello {GHP}\nsecond line\n"
+    (ws / "small.txt").write_bytes(small_content.encode("utf-8"))
+    big_content = f"first token={GHP}\n" + "\n".join(
+        ["warning: repeated line"] * 239
+    ) + "\n"
+    (ws / "big.txt").write_bytes(big_content.encode("utf-8"))
+
+    fake = FakeClient(
+        [
+            make_result(
+                tool_calls=[
+                    make_tool_call("c1", "read_file", {"path": "small.txt"})
+                ]
+            ),
+            make_result(
+                tool_calls=[make_tool_call("c2", "read_file", {"path": "big.txt"})]
+            ),
+            make_result("all done"),
+        ]
+    )
+    session, _, _ = make_session(
+        tmp_path,
+        fake,
+        workspace=ws,
+        session_id="S-export",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert session.process_message(f"audit {GHP}") == "all done"
+    db.insert_execution_transcript(
+        session.conn,
+        session_id=session.session_id,
+        epoch_number=1,
+        turn_index=99,
+        role="assistant",
+        content_scrubbed=session.vault.scrub("planner lane output"),
+        lane="planner",
+        agent_role="planner",
+    )
+    session.conn.commit()
+    session.close()
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "export",
+            "--config",
+            str(CONFIG_PATH),
+            "--ledger",
+            str(tmp_path / "ledger.db"),
+            "--session",
+            "S-export",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["session_id"] == "S-export"
+    assert "executor" in data["turns_by_lane"]
+    assert "planner" in data["turns_by_lane"]
+    assert all(
+        turn["lane"] == "executor"
+        for turn in data["turns_by_lane"]["executor"]
+    )
+    assert any(
+        turn["role"] == "tool" and "[SEC_" in (turn["content_scrubbed"] or "")
+        for turn in data["turns_by_lane"]["executor"]
+    )
+    assert data["turns_by_lane"]["planner"][0]["content_scrubbed"] == (
+        "planner lane output"
+    )
+    assert len(data["files"]) == 1
+    assert data["files"][0]["file_id"] == "f01"
+    assert data["files"][0]["lane"] == "executor"
+    assert data["files"][0]["content_sha256"] == hashlib.sha256(
+        small_content.encode("utf-8")
+    ).hexdigest()
+    assert any(
+        receipt["tool_name"] == "read_file"
+        and "warning: repeated line" in receipt["artifact_scrubbed"]
+        and "[SEC_" in receipt["artifact_scrubbed"]
+        for receipt in data["receipts"]
+    )
+    assert GHP not in result.output
+
+    planner_only = runner.invoke(
+        app,
+        [
+            "export",
+            "--config",
+            str(CONFIG_PATH),
+            "--ledger",
+            str(tmp_path / "ledger.db"),
+            "--session",
+            "S-export",
+            "--lane",
+            "planner",
+        ],
+    )
+    assert planner_only.exit_code == 0, planner_only.output
+    planner_data = json.loads(planner_only.output)
+    assert list(planner_data["turns_by_lane"]) == ["planner"]
+    assert all(turn["lane"] == "planner" for turn in planner_data["turns"])
+    assert planner_data["files"] == []
+    assert planner_data["receipts"] == []
+
+    out_file = tmp_path / "audit.json"
+    written = runner.invoke(
+        app,
+        [
+            "export",
+            "--config",
+            str(CONFIG_PATH),
+            "--ledger",
+            str(tmp_path / "ledger.db"),
+            "--session",
+            "S-export",
+            "--output",
+            str(out_file),
+        ],
+    )
+    assert written.exit_code == 0, written.output
+    exported_text = out_file.read_text(encoding="utf-8")
+    assert GHP not in exported_text
+    assert json.loads(exported_text)["session_id"] == "S-export"
+
+    missing = runner.invoke(
+        app,
+        [
+            "export",
+            "--config",
+            str(CONFIG_PATH),
+            "--ledger",
+            str(tmp_path / "missing-ledger.db"),
+        ],
+    )
+    assert missing.exit_code == 1
+
+
 # --- run_session wiring ------------------------------------------------------
 
 

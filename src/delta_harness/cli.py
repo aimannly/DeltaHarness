@@ -1185,6 +1185,71 @@ def info_command(
     _print_status(Console(), config, model)
 
 
+@app.command("export")
+def export_command(
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json."
+    ),
+    ledger: Optional[Path] = typer.Option(
+        None, "--ledger", help="Path to the project ledger DB."
+    ),
+    session: Optional[str] = typer.Option(
+        None, "--session", "-s", help="Only export one session id."
+    ),
+    lane: Optional[str] = typer.Option(
+        None, "--lane", help="Only export turns/files/receipts for one lane."
+    ),
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o", help="Write the audit JSON to a file."
+    ),
+) -> None:
+    """Export scrubbed turns per lane, file hashes and receipt outputs."""
+    console = Console()
+    try:
+        cfg, config_path = _resolve_config_option(config)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]Config error: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+    if ledger is not None:
+        ledger_path = Path(ledger)
+    else:
+        ledger_cfg = cfg.get("ledger", {}) or {}
+        raw_path = ledger_cfg.get("db_path", ".delta_harness/ledger.db")
+        ledger_path = Path(raw_path)
+        if not ledger_path.is_absolute():
+            ledger_path = config_path.parent / ledger_path
+    if not ledger_path.is_file():
+        console.print(f"[red]Ledger DB not found: {ledger_path}[/red]")
+        raise typer.Exit(code=1)
+
+    conn = db.connect(ledger_path)
+    try:
+        if session is not None:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ?", (session,)
+            ).fetchone()
+            if row is None:
+                console.print(f"[red]Session not found: {session}[/red]")
+                raise typer.Exit(code=1)
+        try:
+            payload = db.export_audit(conn, session_id=session, lane=lane)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1)
+    finally:
+        conn.close()
+
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    if output is not None:
+        out_path = Path(output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text + "\n", encoding="utf-8")
+        typer.echo(str(out_path))
+    else:
+        typer.echo(text)
+
+
 def run_session(
     *,
     prompt: str | None = None,
