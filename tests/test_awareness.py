@@ -312,3 +312,81 @@ def test_session_prints_budget_warnings_at_thresholds(tmp_path: Path) -> None:
     assert rendered.count("Peringatan budget tugas: 80%") == 1
 
 
+# --- FR-19: cache-break alarm ------------------------------------------------
+
+
+def test_cache_break_alarm_fires_above_30_points_with_hash_comparison() -> None:
+    alarm = awareness.CacheBreakAlarm()
+    prefix = "a" * 64
+    assert alarm.record(
+        input_tokens=1000, cached_tokens=800, prefix_hash=prefix
+    ) is None
+    message = alarm.record(
+        input_tokens=1000, cached_tokens=400, prefix_hash=prefix
+    )
+    assert message is not None
+    assert "Alarm cache pecah" in message
+    assert "turun 40.0 poin" in message
+    assert "80.0% -> 40.0%" in message
+    assert "Perbandingan hash prefix: sama" in message
+    assert prefix[:12] in message
+
+
+def test_cache_break_alarm_reports_changed_prefix_hash() -> None:
+    alarm = awareness.CacheBreakAlarm()
+    old_hash = "a" * 64
+    new_hash = "b" * 64
+    alarm.record(input_tokens=1000, cached_tokens=900, prefix_hash=old_hash)
+    message = alarm.record(
+        input_tokens=1000, cached_tokens=100, prefix_hash=new_hash
+    )
+    assert message is not None
+    assert "Perbandingan hash prefix: berubah" in message
+    assert old_hash[:12] in message
+    assert new_hash[:12] in message
+
+
+def test_cache_break_alarm_ignores_small_drops_and_zero_input() -> None:
+    alarm = awareness.CacheBreakAlarm()
+    alarm.record(input_tokens=1000, cached_tokens=800, prefix_hash="h")
+    assert alarm.record(input_tokens=1000, cached_tokens=600, prefix_hash="h") is None
+    zero = awareness.CacheBreakAlarm()
+    assert zero.record(input_tokens=0, cached_tokens=0, prefix_hash="h") is None
+    assert zero.record(input_tokens=1000, cached_tokens=900, prefix_hash="h") is None
+    assert zero.record(input_tokens=1000, cached_tokens=100, prefix_hash="h") is not None
+
+
+def test_session_prints_cache_break_alarm(tmp_path: Path) -> None:
+    high = UsageMetrics(
+        input_tokens=1000,
+        cached_tokens=800,
+        cache_write_tokens=0,
+        output_tokens=100,
+        usage_status="exact",
+        t_miss=200,
+    )
+    low = UsageMetrics(
+        input_tokens=1000,
+        cached_tokens=400,
+        cache_write_tokens=0,
+        output_tokens=100,
+        usage_status="exact",
+        t_miss=600,
+    )
+    console, stream = make_console()
+    client = FakeClient([make_result("one", usage=high), make_result("two", usage=low)])
+    session, _stream = make_session(tmp_path, client, console=console)
+    try:
+        assert session.process_message("first") == "one"
+        assert "Alarm cache pecah" not in stream.getvalue()
+        assert session.process_message("second") == "two"
+    finally:
+        session.close()
+    rendered = stream.getvalue()
+    assert "Alarm cache pecah" in rendered
+    assert "turun 40.0 poin" in rendered
+    assert "Perbandingan hash prefix: sama" in rendered
+    assert session.pinned_prefix_hash[:12] in rendered
+
+
+

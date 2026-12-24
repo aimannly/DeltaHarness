@@ -15,6 +15,8 @@ from typing import Any
 from delta_harness.ledger.capsule import Capsule, estimate_message_tokens
 
 __all__ = [
+    "CacheBreakAlarm",
+    "CacheSample",
     "ContextBreakdown",
     "PreSendEstimator",
     "SECTION_FILES",
@@ -205,3 +207,47 @@ class PreSendEstimator:
                 f"({current_median:g} token)."
             )
         return None
+
+
+@dataclass(frozen=True)
+class CacheSample:
+    cache_ratio: float
+    prefix_hash: str
+
+
+@dataclass
+class CacheBreakAlarm:
+    """Alarm when the cache-hit ratio drops by more than N points (FR-19)."""
+
+    drop_points: float = 30.0
+    _previous: CacheSample | None = field(default=None, init=False)
+
+    def record(
+        self,
+        *,
+        input_tokens: int | None,
+        cached_tokens: int | None,
+        prefix_hash: str,
+    ) -> str | None:
+        """Record one response and return an alarm on a >30 point drop."""
+        input_value = int(input_tokens or 0)
+        if input_value <= 0:
+            return None
+        ratio = max(
+            0.0, min(1.0, float(int(cached_tokens or 0)) / float(input_value))
+        )
+        previous = self._previous
+        current_hash = str(prefix_hash)
+        self._previous = CacheSample(ratio, current_hash)
+        if previous is None:
+            return None
+        drop = (previous.cache_ratio - ratio) * 100.0
+        if drop <= self.drop_points:
+            return None
+        same = previous.prefix_hash == current_hash
+        return (
+            f"Alarm cache pecah: cache hit turun {drop:.1f} poin "
+            f"({previous.cache_ratio * 100:.1f}% -> {ratio * 100:.1f}%). "
+            f"Perbandingan hash prefix: {'sama' if same else 'berubah'} "
+            f"({previous.prefix_hash[:12]} -> {current_hash[:12]})."
+        )
