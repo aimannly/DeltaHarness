@@ -3,6 +3,8 @@ warnings, cache-break alarm and end-of-task summary (FR-16..FR-20)."""
 
 from __future__ import annotations
 
+import copy
+import json
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -167,19 +169,66 @@ def test_context_breakdown_has_five_estimated_sections(tmp_path: Path) -> None:
 
 def test_context_breakdown_classifies_file_log_and_history() -> None:
     capsule = make_layer_capsule()
+    schemas = [{"type": "function", "function": {"name": "read_file"}}]
     breakdown = awareness.build_context_breakdown(
         capsule,
         system_prompt="system prompt",
-        tool_schemas=[{"type": "function", "function": {"name": "read_file"}}],
+        tool_schemas=schemas,
         tool_categories={"call-file": "file", "call-log": "log"},
     )
-    assert breakdown.total == capsule.total_tokens
+    expected_schema_tokens = max(1, (len(json.dumps(schemas)) + 3) // 4)
+    assert breakdown.tokens("Skema tool") == expected_schema_tokens
+    assert breakdown.total == capsule.total_tokens + expected_schema_tokens
     assert breakdown.tokens("File") > 0
     assert breakdown.tokens("Log") > 0
     assert breakdown.tokens("Riwayat") > 0
     assert breakdown.tokens("System prompt") > 0
-    assert breakdown.tokens("Skema tool") > 0
-    assert sum(tokens for _name, tokens in breakdown.sections) == capsule.total_tokens
+    assert sum(tokens for _name, tokens in breakdown.sections) == (
+        capsule.total_tokens + expected_schema_tokens
+    )
+
+
+def test_context_breakdown_estimates_full_serialized_tool_schemas(
+    tmp_path: Path,
+) -> None:
+    session, _ = make_session(tmp_path, NoChatClient())
+    try:
+        breakdown = session.context_breakdown()
+        expected_schema_tokens = max(
+            1, (len(json.dumps(session.tool_schemas)) + 3) // 4
+        )
+        assert breakdown.tokens("Skema tool") == expected_schema_tokens
+        assert expected_schema_tokens > 1000
+        assert breakdown.total == sum(tokens for _name, tokens in breakdown.sections)
+    finally:
+        session.close()
+
+
+def test_context_breakdown_uses_filtered_tool_schemas_when_denied(
+    tmp_path: Path,
+) -> None:
+    config = copy.deepcopy(load_config(CONFIG_PATH))
+    denied = ["shell", "write_file"]
+    config["runtime"]["denied_tools"] = denied
+    client = FakeClient([make_result("ok")])
+    session, _ = make_session(tmp_path, client, config=config)
+    try:
+        visible_names = [
+            schema["function"]["name"] for schema in session.tool_schemas
+        ]
+        assert all(name not in visible_names for name in denied)
+        expected_schema_tokens = max(
+            1, (len(json.dumps(session.tool_schemas)) + 3) // 4
+        )
+        breakdown = session.context_breakdown()
+        assert breakdown.tokens("Skema tool") == expected_schema_tokens
+        assert breakdown.total == sum(tokens for _name, tokens in breakdown.sections)
+
+        assert session.process_message("hello") == "ok"
+        assert client.calls[0]["tools"] == session.tool_schemas
+        assert session.task_summary.sources["Skema tool"] == expected_schema_tokens
+    finally:
+        session.close()
 
 
 def test_context_slash_command_prints_breakdown_without_llm(
@@ -247,6 +296,35 @@ def test_pre_send_warning_prints_before_request_is_sent(tmp_path: Path) -> None:
     assert "Peringatan pra-kirim" in client.rendered_at_call[0]
     assert "2x median sesi" in client.rendered_at_call[0]
     assert "Peringatan pra-kirim" in stream.getvalue()
+
+
+def test_fr16_fr17_fr20_use_same_schema_aware_estimate(tmp_path: Path) -> None:
+    captured: list[int] = []
+
+    class CaptureClient:
+        async def chat(self, **kwargs: Any) -> Any:
+            # While the request is in flight the capsule state matches the
+            # breakdown computed inside _task_loop.
+            captured.append(session.context_breakdown().total)
+            return make_result("ok")
+
+    session, stream = make_session(tmp_path, CaptureClient())
+    try:
+        session.pre_send_estimator.record(10)
+        session.pre_send_estimator.record(10)
+        assert session.process_message("hello") == "ok"
+        expected_schema_tokens = max(
+            1, (len(json.dumps(session.tool_schemas)) + 3) // 4
+        )
+        assert len(captured) == 1
+        estimated = captured[0]
+        assert session.pre_send_estimator.estimates[-1] == estimated
+        assert f"request ini {estimated} token" in stream.getvalue()
+        assert session.task_summary.requests == 1
+        assert session.task_summary.total == estimated + EXACT_USAGE.output_tokens
+        assert session.task_summary.sources["Skema tool"] == expected_schema_tokens
+    finally:
+        session.close()
 
 
 # --- FR-18: budget warnings --------------------------------------------------

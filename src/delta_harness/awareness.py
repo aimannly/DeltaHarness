@@ -7,6 +7,7 @@ labelled as estimates in rendered output.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from statistics import median
@@ -123,6 +124,16 @@ def _distribute_layer(
         counts[section] = counts.get(section, 0) + tokens
 
 
+def _estimate_tool_schema_tokens(
+    tool_schemas: Sequence[Mapping[str, Any]] | None,
+) -> int:
+    """Estimate the serialized JSON schemas sent in the request ``tools``."""
+    if tool_schemas is None:
+        return 0
+    serialized = json.dumps(list(tool_schemas))
+    return max(1, (len(serialized) + 3) // 4)
+
+
 def build_context_breakdown(
     capsule: Capsule,
     *,
@@ -131,11 +142,13 @@ def build_context_breakdown(
     tool_categories: Mapping[str, str] | None = None,
     context_limit: int | None = None,
 ) -> ContextBreakdown:
-    """Split a capsule into the FR-16 sections without changing its total.
+    """Split the estimated request context into the FR-16 sections.
 
     The pinned prefix is one message containing version, model, system prompt
-    and toolset digest, so the system prompt is estimated on its own and the
-    remainder is reported as tool-schema overhead.  Window tool results are
+    and toolset digest, while the request also carries the full JSON tool
+    schemas.  The system prompt and tool schemas are estimated separately;
+    remaining pinned metadata is folded into history so the total equals the
+    capsule total plus the serialized tool schemas.  Window tool results are
     classified by their originating tool; unknown results count as history.
     """
     categories = tool_categories or {}
@@ -143,11 +156,13 @@ def build_context_breakdown(
         {"role": "system", "content": system_prompt}
     )
     pinned_tokens = int(capsule.pinned_prefix.token_estimate)
-    tool_tokens = max(0, pinned_tokens - system_tokens)
+    pinned_overhead = max(0, pinned_tokens - system_tokens)
+    tool_tokens = _estimate_tool_schema_tokens(tool_schemas)
 
     counts: dict[str, int] = {name: 0 for name in SECTION_ORDER}
     counts[SECTION_SYSTEM_PROMPT] += system_tokens
     counts[SECTION_TOOL_SCHEMAS] += tool_tokens
+    counts[SECTION_HISTORY] += pinned_overhead
 
     _distribute_layer(capsule.frozen, _frozen_section, counts)
 

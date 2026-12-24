@@ -1113,15 +1113,17 @@ class HarnessSession:
             )
 
             capsule_messages = active_capsule.to_messages()
-            estimated = capsule.estimate_messages_tokens(capsule_messages)
+            capsule_estimated = capsule.estimate_messages_tokens(capsule_messages)
+            request_breakdown = self._breakdown_for(active_capsule)
+            request_estimated = request_breakdown.total
             self.guard.before_request(
-                estimated_tokens=estimated,
+                estimated_tokens=capsule_estimated,
                 context_limit=self.binding.context_limit,
                 output_limit=self.binding.output_limit,
             )
             self.guard.start_turn()
             self.total_turns += 1
-            pre_send_warning = self.pre_send_estimator.check(estimated)
+            pre_send_warning = self.pre_send_estimator.check(request_estimated)
             if pre_send_warning is not None:
                 self.console.print(
                     pre_send_warning, markup=False, highlight=False, soft_wrap=True
@@ -1192,7 +1194,7 @@ class HarnessSession:
             if streamed_parts:
                 self.console.print("", markup=False, highlight=False)
             try:
-                self.meter.update(result, estimate_tokens=estimated)
+                self.meter.update(result, estimate_tokens=capsule_estimated)
             except GuardViolation:
                 self.meter.render(self.console, getattr(result, "usage", None))
                 raise
@@ -1201,7 +1203,7 @@ class HarnessSession:
             self._emit_budget_warnings()
             self._check_cache_break(getattr(result, "usage", None))
             self.task_summary.add_request(
-                self._breakdown_for(active_capsule),
+                request_breakdown,
                 output_tokens=getattr(getattr(result, "usage", None), "output_tokens", None),
             )
 
