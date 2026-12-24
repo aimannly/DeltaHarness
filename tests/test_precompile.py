@@ -179,7 +179,7 @@ def test_dedup_merges_nonconsecutive_timestamped_lines_and_keeps_bounds() -> Non
     assert lines[2] == "2026-03-14T08:15:04.900Z INFO lease renewed shard=west"
 
 
-def test_dedup_merges_nonconsecutive_plain_lines() -> None:
+def test_dedup_does_not_merge_nonconsecutive_plain_lines() -> None:
     raw = "\n".join(
         [
             "cache warmup started",
@@ -190,13 +190,62 @@ def test_dedup_merges_nonconsecutive_plain_lines() -> None:
         ]
     )
     compiled, changed = dedup_identical_lines(raw)
+    assert changed is False
+    assert compiled == raw
+
+
+def test_dedup_merges_consecutive_plain_lines_only() -> None:
+    raw = "\n".join(["alpha", "beta", "beta", "gamma", "alpha"])
+    compiled, changed = dedup_identical_lines(raw)
     assert changed is True
-    lines = compiled.split("\n")
-    assert lines == [
-        "cache warmup started [x3 identical lines]",
-        "loading shard alpha",
-        "loading shard beta",
-    ]
+    assert compiled == "alpha\nbeta [x2 identical lines]\ngamma\nalpha"
+
+
+def test_dedup_leaves_repeated_python_source_unchanged() -> None:
+    raw = "\n".join(
+        [
+            "def first(items):",
+            "    total = 0",
+            "    for item in items:",
+            "        total += item",
+            "    return total",
+            "",
+            "def second(items):",
+            "    total = 0",
+            "    for item in items:",
+            "        total += item",
+            "    return total",
+        ]
+    )
+    compiled, changed = dedup_identical_lines(raw)
+    assert changed is False
+    assert compiled == raw
+    tier0, transformations = tier0_compress(raw)
+    assert tier0 == raw
+    assert transformations == ()
+
+
+def test_dedup_leaves_repeated_yaml_source_unchanged() -> None:
+    raw = "\n".join(
+        [
+            "services:",
+            "  api:",
+            "    enabled: true",
+            "    retries: 3",
+            "  worker:",
+            "    enabled: true",
+            "    retries: 3",
+            "  scheduler:",
+            "    enabled: true",
+            "    retries: 3",
+        ]
+    )
+    compiled, changed = dedup_identical_lines(raw)
+    assert changed is False
+    assert compiled == raw
+    tier0, transformations = tier0_compress(raw)
+    assert tier0 == raw
+    assert transformations == ()
 
 
 def test_dedup_keeps_traceback_verbatim_while_merging_outer_lines() -> None:

@@ -428,71 +428,102 @@ def _traceback_line_indices(lines: list[str]) -> set[int]:
 def dedup_identical_lines(text: str) -> tuple[str, bool]:
     """Collapse identical lines into ``[xN identical lines]`` markers.
 
-    Leading log timestamps are ignored when comparing timestamped lines, and
-    identical lines are grouped even when they are not consecutive (the total
-    count plus first/last timestamps are kept).  Traceback blocks are left
-    verbatim so stack traces keep every frame and line in order.
+    Only timestamp-prefixed lines are grouped when they are not consecutive
+    (the total count plus first/last timestamps are kept after dropping the
+    timestamp for comparison).  All other non-blank lines are collapsed only
+    when they are consecutive, so source code and structured data keep their
+    repeated non-adjacent lines untouched.  Traceback blocks are left verbatim
+    so stack traces keep every frame and line in order.
     """
     lines = text.split("\n")
     masked: set[int] = set()
     if _TRACEBACK_HEADER in text or _JS_STACK_HINT_RE.search(text):
         masked = _traceback_line_indices(lines)
 
-    stats: dict[tuple[bool, str], dict[str, Any]] = {}
-    parsed: list[tuple[str | None, tuple[bool, str]] | None] = []
+    parsed: list[tuple[str, str] | None] = [None] * len(lines)
+    timestamp_stats: dict[str, dict[str, Any]] = {}
     for index, line in enumerate(lines):
         if index in masked or not line.strip():
-            parsed.append(None)
             continue
         timestamp, body = _split_timestamp_prefix(line)
-        key = (timestamp is not None, body if timestamp is not None else line)
-        entry = stats.get(key)
+        if timestamp is None:
+            continue
+        parsed[index] = (timestamp, body)
+        entry = timestamp_stats.get(body)
         if entry is None:
-            stats[key] = {
+            timestamp_stats[body] = {
                 "count": 1,
                 "first_ts": timestamp,
                 "last_ts": timestamp,
             }
         else:
             entry["count"] += 1
-            if timestamp is not None:
-                entry["last_ts"] = timestamp
-                if entry["first_ts"] is None:
-                    entry["first_ts"] = timestamp
-        parsed.append((timestamp, key))
+            entry["last_ts"] = timestamp
+            if entry["first_ts"] is None:
+                entry["first_ts"] = timestamp
 
     output: list[str] = []
     changed = False
-    seen: set[tuple[bool, str]] = set()
-    for index, line in enumerate(lines):
+    seen_timestamps: set[str] = set()
+    total = len(lines)
+    index = 0
+    while index < total:
+        line = lines[index]
+        if index in masked:
+            output.append(line)
+            index += 1
+            continue
         record = parsed[index]
-        if record is None:
-            if index in masked:
-                output.append(line)
-            elif output and not output[-1].strip():
-                # Collapse consecutive blank lines to a single blank line.
+        if record is not None:
+            timestamp, body = record
+            if body in seen_timestamps:
                 changed = True
-            else:
-                output.append(line)
-            continue
-        timestamp, key = record
-        if key in seen:
-            changed = True
-            continue
-        seen.add(key)
-        entry = stats[key]
-        count = int(entry["count"])
-        if count > 1:
-            if timestamp is not None:
+                index += 1
+                continue
+            seen_timestamps.add(body)
+            entry = timestamp_stats[body]
+            count = int(entry["count"])
+            if count > 1:
                 output.append(
                     f"{line} [x{count} identical lines] "
                     f"(first_ts={entry['first_ts']}, last_ts={entry['last_ts']})"
                 )
+                changed = True
             else:
-                output.append(f"{line} [x{count} identical lines]")
+                output.append(line)
+            index += 1
+            continue
+        if not line.strip():
+            # Collapse consecutive blank lines to a single blank line.
+            run_end = index + 1
+            while (
+                run_end < total
+                and run_end not in masked
+                and not lines[run_end].strip()
+            ):
+                run_end += 1
+            if run_end - index > 1:
+                changed = True
+            output.append(line)
+            index = run_end
+            continue
+        # Non-timestamped lines are only merged when adjacent and identical.
+        run_end = index + 1
+        while (
+            run_end < total
+            and run_end not in masked
+            and parsed[run_end] is None
+            and lines[run_end].strip()
+            and lines[run_end] == line
+        ):
+            run_end += 1
+        count = run_end - index
+        if count > 1:
+            output.append(f"{line} [x{count} identical lines]")
             changed = True
         else:
             output.append(line)
+        index = run_end
     return "\n".join(output), changed
 
 
