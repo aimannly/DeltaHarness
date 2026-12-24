@@ -686,6 +686,7 @@ class HarnessSession:
         self._turn_counter = 0
         self.total_turns = 0
         self._tool_categories: dict[str, str] = {}
+        self.pre_send_estimator = awareness.PreSendEstimator()
         self._pending_tier0_saved_tokens_est = 0
         self._pending_rehydration_count = 0
         self._closed = False
@@ -1079,6 +1080,11 @@ class HarnessSession:
             )
             self.guard.start_turn()
             self.total_turns += 1
+            pre_send_warning = self.pre_send_estimator.check(estimated)
+            if pre_send_warning is not None:
+                self.console.print(
+                    pre_send_warning, markup=False, highlight=False, soft_wrap=True
+                )
             chat_kwargs: dict[str, Any] = {
                 "messages": [dict(message) for message in capsule_messages],
                 "role": self.active_role,

@@ -204,3 +204,47 @@ def test_context_slash_command_prints_breakdown_without_llm(
     assert "estimasi" in rendered
     for name in ("System prompt", "Skema tool", "File", "Log", "Riwayat"):
         assert name in rendered
+
+
+# --- FR-17: pre-send estimate ------------------------------------------------
+
+
+def test_pre_send_estimator_warns_above_twice_session_median() -> None:
+    estimator = awareness.PreSendEstimator()
+    assert estimator.check(1000) is None
+    assert estimator.check(1100) is None
+    warning = estimator.check(5000)
+    assert warning is not None
+    assert "Peringatan pra-kirim" in warning
+    assert "2x median sesi" in warning
+    assert "5000" in warning
+    assert estimator.check(1200) is None
+
+
+class RecordingClient:
+    """Fake client that snapshots console output at each call."""
+
+    def __init__(self, stream: StringIO) -> None:
+        self.stream = stream
+        self.rendered_at_call: list[str] = []
+
+    async def chat(self, **kwargs: Any) -> Any:
+        self.rendered_at_call.append(self.stream.getvalue())
+        return make_result("ok")
+
+
+def test_pre_send_warning_prints_before_request_is_sent(tmp_path: Path) -> None:
+    console, stream = make_console()
+    client = RecordingClient(stream)
+    session, _stream = make_session(tmp_path, client, console=console)
+    try:
+        session.pre_send_estimator.record(10)
+        session.pre_send_estimator.record(10)
+        assert session.process_message("hello") == "ok"
+    finally:
+        session.close()
+    assert len(client.rendered_at_call) == 1
+    assert "Peringatan pra-kirim" in client.rendered_at_call[0]
+    assert "2x median sesi" in client.rendered_at_call[0]
+    assert "Peringatan pra-kirim" in stream.getvalue()
+

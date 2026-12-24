@@ -8,13 +8,15 @@ labelled as estimates in rendered output.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from statistics import median
 from typing import Any
 
 from delta_harness.ledger.capsule import Capsule, estimate_message_tokens
 
 __all__ = [
     "ContextBreakdown",
+    "PreSendEstimator",
     "SECTION_FILES",
     "SECTION_HISTORY",
     "SECTION_LOGS",
@@ -164,3 +166,42 @@ def build_context_breakdown(
         total=total,
         context_limit=context_limit,
     )
+
+
+@dataclass
+class PreSendEstimator:
+    """Warn when a request estimate exceeds the session median (FR-17)."""
+
+    multiplier: float = 2.0
+    _estimates: list[int] = field(default_factory=list)
+
+    @property
+    def estimates(self) -> tuple[int, ...]:
+        return tuple(self._estimates)
+
+    def record(self, estimate: int) -> None:
+        value = int(estimate or 0)
+        if value > 0:
+            self._estimates.append(value)
+
+    def median(self) -> float | None:
+        if not self._estimates:
+            return None
+        return float(median(self._estimates))
+
+    def check(self, estimate: int) -> str | None:
+        """Record ``estimate`` and return a warning when it exceeds the median."""
+        value = int(estimate or 0)
+        if value <= 0:
+            return None
+        current_median = self.median()
+        self.record(value)
+        if current_median is None or current_median <= 0:
+            return None
+        if value > self.multiplier * current_median:
+            return (
+                f"Peringatan pra-kirim (estimasi): request ini {value} token "
+                f"> {self.multiplier:g}x median sesi "
+                f"({current_median:g} token)."
+            )
+        return None
