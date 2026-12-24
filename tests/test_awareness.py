@@ -389,4 +389,74 @@ def test_session_prints_cache_break_alarm(tmp_path: Path) -> None:
     assert session.pinned_prefix_hash[:12] in rendered
 
 
+# --- FR-20: end-of-task summary ----------------------------------------------
+
+
+def test_task_summary_tracks_total_and_top_three_sources() -> None:
+    summary = awareness.TaskTokenSummary()
+    breakdown = awareness.ContextBreakdown(
+        sections=(
+            ("System prompt", 100),
+            ("Skema tool", 50),
+            ("File", 400),
+            ("Log", 300),
+            ("Riwayat", 200),
+        ),
+        total=1050,
+    )
+    summary.add_request(breakdown, output_tokens=100)
+    assert summary.requests == 1
+    assert summary.total == 1150
+    assert summary.top_sources(3) == [
+        ("File", 400),
+        ("Log", 300),
+        ("Riwayat", 200),
+    ]
+    rendered = summary.render()
+    assert "Ringkasan tugas" in rendered
+    assert "estimasi" in rendered
+    assert "Total: 1150 token" in rendered
+    assert "Sumber terbesar" in rendered
+    for name, tokens in (("File", 400), ("Log", 300), ("Riwayat", 200)):
+        assert f"{name}: {tokens} token" in rendered
+    assert "Output: 100 token" not in rendered.split("Sumber terbesar", 1)[1]
+
+
+def test_task_summary_skips_zero_sources_and_resets() -> None:
+    summary = awareness.TaskTokenSummary()
+    breakdown = awareness.ContextBreakdown(
+        sections=(("System prompt", 10), ("File", 0)),
+        total=10,
+    )
+    summary.add_request(breakdown, output_tokens=0)
+    assert summary.top_sources(3) == [("System prompt", 10)]
+    summary.reset()
+    assert summary.requests == 0
+    assert summary.total == 0
+    assert summary.top_sources(3) == []
+
+
+def test_session_prints_task_summary_when_task_completes(tmp_path: Path) -> None:
+    console, stream = make_console()
+    session, _stream = make_session(
+        tmp_path, FakeClient([make_result("done")]), console=console
+    )
+    try:
+        assert session.process_message("hello") == "done"
+        summary = session.task_summary
+        assert summary.requests == 1
+        assert summary.total > 0
+        top = summary.top_sources(3)
+        assert len(top) == 3
+    finally:
+        session.close()
+    rendered = stream.getvalue()
+    assert "Ringkasan tugas" in rendered
+    assert f"Total: {summary.total} token" in rendered
+    assert "Sumber terbesar" in rendered
+    for name, tokens in top:
+        assert f"{name}: {tokens} token" in rendered
+
+
+
 

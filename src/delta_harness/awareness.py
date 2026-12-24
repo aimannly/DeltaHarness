@@ -24,6 +24,7 @@ __all__ = [
     "SECTION_LOGS",
     "SECTION_SYSTEM_PROMPT",
     "SECTION_TOOL_SCHEMAS",
+    "TaskTokenSummary",
     "build_context_breakdown",
     "classify_tool",
 ]
@@ -251,3 +252,43 @@ class CacheBreakAlarm:
             f"Perbandingan hash prefix: {'sama' if same else 'berubah'} "
             f"({previous.prefix_hash[:12]} -> {current_hash[:12]})."
         )
+
+
+@dataclass
+class TaskTokenSummary:
+    """Accumulated token sources for the current task (FR-20)."""
+
+    sources: dict[str, int] = field(default_factory=dict)
+    total: int = 0
+    requests: int = 0
+
+    def reset(self) -> None:
+        self.sources.clear()
+        self.total = 0
+        self.requests = 0
+
+    def add_request(
+        self, breakdown: ContextBreakdown, *, output_tokens: int | None
+    ) -> None:
+        for name, tokens in breakdown.sections:
+            self.sources[name] = self.sources.get(name, 0) + int(tokens)
+        output = max(0, int(output_tokens or 0))
+        self.sources["Output"] = self.sources.get("Output", 0) + output
+        self.total += int(breakdown.total) + output
+        self.requests += 1
+
+    def top_sources(self, limit: int = 3) -> list[tuple[str, int]]:
+        items = [(name, tokens) for name, tokens in self.sources.items() if tokens > 0]
+        items.sort(key=lambda item: -item[1])
+        return items[: max(1, int(limit))]
+
+    def render(self) -> str:
+        if self.requests == 0:
+            return "Ringkasan tugas: belum ada request."
+        lines = [
+            f"Ringkasan tugas (estimasi token): Total: {self.total} token",
+            "Sumber terbesar:",
+        ]
+        for name, tokens in self.top_sources(3):
+            lines.append(f"- {name}: {tokens} token")
+        return "\n".join(lines)

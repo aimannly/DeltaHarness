@@ -688,6 +688,7 @@ class HarnessSession:
         self._tool_categories: dict[str, str] = {}
         self.pre_send_estimator = awareness.PreSendEstimator()
         self.cache_alarm = awareness.CacheBreakAlarm()
+        self.task_summary = awareness.TaskTokenSummary()
         self._pending_tier0_saved_tokens_est = 0
         self._pending_rehydration_count = 0
         self._closed = False
@@ -735,6 +736,7 @@ class HarnessSession:
         self.conn.commit()
         self.task_id = task_id
         self.guard.reset_task(task_id)
+        self.task_summary.reset()
         self.messages.append({"role": "user", "content": scrubbed_user.text})
         self._record(
             role="user",
@@ -792,9 +794,20 @@ class HarnessSession:
 
     # --- /context breakdown (FR-16) ---------------------------------------
 
+    def _breakdown_for(
+        self, capsule_obj: capsule.Capsule
+    ) -> awareness.ContextBreakdown:
+        return awareness.build_context_breakdown(
+            capsule_obj,
+            system_prompt=self.vault.scrub(self.system_prompt).text,
+            tool_schemas=self.tool_schemas,
+            tool_categories=self._tool_categories,
+            context_limit=self.binding.context_limit,
+        )
+
     def context_breakdown(self) -> awareness.ContextBreakdown:
         """Estimate the next request's tokens per context section."""
-        capsule = epoch.assemble_capsule(
+        capsule_obj = epoch.assemble_capsule(
             self.conn,
             self.session_id,
             self.lane,
@@ -807,13 +820,7 @@ class HarnessSession:
             self.binding.output_limit,
             safety_margin=self.safety_margin_tokens,
         )
-        return awareness.build_context_breakdown(
-            capsule,
-            system_prompt=self.vault.scrub(self.system_prompt).text,
-            tool_schemas=self.tool_schemas,
-            tool_categories=self._tool_categories,
-            context_limit=self.binding.context_limit,
-        )
+        return self._breakdown_for(capsule_obj)
 
     def render_context(self) -> str:
         return self.context_breakdown().render()
@@ -821,6 +828,16 @@ class HarnessSession:
     def print_context(self) -> None:
         self.console.print(
             self.vault.scrub(self.render_context()).text,
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+
+    def print_task_summary(self) -> None:
+        if self.task_summary.requests == 0:
+            return
+        self.console.print(
+            self.vault.scrub(self.task_summary.render()).text,
             markup=False,
             highlight=False,
             soft_wrap=True,
@@ -1183,6 +1200,10 @@ class HarnessSession:
             self.guard.check_daily()
             self._emit_budget_warnings()
             self._check_cache_break(getattr(result, "usage", None))
+            self.task_summary.add_request(
+                self._breakdown_for(active_capsule),
+                output_tokens=getattr(getattr(result, "usage", None), "output_tokens", None),
+            )
 
             raw_content = getattr(result, "content", "") or ""
             content_scrubbed = self.vault.scrub(str(raw_content))
@@ -1275,6 +1296,7 @@ class HarnessSession:
             self._finish_task("cancelled")
             return f"session error: {exc}"
         self._finish_task("completed")
+        self.print_task_summary()
         return response if isinstance(response, str) else str(response)
 
     def close(self) -> None:
