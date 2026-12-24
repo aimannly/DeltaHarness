@@ -12,6 +12,7 @@ import sys
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Optional
 
@@ -19,7 +20,7 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 
-from delta_harness import __version__
+from delta_harness import __version__, usage as usage_mod
 from delta_harness.compiler import jit_rules, repo_map
 from delta_harness.compiler.precompile import collect_precompile_metrics
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
@@ -749,6 +750,43 @@ class HarnessSession:
         )
         self.conn.commit()
 
+    # --- Usage report / context awareness (FR-14, FR-16) -------------------
+
+    def usage_report(
+        self, days: int = 1, *, today: date | str | None = None
+    ) -> usage_mod.UsageReport:
+        """Build a usage report from the configured global telemetry DB."""
+        if self.usage_db_path is None:
+            raise ValueError("Global usage DB tidak dikonfigurasi")
+        if not self.usage_db_path.is_file():
+            raise FileNotFoundError(
+                f"Global usage DB tidak ditemukan: {self.usage_db_path}"
+            )
+        conn = db.connect(self.usage_db_path)
+        try:
+            return usage_mod.build_usage_report(
+                conn, days=days, today=today, config=self.config
+            )
+        finally:
+            conn.close()
+
+    def render_usage(self, days: int = 1) -> str:
+        """Return a vault-scrubbed usage report for the interactive TUI."""
+        report = self.usage_report(days)
+        return usage_mod.format_usage_report(report, vault=self.vault)
+
+    def print_usage(self, days: int = 1) -> None:
+        try:
+            text = self.render_usage(days)
+        except (ValueError, FileNotFoundError) as exc:
+            text = f"Usage: {exc}"
+        self.console.print(
+            self.vault.scrub(text).text,
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+
     # --- JIT rules / checkpoint helpers ------------------------------------
 
     @staticmethod
@@ -1355,6 +1393,123 @@ def export_command(
         typer.echo(text)
 
 
+def _resolve_usage_db_path(
+    cfg: Mapping[str, Any],
+    config_path: Path,
+    usage_db: Path | None,
+) -> Path | None:
+    if usage_db is not None:
+        return Path(usage_db)
+    runtime_cfg = cfg.get("runtime", {}) or {}
+    raw = runtime_cfg.get("global_usage_db") if isinstance(runtime_cfg, Mapping) else None
+    if not raw:
+        return None
+    path = Path(str(raw))
+    if not path.is_absolute():
+        path = config_path.parent / path
+    return path
+
+
+@app.command("usage")
+def usage_command(
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json."
+    ),
+    usage_db: Optional[Path] = typer.Option(
+        None, "--usage-db", help="Path to the global usage DB."
+    ),
+    days: int = typer.Option(
+        1, "--days", help="Report range: 1, 7, 14, or 30 days."
+    ),
+    today: Optional[str] = typer.Option(
+        None, "--today", help="Override the report end date (YYYY-MM-DD)."
+    ),
+    rate: Optional[float] = typer.Option(
+        None, "--rate", help="Store today's USD->IDR rate before reporting."
+    ),
+    rate_date: Optional[str] = typer.Option(
+        None, "--rate-date", help="Date for --rate (YYYY-MM-DD; default today)."
+    ),
+    csv_output: bool = typer.Option(
+        False, "--csv", help="Emit CSV instead of the text table."
+    ),
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o", help="Write the report to a file."
+    ),
+) -> None:
+    """Show token/cost usage for 1/7/14/30 days or export CSV (FR-14)."""
+    console = Console()
+    try:
+        cfg, config_path = _resolve_config_option(config)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]Config error: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+    if days not in usage_mod.SUPPORTED_USAGE_DAYS:
+        console.print(
+            "[red]Rentang usage harus salah satu dari 1, 7, 14, 30 hari.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        end_date = date.fromisoformat(today) if today else date.today()
+        stored_rate_date = (
+            date.fromisoformat(rate_date) if rate_date else end_date
+        )
+    except ValueError as exc:
+        console.print(f"[red]Tanggal tidak valid: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+    path = _resolve_usage_db_path(cfg, config_path, usage_db)
+    if path is None:
+        console.print(
+            "[red]Global usage DB tidak dikonfigurasi "
+            "(runtime.global_usage_db).[/red]"
+        )
+        raise typer.Exit(code=1)
+    if rate is not None and rate <= 0:
+        console.print("[red]--rate harus lebih besar dari 0.[/red]")
+        raise typer.Exit(code=1)
+    if not path.is_file():
+        if rate is None:
+            console.print(f"[red]Global usage DB tidak ditemukan: {path}[/red]")
+            raise typer.Exit(code=1)
+        db.init_global_usage_db(path)
+
+    conn = db.connect(path)
+    try:
+        if rate is not None:
+            db.upsert_exchange_rate(
+                conn,
+                rate_date=stored_rate_date.isoformat(),
+                usd_to_idr=float(rate),
+                source_name="manual",
+            )
+            conn.commit()
+        report = usage_mod.build_usage_report(
+            conn, days=days, today=end_date, config=cfg
+        )
+    finally:
+        conn.close()
+
+    vault = LocalTokenVault()
+    text = (
+        usage_mod.format_usage_csv(report, vault=vault)
+        if csv_output
+        else usage_mod.format_usage_report(report, vault=vault)
+    )
+    if output is not None:
+        out_path = Path(output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text + ("" if text.endswith("\n") else "\n"), encoding="utf-8")
+        typer.echo(str(out_path))
+        return
+    if csv_output:
+        typer.echo(text, nl=False)
+    else:
+        console.print(text, markup=False, highlight=False, soft_wrap=True)
+
+
 def run_session(
     *,
     prompt: str | None = None,
@@ -1432,6 +1587,24 @@ def run_session(
                 if user_input.strip().lower() in {"/exit", "/quit"}:
                     break
                 if not user_input.strip():
+                    continue
+                command = user_input.strip()
+                if command.lower().startswith("/usage"):
+                    parts = command.split()
+                    usage_days = 1
+                    if len(parts) > 1:
+                        try:
+                            usage_days = int(parts[1].removesuffix("d"))
+                        except ValueError:
+                            usage_days = -1
+                    if usage_days not in usage_mod.SUPPORTED_USAGE_DAYS:
+                        console.print(
+                            "Format: /usage [1|7|14|30]",
+                            markup=False,
+                            highlight=False,
+                        )
+                        continue
+                    session.print_usage(usage_days)
                     continue
                 response = session.process_message(user_input)
                 if not session.last_response_streamed:

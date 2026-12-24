@@ -989,6 +989,56 @@ def insert_usage_event(
     )
 
 
+def query_usage_events(
+    conn: sqlite3.Connection,
+    *,
+    start_date: str,
+    end_date: str,
+    source: str = "delta_harness",
+) -> list[dict[str, Any]]:
+    """Return raw telemetry rows for one source and inclusive date range."""
+    rows = conn.execute(
+        "SELECT * FROM llm_usage_events "
+        "WHERE source = ? AND recorded_date BETWEEN ? AND ? "
+        "ORDER BY recorded_date ASC, provider ASC, model_id ASC, "
+        "agent_tier ASC, usage_status ASC, request_id ASC",
+        (source, start_date, end_date),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def upsert_exchange_rate(
+    conn: sqlite3.Connection,
+    *,
+    rate_date: str,
+    usd_to_idr: float,
+    source_name: str = "manual",
+) -> None:
+    """Store one offline USD->IDR rate per date, replacing an existing row."""
+    conn.execute(
+        "INSERT INTO exchange_rates (rate_date, usd_to_idr, source_name) "
+        "VALUES (?, ?, ?) "
+        "ON CONFLICT(rate_date) DO UPDATE SET "
+        "usd_to_idr = excluded.usd_to_idr, "
+        "source_name = excluded.source_name, "
+        "fetched_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        (rate_date, float(usd_to_idr), source_name),
+    )
+
+
+def get_exchange_rate(
+    conn: sqlite3.Connection, rate_date: str
+) -> dict[str, Any] | None:
+    """Return the latest stored rate on or before ``rate_date``."""
+    row = conn.execute(
+        "SELECT rate_date, usd_to_idr, source_name, fetched_at "
+        "FROM exchange_rates WHERE rate_date <= ? "
+        "ORDER BY rate_date DESC LIMIT 1",
+        (rate_date,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def insert_model_pricing(
     conn: sqlite3.Connection,
     *,
