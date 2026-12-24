@@ -825,6 +825,15 @@ class HarnessSession:
             soft_wrap=True,
         )
 
+    def _emit_budget_warnings(self) -> None:
+        for warning in self.guard.check_budget_warnings():
+            self.console.print(
+                self.vault.scrub(warning).text,
+                markup=False,
+                highlight=False,
+                soft_wrap=True,
+            )
+
     # --- JIT rules / checkpoint helpers ------------------------------------
 
     @staticmethod
@@ -1157,6 +1166,7 @@ class HarnessSession:
                 raise
             self.meter.render(self.console, getattr(result, "usage", None))
             self.guard.check_daily()
+            self._emit_budget_warnings()
 
             raw_content = getattr(result, "content", "") or ""
             content_scrubbed = self.vault.scrub(str(raw_content))

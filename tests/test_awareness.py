@@ -248,3 +248,67 @@ def test_pre_send_warning_prints_before_request_is_sent(tmp_path: Path) -> None:
     assert "2x median sesi" in client.rendered_at_call[0]
     assert "Peringatan pra-kirim" in stream.getvalue()
 
+
+# --- FR-18: budget warnings --------------------------------------------------
+
+
+def make_guard(tmp_path: Path) -> Any:
+    from delta_harness.guard import BudgetGuard
+
+    return BudgetGuard(load_config(CONFIG_PATH), usage_db_path=None)
+
+
+def test_budget_warnings_fire_once_at_50_and_80_task(tmp_path: Path) -> None:
+    guard = make_guard(tmp_path)
+    guard.reset_task("T-1")
+    limit = guard.max_tokens_per_task
+    guard.task_budget_used = 0.49 * limit
+    assert guard.check_budget_warnings() == []
+
+    guard.task_budget_used = 0.50 * limit
+    warnings = guard.check_budget_warnings()
+    assert len(warnings) == 1
+    assert "50%" in warnings[0]
+    assert "tugas" in warnings[0]
+    assert guard.check_budget_warnings() == []
+
+    guard.task_budget_used = 0.85 * limit
+    warnings = guard.check_budget_warnings()
+    assert len(warnings) == 1
+    assert "80%" in warnings[0]
+    assert guard.check_budget_warnings() == []
+
+    # A new task resets the task-level thresholds only.
+    guard.reset_task("T-2")
+    guard.task_budget_used = 0.5 * limit
+    assert len(guard.check_budget_warnings()) == 1
+
+
+def test_budget_warnings_daily_fire_once(tmp_path: Path) -> None:
+    guard = make_guard(tmp_path)
+    daily_limit = guard.max_tokens_per_day
+    assert guard.check_budget_warnings(daily_used=0.49 * daily_limit) == []
+    warnings = guard.check_budget_warnings(daily_used=0.5 * daily_limit)
+    assert len(warnings) == 1
+    assert "harian" in warnings[0]
+    assert "50%" in warnings[0]
+    assert guard.check_budget_warnings(daily_used=0.6 * daily_limit) == []
+    warnings = guard.check_budget_warnings(daily_used=0.8 * daily_limit)
+    assert len(warnings) == 1
+    assert "80%" in warnings[0]
+    assert guard.check_budget_warnings(daily_used=0.9 * daily_limit) == []
+
+
+def test_session_prints_budget_warnings_at_thresholds(tmp_path: Path) -> None:
+    console, stream = make_console()
+    session, _stream = make_session(tmp_path, FakeClient([make_result("ok")]), console=console)
+    try:
+        session.guard.max_tokens_per_task = 1000
+        assert session.process_message("hello") == "ok"
+    finally:
+        session.close()
+    rendered = stream.getvalue()
+    assert rendered.count("Peringatan budget tugas: 50%") == 1
+    assert rendered.count("Peringatan budget tugas: 80%") == 1
+
+

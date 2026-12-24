@@ -239,6 +239,8 @@ class BudgetGuard:
         self.unknown_requests = 0
         self.failed_requests = 0
         self.estimated_unknown_tokens = 0
+        self._task_warned: set[float] = set()
+        self._daily_warned: set[float] = set()
 
     # --- Task lifecycle ---------------------------------------------------
 
@@ -249,6 +251,7 @@ class BudgetGuard:
         self.unknown_requests = 0
         self.failed_requests = 0
         self.estimated_unknown_tokens = 0
+        self._task_warned.clear()
         self.loop_guard.reset()
 
     def check_turn(self) -> None:
@@ -302,6 +305,36 @@ class BudgetGuard:
                 limit=self.max_tokens_per_task,
                 current=self.task_budget_used,
             )
+
+    # --- FR-18 budget threshold warnings -----------------------------------
+
+    def check_budget_warnings(self, daily_used: float | None = None) -> list[str]:
+        """Return newly crossed 50%/80% warnings, once per threshold.
+
+        Task thresholds reset with :meth:`reset_task`; daily thresholds are
+        emitted once per guard instance (one session).
+        """
+        warnings: list[str] = []
+        task_limit = max(1, self.max_tokens_per_task)
+        task_ratio = self.task_budget_used / task_limit
+        for threshold in (0.5, 0.8):
+            if task_ratio >= threshold and threshold not in self._task_warned:
+                self._task_warned.add(threshold)
+                warnings.append(
+                    f"Peringatan budget tugas: {int(threshold * 100)}% terpakai "
+                    f"({self.task_budget_used:.0f}/{task_limit} token)."
+                )
+        used = self.daily_tokens_used() if daily_used is None else float(daily_used)
+        daily_limit = max(1, self.max_tokens_per_day)
+        daily_ratio = used / daily_limit
+        for threshold in (0.5, 0.8):
+            if daily_ratio >= threshold and threshold not in self._daily_warned:
+                self._daily_warned.add(threshold)
+                warnings.append(
+                    f"Peringatan budget harian: {int(threshold * 100)}% terpakai "
+                    f"({used:.0f}/{daily_limit} token)."
+                )
+        return warnings
 
     # --- Daily budget from global_usage.db ---------------------------------
 
