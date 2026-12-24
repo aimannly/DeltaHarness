@@ -394,7 +394,7 @@ def _scrub_value(value: Any, vault: LocalTokenVault) -> Any:
 def _scrub_messages(
     messages: list[dict[str, Any]], vault: LocalTokenVault
 ) -> list[dict[str, Any]]:
-    return [_scrub_value(dict(message), vault) for message in messages]
+    return [vault.scrub_message(dict(message)) for message in messages]
 
 
 def _normalize_tool_calls(raw: Any) -> list[dict[str, Any]] | None:

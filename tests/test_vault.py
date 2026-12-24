@@ -248,6 +248,55 @@ def test_restore_for_shell_and_http_never_de_tokenizes(tmp_path: Path) -> None:
     assert vault.restore_for_http("{}") == "{}"
 
 
+def test_scrub_message_keeps_tool_call_ids_and_scrubs_content_and_arguments() -> None:
+    vault = make_vault()
+    call_id = "call_" + "9f86d081884c7d659a2feaa0c55ad015"
+    assert make_vault().scrub(call_id).text != call_id
+
+    assistant = vault.scrub_message(
+        {
+            "role": "assistant",
+            "content": f"note {GHP}",
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": json.dumps(
+                            {"path": "audit.txt", "content": GHP}
+                        ),
+                    },
+                }
+            ],
+        }
+    )
+    call = assistant["tool_calls"][0]
+    assert call["id"] == call_id
+    assert GHP not in assistant["content"]
+    assert "[SEC_" in assistant["content"]
+    assert GHP not in call["function"]["arguments"]
+    assert "[SEC_" in call["function"]["arguments"]
+
+    tool_message = vault.scrub_message(
+        {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": "write_file",
+            "content": f"wrote {GHP}",
+        }
+    )
+    assert tool_message["tool_call_id"] == call_id
+    assert GHP not in tool_message["content"]
+    assert "[SEC_" in tool_message["content"]
+
+    payload = vault.scrub_tool_calls_json([call])
+    stored = json.loads(payload.text)
+    assert stored[0]["id"] == call_id
+    assert GHP not in stored[0]["function"]["arguments"]
+    assert "[SEC_" in stored[0]["function"]["arguments"]
+
+
 def test_scrub_returns_safe_placeholder_for_all_dummy_secrets() -> None:
     vault = make_vault()
     payload = json.dumps(

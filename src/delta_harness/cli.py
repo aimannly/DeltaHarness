@@ -716,11 +716,7 @@ class HarnessSession:
             included_in_window=1,
             token_estimate=token_estimate,
             tool_calls_json_scrubbed=tool_calls_json,
-            tool_call_id=(
-                self.vault.scrub(tool_call_id).text
-                if tool_call_id is not None
-                else None
-            ),
+            tool_call_id=tool_call_id,
             task_id=task_id if task_id is not None else self.task_id,
         )
         self.conn.commit()
@@ -1119,14 +1115,13 @@ class HarnessSession:
                         "function": {"name": name, "arguments": arguments_text},
                     }
                 )
-            calls_scrubbed = self.vault.scrub(
-                json.dumps(normalized_calls, ensure_ascii=False, sort_keys=True)
-            )
+            calls_scrubbed = self.vault.scrub_tool_calls_json(normalized_calls)
+            scrubbed_calls = json.loads(calls_scrubbed.text)
             self.messages.append(
                 {
                     "role": "assistant",
                     "content": content_scrubbed.text or None,
-                    "tool_calls": normalized_calls,
+                    "tool_calls": scrubbed_calls,
                 }
             )
             self._record(

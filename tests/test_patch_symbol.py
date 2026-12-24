@@ -18,6 +18,7 @@ from delta_harness.tools import ToolConfirmationDenied, ToolDenied, ToolError
 from delta_harness.tools.path_guard import PathGuard
 from delta_harness.tools.patch_symbol import patch_symbol
 from delta_harness.tools.read_zoom import read_zoom
+from delta_harness.tools.schemas import patch_symbol_schema
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -420,6 +421,211 @@ def test_patch_symbol_argument_errors(workspace: Path, guard: PathGuard) -> None
     with pytest.raises(ToolError) as no_braces:
         _patch(workspace, guard, "src/arrow.js", "f", "return x + 2;")
     assert no_braces.value.code == "invalid_arguments"
+
+
+def test_patch_symbol_schema_documents_whole_body_replacement() -> None:
+    schema = patch_symbol_schema()
+    description = schema["description"].lower()
+    param = schema["parameters"]["properties"]["new_code_or_diff"][
+        "description"
+    ].lower()
+    for text in (description, param):
+        assert "entire body" in text
+        assert "unified diff" in text
+        assert "replace_text" in text
+    assert "def/class" in param
+
+
+def test_patch_symbol_returns_removed_and_added_lines(
+    workspace: Path, guard: PathGuard
+) -> None:
+    py_target = workspace / "src" / "pricing.py"
+    py_target.write_text(
+        "def apply_tax(amount, rate):\n"
+        "    subtotal = amount * rate\n"
+        "    return subtotal\n",
+        encoding="utf-8",
+    )
+    py_result = _patch(
+        workspace,
+        guard,
+        "src/pricing.py",
+        "apply_tax",
+        "subtotal = amount * (1 + rate)\nreturn subtotal\n",
+    )
+    assert "patched src/pricing.py::apply_tax" in py_result
+    assert "-    subtotal = amount * rate" in py_result
+    assert "+    subtotal = amount * (1 + rate)" in py_result
+    assert "subtotal = amount * (1 + rate)" in py_target.read_text(encoding="utf-8")
+
+    js_target = workspace / "src" / "timer.js"
+    js_target.write_text(
+        "export function remainingMs(total, elapsed) {\n"
+        "  const left = total - elapsed;\n"
+        "  return left;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    js_result = _patch(
+        workspace,
+        guard,
+        "src/timer.js",
+        "remainingMs",
+        "const left = Math.max(0, total - elapsed);\nreturn left;\n",
+    )
+    assert "-  const left = total - elapsed;" in js_result
+    assert "+  const left = Math.max(0, total - elapsed);" in js_result
+
+
+def test_patch_symbol_rejects_body_only_dropping_control_flow(
+    workspace: Path, guard: PathGuard
+) -> None:
+    py_target = workspace / "src" / "ledger_rules.py"
+    py_original = (
+        "def compute_balance(entries):\n"
+        "    if not entries:\n"
+        '        raise ValueError("entries required")\n'
+        "    return sum(entries)\n"
+    )
+    py_target.write_text(py_original, encoding="utf-8")
+    with pytest.raises(ToolError) as excinfo:
+        _patch(
+            workspace,
+            guard,
+            "src/ledger_rules.py",
+            "compute_balance",
+            "entries = list(entries)\nprint(len(entries))\n",
+        )
+    assert excinfo.value.code == "invalid_patch"
+    message = str(excinfo.value).lower()
+    assert "diff" in message and "full declaration" in message
+    assert py_target.read_text(encoding="utf-8") == py_original
+
+    gen_target = workspace / "src" / "stream.py"
+    gen_original = (
+        "def emit_items(values):\n"
+        "    for value in values:\n"
+        "        yield value * 2\n"
+    )
+    gen_target.write_text(gen_original, encoding="utf-8")
+    with pytest.raises(ToolError) as gen_exc:
+        _patch(
+            workspace,
+            guard,
+            "src/stream.py",
+            "emit_items",
+            "items = list(values)\nprint(items)\n",
+        )
+    assert gen_exc.value.code == "invalid_patch"
+    assert "diff" in str(gen_exc.value).lower()
+    assert gen_target.read_text(encoding="utf-8") == gen_original
+
+    # A replacement that still has a return statement is accepted.
+    _patch(
+        workspace,
+        guard,
+        "src/ledger_rules.py",
+        "compute_balance",
+        "return sum(entries)\n",
+    )
+    assert "return sum(entries)" in py_target.read_text(encoding="utf-8")
+
+    ts_target = workspace / "src" / "scoring.ts"
+    ts_original = (
+        "export function score(item: number): number {\n"
+        "  if (item < 0) {\n"
+        '    throw new Error("negative");\n'
+        "  }\n"
+        "  return item * 10;\n"
+        "}\n"
+    )
+    ts_target.write_text(ts_original, encoding="utf-8")
+    with pytest.raises(ToolError) as ts_exc:
+        _patch(workspace, guard, "src/scoring.ts", "score", "console.log(item);\n")
+    assert ts_exc.value.code == "invalid_patch"
+    assert "diff" in str(ts_exc.value).lower()
+    assert "full declaration" in str(ts_exc.value).lower()
+    assert ts_target.read_text(encoding="utf-8") == ts_original
+
+    js_throw_target = workspace / "src" / "validate.js"
+    js_throw_original = (
+        "export function validateCount(count) {\n"
+        "  if (count < 0) {\n"
+        '    throw new RangeError("count");\n'
+        "  }\n"
+        "}\n"
+    )
+    js_throw_target.write_text(js_throw_original, encoding="utf-8")
+    with pytest.raises(ToolError) as throw_exc:
+        _patch(
+            workspace,
+            guard,
+            "src/validate.js",
+            "validateCount",
+            "console.log(count);\n",
+        )
+    assert throw_exc.value.code == "invalid_patch"
+    assert js_throw_target.read_text(encoding="utf-8") == js_throw_original
+
+    method_target = workspace / "src" / "queue.js"
+    method_original = (
+        "export class RingBuffer {\n"
+        "  peek() {\n"
+        "    return this.items[0];\n"
+        "  }\n"
+        "}\n"
+    )
+    method_target.write_text(method_original, encoding="utf-8")
+    with pytest.raises(ToolError) as method_exc:
+        _patch(
+            workspace,
+            guard,
+            "src/queue.js",
+            "RingBuffer.peek",
+            "this.items.shift();\n",
+        )
+    assert method_exc.value.code == "invalid_patch"
+    assert "full declaration" in str(method_exc.value).lower()
+    assert method_target.read_text(encoding="utf-8") == method_original
+
+
+def test_patch_symbol_keyword_scan_ignores_strings_and_comments(
+    workspace: Path, guard: PathGuard
+) -> None:
+    py_target = workspace / "src" / "banner.py"
+    py_target.write_text(
+        "def announce(text):\n"
+        '    label = "raise the return flag"\n'
+        "    # yield is only mentioned here\n"
+        "    print(label, text)\n",
+        encoding="utf-8",
+    )
+    _patch(
+        workspace,
+        guard,
+        "src/banner.py",
+        "announce",
+        "print(text.upper())\n",
+    )
+    assert "print(text.upper())" in py_target.read_text(encoding="utf-8")
+
+    js_target = workspace / "src" / "banner.js"
+    js_target.write_text(
+        "export function announce(label) {\n"
+        '  const note = "return later";\n'
+        "  // throw is only mentioned here\n"
+        "  console.log(note, label);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    _patch(
+        workspace,
+        guard,
+        "src/banner.js",
+        "announce",
+        "console.log(label.toUpperCase());\n",
+    )
+    assert "console.log(label.toUpperCase());" in js_target.read_text(encoding="utf-8")
 
 
 def test_patch_symbol_syncs_file_ledger_and_invalidates_visibility(

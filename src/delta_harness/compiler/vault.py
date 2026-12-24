@@ -8,15 +8,17 @@ Free text that leaves the process (HTTP, SQLite, artifacts) must be wrapped in
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from delta_harness.procenv import clean_env
 
@@ -372,6 +374,54 @@ class LocalTokenVault:
         origin_path: str | os.PathLike[str] | None = None,
     ) -> str:
         return self.scrub(text, origin_path=origin_path).text
+
+    def _scrub_any(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.scrub(value).text
+        if isinstance(value, list):
+            return [self._scrub_any(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self._scrub_any(item) for item in value)
+        if isinstance(value, Mapping):
+            return {key: self._scrub_any(item) for key, item in value.items()}
+        return value
+
+    def _scrub_tool_call(self, call: Any) -> Any:
+        if not isinstance(call, Mapping):
+            return self._scrub_any(call)
+        result: dict[str, Any] = {}
+        for key, value in call.items():
+            if key == "id":
+                # Tool-call IDs are protocol pairing handles, not secrets.
+                result[key] = value
+            else:
+                result[key] = self._scrub_any(value)
+        return result
+
+    def scrub_message(self, message: Mapping[str, Any]) -> dict[str, Any]:
+        """Scrub one chat message while preserving tool-call pairing IDs.
+
+        ``tool_calls[].id`` and ``tool_call_id`` are kept verbatim so assistant
+        calls and tool results stay paired across requests and transcript
+        reloads. Content, arguments and all other text fields are scrubbed.
+        """
+        result: dict[str, Any] = {}
+        for key, value in message.items():
+            if key == "tool_call_id":
+                result[key] = value
+            elif key == "tool_calls" and isinstance(value, list):
+                result[key] = [self._scrub_tool_call(item) for item in value]
+            else:
+                result[key] = self._scrub_any(value)
+        return result
+
+    def scrub_tool_calls_json(
+        self, tool_calls: Sequence[Mapping[str, Any]]
+    ) -> ScrubbedText:
+        """Serialize tool calls with scrubbed arguments and verbatim IDs."""
+        scrubbed_calls = [self._scrub_tool_call(call) for call in tool_calls]
+        payload = json.dumps(scrubbed_calls, ensure_ascii=False, sort_keys=True)
+        return ScrubbedText._trusted(payload)
 
     def _intern(self, secret: str, origin: str | None) -> str:
         placeholder = self._placeholders.get(secret)

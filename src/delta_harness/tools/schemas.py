@@ -141,7 +141,10 @@ def patch_symbol_schema() -> dict[str, Any]:
         "name": "patch_symbol",
         "description": (
             "Replace one targeted symbol using full declaration code, a "
-            "body-only snippet, or a unified diff. The resulting file is "
+            "body-only snippet, or a unified diff. A snippet without a "
+            "matching def/class/function header REPLACES the ENTIRE body of "
+            "the symbol; to change only part of a symbol, use a unified "
+            "diff or replace_text instead. The resulting file is "
             "syntax-validated before it is written."
         ),
         "parameters": {
@@ -155,8 +158,12 @@ def patch_symbol_schema() -> dict[str, Any]:
                 "new_code_or_diff": {
                     "type": "string",
                     "description": (
-                        "Replacement declaration/body snippet or unified diff "
-                        "for the targeted symbol."
+                        "Full replacement declaration, body-only snippet, or "
+                        "unified diff for the targeted symbol. A snippet "
+                        "without a matching def/class/function header "
+                        "REPLACES the ENTIRE body of the symbol (it is not a "
+                        "partial or line-level edit); to change only part of "
+                        "the symbol, use a unified diff or replace_text."
                     ),
                 },
             },

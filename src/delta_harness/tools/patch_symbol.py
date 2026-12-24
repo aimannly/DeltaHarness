@@ -9,10 +9,13 @@ invalidated visibility.
 
 from __future__ import annotations
 
+import difflib
+import io
 import os
 import re
 import sqlite3
 import textwrap
+import tokenize
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -68,6 +71,88 @@ _JS_METHOD_DECL_RE = re.compile(
 _HUNK_RE = re.compile(
     r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@"
 )
+
+_DIFF_SUMMARY_MAX_LINES = 24
+_CONTROL_FLOW_KEYWORDS = {
+    "python": frozenset({"return", "yield", "raise"}),
+    "javascript": frozenset({"return", "yield", "throw"}),
+}
+
+
+def _python_code_names(text: str) -> set[str]:
+    source = textwrap.dedent(text)
+    try:
+        return {
+            token.string
+            for token in tokenize.generate_tokens(io.StringIO(source).readline)
+            if token.type == tokenize.NAME
+        }
+    except (IndentationError, SyntaxError, tokenize.TokenError):
+        return set(re.findall(r"[A-Za-z_]\w*", source))
+
+
+def _js_code_names(text: str) -> set[str]:
+    from delta_harness.tools.ast_zoom import _mask_non_code
+
+    masked, _ = _mask_non_code(text)
+    return set(re.findall(r"[A-Za-z_$][\w$]*", masked))
+
+
+def _check_body_only_flow_drop(
+    symbol: Symbol,
+    old_body: str,
+    incoming_lines: list[str],
+    language: str,
+) -> None:
+    keywords = _CONTROL_FLOW_KEYWORDS.get(
+        language, _CONTROL_FLOW_KEYWORDS["javascript"]
+    )
+    if language == "python":
+        old_names = _python_code_names(old_body)
+        new_names = _python_code_names("\n".join(incoming_lines))
+    else:
+        old_names = _js_code_names(old_body)
+        new_names = _js_code_names("\n".join(incoming_lines))
+    dropped = sorted(old_names & keywords)
+    if dropped and not (new_names & keywords):
+        raise ToolError(
+            f"body-only patch for {symbol.qualname} would drop existing "
+            f"{', '.join(dropped)} statement(s); use a unified diff or "
+            "provide the full declaration (header + body) instead",
+            code="invalid_patch",
+        )
+
+
+def _diff_summary(before: str, after: str) -> list[str]:
+    old_lines = before.splitlines()
+    new_lines = after.splitlines()
+    matcher = difflib.SequenceMatcher(
+        None, old_lines, new_lines, autojunk=False
+    )
+    lines: list[str] = []
+    truncated = False
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        for line in old_lines[i1:i2]:
+            if len(lines) >= _DIFF_SUMMARY_MAX_LINES:
+                truncated = True
+                break
+            lines.append(f"-{line}")
+        if truncated:
+            break
+        for line in new_lines[j1:j2]:
+            if len(lines) >= _DIFF_SUMMARY_MAX_LINES:
+                truncated = True
+                break
+            lines.append(f"+{line}")
+        if truncated:
+            break
+    if truncated:
+        lines.append(
+            f"... diff truncated after {_DIFF_SUMMARY_MAX_LINES} lines"
+        )
+    return lines
 
 
 def _restore_or_error(
@@ -294,6 +379,14 @@ def _build_python_replacement(
     header_idx, colon_col = _python_header_end(lines, def_idx, end_idx)
     header_last = lines[header_idx]
     inline_body = header_last[colon_col + 1 :].strip()
+    old_body_lines: list[str] = []
+    inline_old = header_last[colon_col + 1 :]
+    if inline_old.strip():
+        old_body_lines.append(inline_old)
+    old_body_lines.extend(lines[header_idx + 1 : end_idx])
+    _check_body_only_flow_drop(
+        symbol, "\n".join(old_body_lines), incoming_lines, "python"
+    )
     header_lines = list(lines[def_idx : header_idx + 1])
     if inline_body:
         header_lines[-1] = header_last[: colon_col + 1]
@@ -362,6 +455,12 @@ def _build_js_replacement(
             "body-only patch requires a symbol with a braced body",
             code="invalid_arguments",
         )
+    _check_body_only_flow_drop(
+        symbol,
+        original_segment[open_pos + 1 : close_pos],
+        incoming_lines,
+        "javascript",
+    )
     body_indent = orig_indent + "    "
     for body_line in original_segment[open_pos + 1 : close_pos].splitlines():
         if body_line.strip():
@@ -544,6 +643,8 @@ def patch_symbol(
             in_active_context=False,
             vault=vault,
         )
+    summary_lines = [f"patched {path}::{symbol.qualname}"]
+    summary_lines.extend(_diff_summary(original, updated))
     return vault.scrub(
-        f"patched {path}::{symbol.qualname}", origin_path=target
+        "\n".join(summary_lines), origin_path=target
     ).text

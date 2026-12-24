@@ -897,6 +897,73 @@ def test_prompt_secret_scrubbed_before_http_and_not_in_usage_db(tmp_path: Path) 
     assert rows[0]["scenario"] == "C"
 
 
+def test_chat_preserves_tool_call_ids_and_scrubs_arguments_and_content(
+    tmp_path: Path,
+) -> None:
+    call_id = "call_" + "9f86d081884c7d659a2feaa0c55ad015"
+    sent_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_payloads.append(json.loads(request.content.decode("utf-8")))
+        return json_response(
+            {
+                "id": "chat-tool-ids",
+                "model": "kenari/muse-ember-1-1",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 3000, "completion_tokens": 5},
+            }
+        )
+
+    client, _ = make_client(tmp_path, handler)
+    assert client.vault.scrub(call_id).text != call_id
+    asyncio.run(
+        client.chat(
+            [
+                {
+                    "role": "assistant",
+                    "content": f"note {GHP}",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps(
+                                    {"path": "p.txt", "content": GHP}
+                                ),
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": "write_file",
+                    "content": f"stored {GHP}",
+                },
+            ],
+            request_id="req-tool-ids",
+        )
+    )
+    sent_messages = sent_payloads[0]["messages"]
+    assistant = sent_messages[0]
+    call = assistant["tool_calls"][0]
+    assert call["id"] == call_id
+    assert GHP not in assistant["content"]
+    assert "[SEC_" in assistant["content"]
+    assert GHP not in call["function"]["arguments"]
+    assert "[SEC_" in call["function"]["arguments"]
+    tool_message = sent_messages[1]
+    assert tool_message["tool_call_id"] == call_id
+    assert GHP not in tool_message["content"]
+    assert "[SEC_" in tool_message["content"]
+
+
 def test_prompt_and_cost_never_store_idr_amount(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return json_response(

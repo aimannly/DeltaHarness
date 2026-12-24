@@ -1026,6 +1026,61 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
     assert "Meter Token" in stream.getvalue()
 
 
+def test_cli_preserves_tool_call_ids_and_scrubs_arguments_and_content(
+    tmp_path: Path,
+) -> None:
+    call_id = "call_" + "9f86d081884c7d659a2feaa0c55ad015"
+    responses = [
+        make_result(
+            tool_calls=[
+                make_tool_call(
+                    call_id,
+                    "write_file",
+                    {"path": "records/audit.log", "content": f"entry {GHP}\n"},
+                )
+            ]
+        ),
+        make_result("done"),
+    ]
+    fake = FakeClient(responses)
+    session, _, _ = make_session(tmp_path, fake)
+    assert session.process_message("write audit entry") == "done"
+
+    final_messages = fake.calls[-1]["messages"]
+    assistant_messages = [
+        message
+        for message in final_messages
+        if message.get("role") == "assistant" and message.get("tool_calls")
+    ]
+    assert len(assistant_messages) == 1
+    call = assistant_messages[0]["tool_calls"][0]
+    assert call["id"] == call_id
+    assert GHP not in call["function"]["arguments"]
+    assert "[SEC_" in call["function"]["arguments"]
+    tool_messages = [
+        message for message in final_messages if message.get("role") == "tool"
+    ]
+    assert [message["tool_call_id"] for message in tool_messages] == [call_id]
+    assert GHP not in json.dumps(tool_messages, ensure_ascii=False)
+
+    rows = transcript_rows(tmp_path / "ledger.db", "S-test")
+    assistant_rows = [
+        row
+        for row in rows
+        if row["role"] == "assistant" and row["tool_calls_json_scrubbed"]
+    ]
+    assert len(assistant_rows) == 1
+    stored_calls = json.loads(assistant_rows[0]["tool_calls_json_scrubbed"])
+    assert stored_calls[0]["id"] == call_id
+    assert GHP not in assistant_rows[0]["tool_calls_json_scrubbed"]
+    assert "[SEC_" in assistant_rows[0]["tool_calls_json_scrubbed"]
+    tool_rows = [row for row in rows if row["role"] == "tool"]
+    assert [row["tool_call_id"] for row in tool_rows] == [call_id]
+    assert tool_rows[0]["content_scrubbed"]
+    assert GHP not in json.dumps([dict(row) for row in rows], ensure_ascii=False)
+    session.close()
+
+
 def test_shell_loop_guard_ignores_receipt_id_in_signature(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
