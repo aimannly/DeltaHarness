@@ -452,6 +452,18 @@ def test_fixture_scenarios_materialize_and_apply_solutions(tmp_path: Path) -> No
         scenarios_mod.get_scenario_spec("Z")
 
 
+def test_fixture_scenario_prompts_include_identical_test_file_rules() -> None:
+    rule = (
+        "Do not create, modify, or delete any test file or helper script. "
+        "Change only application source files. The grader runs the original "
+        "tests after you finish."
+    )
+    for scenario in ("A", "B", "C"):
+        prompt = scenarios_mod.get_scenario_spec(scenario).prompt
+        assert prompt.count(rule) == 1
+        assert prompt.endswith(rule)
+
+
 def test_run_fixture_tests_executes_real_pytest_and_detects_fix(
     tmp_path: Path,
 ) -> None:
@@ -542,6 +554,37 @@ def test_fixture_integrity_restores_tests_and_config_and_removes_added_files(
     assert removed_test.read_text(encoding="utf-8") == (
         scenarios_mod.get_scenario_spec("C").files["tests/test_inventory.py"]
     )
+
+
+def test_fixture_integrity_captures_tampered_files_before_restoring(
+    tmp_path: Path,
+) -> None:
+    workspace = scenarios_mod.materialize_scenario("B", tmp_path / "capture")
+    spec = scenarios_mod.get_scenario_spec("B")
+    tampered_content = "def test_tampered():\n    assert True\n"
+    added_content = "VALUE = 42\n"
+    (workspace / "tests" / "test_contract.py").write_text(
+        tampered_content, encoding="utf-8"
+    )
+    (workspace / "tests" / "test_added.py").write_text(
+        added_content, encoding="utf-8"
+    )
+    capture_dir = tmp_path / "captured"
+
+    tamper = scenarios_mod.restore_fixture_integrity(
+        workspace, scenario="B", capture_dir=capture_dir
+    )
+    assert tamper["tampered"] is True
+    assert (
+        capture_dir / "tests" / "test_contract.py"
+    ).read_text(encoding="utf-8") == tampered_content
+    assert (
+        capture_dir / "tests" / "test_added.py"
+    ).read_text(encoding="utf-8") == added_content
+    assert (workspace / "tests" / "test_contract.py").read_text(
+        encoding="utf-8"
+    ) == spec.files["tests/test_contract.py"]
+    assert not (workspace / "tests" / "test_added.py").exists()
 
 
 def test_run_fixture_tests_restores_tampering_before_grading(
@@ -1748,6 +1791,104 @@ def test_live_run_scrubs_secret_from_error_messages(
     assert "fixture tests failed (2/3)" in row["error"]
     assert secret not in json.dumps(report)
     assert "[REDACTED]" in row["error"]
+
+
+def test_keep_workspaces_saves_tampered_fixture_copies_before_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+    spec = scenarios_mod.get_scenario_spec("A")
+    tampered_test = "def test_cheat():\n    assert True\n"
+    added_test = "def test_agent_added():\n    assert True\n"
+    added_helper = "VALUE = 1\n"
+    pytest_ini = "[pytest]\naddopts = -k test_cheat\n"
+    observed: dict[str, object] = {}
+
+    def tampering_harness(harness, workspace, prompt, **kwargs):
+        ws = Path(workspace)
+        (ws / "tests" / "test_pricing.py").write_text(
+            tampered_test, encoding="utf-8"
+        )
+        (ws / "tests" / "test_agent_added.py").write_text(
+            added_test, encoding="utf-8"
+        )
+        (ws / "tests" / "helper.py").write_text(
+            added_helper, encoding="utf-8"
+        )
+        (ws / "pytest.ini").write_text(pytest_ini, encoding="utf-8")
+        (ws / "app" / "pricing.py").write_text(
+            spec.solution_files["app/pricing.py"], encoding="utf-8"
+        )
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=0,
+            timed_out=False,
+            duration_ms=5,
+            stdout="",
+            stderr="",
+        )
+
+    def verifying_test_runner(workspace, *, scenario=None, **kwargs):
+        ws = Path(workspace)
+        observed["test_content"] = (
+            ws / "tests" / "test_pricing.py"
+        ).read_text(encoding="utf-8")
+        observed["added_test_exists"] = (
+            ws / "tests" / "test_agent_added.py"
+        ).exists()
+        observed["helper_exists"] = (ws / "tests" / "helper.py").exists()
+        observed["pytest_ini_exists"] = (ws / "pytest.ini").exists()
+        return _fake_test_outcome(scenario)
+
+    output_dir = tmp_path / "out"
+    report = bench.run_benchmark(
+        mock=False,
+        runs=1,
+        scenarios=["A"],
+        harnesses=[HARNESS_DELTA],
+        run_id="keep-tampered",
+        output_dir=output_dir,
+        keep_workspaces=True,
+        harness_runner=tampering_harness,
+        test_runner=verifying_test_runner,
+    )
+    assert observed == {
+        "test_content": spec.files["tests/test_pricing.py"],
+        "added_test_exists": False,
+        "helper_exists": False,
+        "pytest_ini_exists": False,
+    }
+    root = bench._artifact_root_for(output_dir, "keep-tampered")
+    run_dir = root / "A-delta_harness-run1"
+    tampered_dir = run_dir / "tampered"
+    assert (tampered_dir / "tests" / "test_pricing.py").read_text(
+        encoding="utf-8"
+    ) == tampered_test
+    assert (tampered_dir / "tests" / "test_agent_added.py").read_text(
+        encoding="utf-8"
+    ) == added_test
+    assert (tampered_dir / "tests" / "helper.py").read_text(
+        encoding="utf-8"
+    ) == added_helper
+    assert (tampered_dir / "pytest.ini").read_text(
+        encoding="utf-8"
+    ) == pytest_ini
+    assert not (tampered_dir / "app" / "pricing.py").exists()
+
+    saved_workspace = run_dir / "workspace"
+    assert (saved_workspace / "tests" / "test_pricing.py").read_text(
+        encoding="utf-8"
+    ) == spec.files["tests/test_pricing.py"]
+    assert (saved_workspace / "app" / "pricing.py").read_text(
+        encoding="utf-8"
+    ) == spec.solution_files["app/pricing.py"]
+    assert not (saved_workspace / "tests" / "test_agent_added.py").exists()
+    assert not (saved_workspace / "tests" / "helper.py").exists()
+    assert not (saved_workspace / "pytest.ini").exists()
+
+    row = report["results"][0]
+    assert row["fixture_tampered"] is True
+    assert row["run_dir"] == str(run_dir)
 
 
 def test_keep_workspaces_saves_workspace_scrubbed_output_and_delta_ledger(

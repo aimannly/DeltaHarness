@@ -346,6 +346,10 @@ def test_export_report_writes_json_and_csv(tmp_path: Path) -> None:
 def test_main_mock_cli_exports_files_and_prints_table(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    default_results = ROOT / "benchmarks" / "results"
+    existing_results = (
+        set(default_results.rglob("*")) if default_results.exists() else set()
+    )
     code = bench.main(
         [
             "--mock",
@@ -373,7 +377,10 @@ def test_main_mock_cli_exports_files_and_prints_table(
     loaded = json.loads(json_path.read_text(encoding="utf-8"))
     assert loaded["run_id"] == "cli-run"
     assert len(loaded["results"]) == 3
-    assert not (ROOT / "benchmarks" / "results").exists()
+    after_results = (
+        set(default_results.rglob("*")) if default_results.exists() else set()
+    )
+    assert after_results == existing_results
 
 
 def test_main_mock_cli_supports_scenario_variant_and_planner(

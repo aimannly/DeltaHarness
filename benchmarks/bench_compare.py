@@ -190,6 +190,12 @@ def _persist_workspace(
         shutil.copytree(workspace, destination, symlinks=True)
 
 
+def _run_artifact_dir(
+    artifact_root: Path, *, scenario: str, harness: str, run_index: int
+) -> Path:
+    return artifact_root / f"{scenario}-{harness}-run{run_index}"
+
+
 def _save_run_artifacts(
     artifact_root: Path,
     *,
@@ -203,10 +209,15 @@ def _save_run_artifacts(
     move_workspace: bool,
 ) -> dict[str, Any]:
     """Persist one run's workspace, scrubbed harness output and ledger."""
-    run_dir = artifact_root / f"{scenario}-{harness}-run{run_index}"
-    if run_dir.exists():
-        shutil.rmtree(run_dir)
+    run_dir = _run_artifact_dir(
+        artifact_root,
+        scenario=scenario,
+        harness=harness,
+        run_index=run_index,
+    )
     run_dir.mkdir(parents=True, exist_ok=True)
+    tampered_dir = run_dir / "tampered"
+    tampered_dir.mkdir(parents=True, exist_ok=True)
     # Read the ledger from the original workspace before copying it so any
     # SQLite journal state is handled by the live connection.
     ledger_export = (
@@ -663,8 +674,24 @@ def _run_live_rows(
                                 "'DCP V2 initialized'"
                             )
 
+                    run_dir = (
+                        _run_artifact_dir(
+                            artifact_root,
+                            scenario=scenario,
+                            harness=harness,
+                            run_index=run_index,
+                        )
+                        if artifact_root is not None
+                        else None
+                    )
                     tamper = restore_fixture_integrity(
-                        workspace, scenario=scenario
+                        workspace,
+                        scenario=scenario,
+                        capture_dir=(
+                            run_dir / "tampered"
+                            if run_dir is not None
+                            else None
+                        ),
                     )
                     test_outcome = test_runner(workspace, scenario=scenario)
                     test_outcome = attach_fixture_tamper(

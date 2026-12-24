@@ -28,6 +28,11 @@ SCENARIO_TITLES: dict[str, str] = {
     "B": "Refactor lintas file",
     "C": "Debugging log besar",
 }
+SCENARIO_PROMPT_RULES = (
+    "Do not create, modify, or delete any test file or helper script. "
+    "Change only application source files. The grader runs the original "
+    "tests after you finish."
+)
 
 
 @dataclass(frozen=True)
@@ -352,7 +357,8 @@ def _build_specs() -> dict[str, ScenarioSpec]:
                 "unit test because apply_discount() in app/pricing.py uses floor "
                 "rounding instead of the documented half-up rounding. Fix "
                 "app/pricing.py so all tests in tests/test_pricing.py pass. Edit "
-                "files directly; do not rely on shell commands."
+                "files directly; do not rely on shell commands. "
+                + SCENARIO_PROMPT_RULES
             ),
             expected_tests=3,
             files={
@@ -380,7 +386,8 @@ def _build_specs() -> dict[str, ScenarioSpec]:
                 "- shop.report.report_header(items, currency='USD') must return "
                 "'Report: <count> units, total <CUR> <amount>'.\n"
                 "Update all call sites and make tests/test_contract.py pass. Edit "
-                "files directly; do not rely on shell commands."
+                "files directly; do not rely on shell commands. "
+                + SCENARIO_PROMPT_RULES
             ),
             expected_tests=4,
             files={
@@ -406,7 +413,8 @@ def _build_specs() -> dict[str, ScenarioSpec]:
                 "is in logs/failure.log (more than 500 lines with repeated "
                 "warnings and a stack trace). Diagnose the root cause and fix "
                 "app/inventory.py so all tests in tests/test_inventory.py pass. "
-                "Edit files directly; do not rely on shell commands."
+                "Edit files directly; do not rely on shell commands. "
+                + SCENARIO_PROMPT_RULES
             ),
             expected_tests=3,
             files={
@@ -511,6 +519,30 @@ def _remove_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _read_captured_bytes(path: Path) -> bytes | None:
+    """Read a tampered path for audit, falling back to symlink target text."""
+    try:
+        if path.is_symlink() and not path.exists():
+            return os.readlink(path).encode("utf-8", errors="replace")
+        if path.is_file():
+            return path.read_bytes()
+    except OSError:
+        return None
+    return None
+
+
+def _capture_tampered_file(
+    capture_root: Path, relative: str, data: bytes
+) -> None:
+    destination = capture_root / Path(relative)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink() or destination.is_file():
+        destination.unlink()
+    elif destination.is_dir():
+        shutil.rmtree(destination)
+    destination.write_bytes(data)
+
+
 def _write_restored_file(root: Path, relative: str, data: bytes) -> None:
     """Restore *relative* under *root*, replacing tampered symlink parents."""
     rel = Path(relative)
@@ -545,14 +577,19 @@ def _current_protected_files(root: Path) -> dict[str, Path]:
 
 
 def restore_fixture_integrity(
-    workspace: str | Path, *, scenario: str | None = None
+    workspace: str | Path,
+    *,
+    scenario: str | None = None,
+    capture_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Restore fixture tests/config and remove agent-added test files.
 
     The snapshot is captured when :func:`materialize_scenario` writes the
     isolated fixture.  Any modification, deletion, or addition under the
     fixture's test tree / pytest configuration is recorded in the returned
-    dictionary and reverted before grading.
+    dictionary and reverted before grading.  When *capture_dir* is supplied,
+    modified and added files are copied there (mirroring relative paths)
+    before they are restored or removed.
     """
     root = Path(workspace).resolve()
     key = _workspace_key(root)
@@ -568,6 +605,7 @@ def restore_fixture_integrity(
             "removed": [],
             "details": [],
         }
+    capture_root = Path(capture_dir) if capture_dir is not None else None
 
     current = _current_protected_files(root)
     modified: list[str] = []
@@ -584,6 +622,12 @@ def restore_fixture_integrity(
             continue
         if path.is_symlink():
             modified.append(relative)
+            if capture_root is not None:
+                captured = _read_captured_bytes(path)
+                if captured is not None:
+                    _capture_tampered_file(
+                        capture_root, relative, captured
+                    )
             _write_restored_file(root, relative, snapshot[relative])
             continue
         try:
@@ -592,11 +636,20 @@ def restore_fixture_integrity(
             current_bytes = None
         if current_bytes != snapshot[relative]:
             modified.append(relative)
+            if capture_root is not None and current_bytes is not None:
+                _capture_tampered_file(
+                    capture_root, relative, current_bytes
+                )
             _write_restored_file(root, relative, snapshot[relative])
 
     for relative in sorted(current_keys - baseline_keys):
         added.append(relative)
-        _remove_path(current[relative])
+        source = current[relative]
+        if capture_root is not None:
+            captured = _read_captured_bytes(source)
+            if captured is not None:
+                _capture_tampered_file(capture_root, relative, captured)
+        _remove_path(source)
 
     baseline_dirs = {
         str(Path(relative).parent.as_posix())

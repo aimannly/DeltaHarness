@@ -155,6 +155,9 @@ dicatat pada baris laporan. Tanpa flag ini workspace sementara tetap dihapus.
 Sebelum grading pytest, file test dan konfigurasi pytest fixture dipulihkan ke
 versi asli dan file test tambahan dihapus; perubahan agent dicatat pada field
 `fixture_tampered`/`fixture_tamper_details` dan ringkasan `fixture_integrity`.
+Dengan `--keep-workspaces`, salinan file yang diubah/ditambah agent di area
+fixture disimpan ke `<run-dir>/tampered/` (path relatif dipertahankan) sebelum
+dipulihkan/dihapus agar bisa diaudit.
 
 Gate v0.1 hanya sah untuk matriks live lengkap 10×3×3 dengan semua baris
 mengeksekusi pytest asli. Kriteria: penurunan biaya input efektif `E` Skenario C
