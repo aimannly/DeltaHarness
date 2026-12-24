@@ -144,7 +144,17 @@ uv run python benchmarks/bench_compare.py --output-dir benchmarks/results
 OpenCode `2.6.4` dan DCP `3.2.2` di-provision sekali secara terisolasi lewat npm
 ke direktori toolchain (default `%TEMP%\delta_harness_bench_tools`, bisa diubah
 dengan `--tools-dir`); versi yang berbeda ditolak. Opsi lain: `--runs`,
-`--scenario`, `--harness`, `--timeout-sec`, `--config`, dan `--model`.
+`--scenario`, `--harness`, `--timeout-sec`, `--config`, `--model`, `--output-dir`,
+dan `--keep-workspaces`.
+
+Dengan `--keep-workspaces`, setiap run menyimpan salinan workspace, stdout/stderr
+harness yang sudah discrub (`harness_stdout.txt`, `harness_stderr.txt`), dan
+`ledger_export.json` untuk DeltaHarness di
+`<output-dir>/<run-id>/runs/<scenario>-<harness>-run<N>/`; path artefak juga
+dicatat pada baris laporan. Tanpa flag ini workspace sementara tetap dihapus.
+Sebelum grading pytest, file test dan konfigurasi pytest fixture dipulihkan ke
+versi asli dan file test tambahan dihapus; perubahan agent dicatat pada field
+`fixture_tampered`/`fixture_tamper_details` dan ringkasan `fixture_integrity`.
 
 Gate v0.1 hanya sah untuk matriks live lengkap 10×3×3 dengan semua baris
 mengeksekusi pytest asli. Kriteria: penurunan biaya input efektif `E` Skenario C

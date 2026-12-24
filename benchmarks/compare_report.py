@@ -52,6 +52,8 @@ ROW_FIELDS: tuple[str, ...] = (
     "test_pass_rate",
     "task_passed",
     "task_pass_rate",
+    "fixture_tampered",
+    "fixture_tamper_details",
     "usage_status",
     "input_tokens",
     "cached_tokens",
@@ -63,6 +65,11 @@ ROW_FIELDS: tuple[str, ...] = (
     "effective_cost_ref_0.1",
     "effective_cost_ref_0.25",
     "cost_estimate_idr",
+    "run_dir",
+    "workspace_path",
+    "harness_stdout_path",
+    "harness_stderr_path",
+    "ledger_export_path",
     "error",
 )
 CSV_FIELDS = ROW_FIELDS
@@ -502,6 +509,21 @@ def build_report(
             int(row.get("dcp_prune_tokens_est") or 0) for row in dcp_rows
         ),
     }
+    tampered_rows = [
+        row for row in rows if bool(row.get("fixture_tampered"))
+    ]
+    report["fixture_integrity"] = {
+        "tampered_runs": len(tampered_rows),
+        "events": [
+            {
+                "scenario": row.get("scenario"),
+                "harness": row.get("harness"),
+                "run_index": row.get("run_index"),
+                "details": list(row.get("fixture_tamper_details") or []),
+            }
+            for row in tampered_rows
+        ],
+    }
     gate = evaluate_gate(report)
     report["gate"] = gate
     report["gate_valid"] = bool(gate["gate_valid"])
@@ -517,6 +539,14 @@ def _harness_spec(harness: str) -> dict[str, Any]:
     from compare_harnesses import harness_metadata
 
     return harness_metadata(harness)
+
+
+def _csv_value(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return "; ".join(str(item) for item in value)
+    if isinstance(value, Mapping):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return value
 
 
 def _csv_fieldnames(report: Mapping[str, Any]) -> list[str]:
@@ -565,7 +595,9 @@ def export_report(
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         for row in report.get("results") or []:
-            writer.writerow({key: row.get(key, "") for key in fieldnames})
+            writer.writerow(
+                {key: _csv_value(row.get(key, "")) for key in fieldnames}
+            )
     return resolved_json, resolved_csv
 
 
@@ -638,6 +670,12 @@ def format_table(report: Mapping[str, Any]) -> str:
     blockers = report.get("gate_blockers") or []
     if blockers:
         lines.append("gate_blockers: " + "; ".join(str(item) for item in blockers))
+    integrity = report.get("fixture_integrity", {}) or {}
+    if integrity.get("tampered_runs"):
+        lines.append(
+            "fixture_tampering: tampered_runs="
+            f"{integrity.get('tampered_runs')}"
+        )
     return "\n".join(lines)
 
 

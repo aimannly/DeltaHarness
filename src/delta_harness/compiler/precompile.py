@@ -51,6 +51,35 @@ _TIMESTAMP_PREFIX_RE = re.compile(
 )
 _PY_FRAME_RE = re.compile(r'^\s*File "([^"]+)", line (\d+)(?:, in (.+))?$')
 _JS_FRAME_RE = re.compile(r"^\s+at\s+(.+)$")
+_LOG_LEVEL_RE = re.compile(
+    r"^(?:\[(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)\]"
+    r"|(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)"
+    r"[\s:|\-]*"
+)
+_LOG_LEVEL_TOKEN_RE = re.compile(
+    r"^(?:\[(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)\]"
+    r"|(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL|FATAL)\b)"
+)
+_PYTEST_ERROR_PREFIX_RE = re.compile(r"^E\s+")
+_EXCEPTION_CANDIDATE_RE = re.compile(
+    r"^(?P<name>(?:[A-Za-z_$]\w*\.)*[A-Za-z_$]\w*)"
+    r"(?:\s*\[[^\]]+\])?"
+    r"(?P<colon>:(?:\s.*)?)?$"
+)
+_EXCEPTION_SUFFIX_RE = re.compile(
+    r"(?:Error|Exception|Warning|Interrupt|Exit|Failure|Failed|Iteration)$"
+)
+_SPECIAL_EXCEPTION_RE = re.compile(
+    r"^(?:panic:|fatal(?:\s+error)?:|Exception in thread |Caused by:\s*|"
+    r"Uncaught\s+|thread '[^']*' panicked)"
+)
+_SINGLE_EXCEPTION_TOKEN_RE = re.compile(r"^(?:[A-Za-z_$]\w*\.)*[A-Za-z_$]\w*$")
+_TRACEBACK_HEADER = "Traceback (most recent call last):"
+_TRACEBACK_CHAIN_MARKERS = (
+    "During handling of the above exception",
+    "The above exception was",
+)
+_JS_STACK_HINT_RE = re.compile(r"(?m)^[ \t]+at\s+")
 _EXCEPTION_RE = re.compile(
     r"^(?:[A-Za-z_][\w.]*)?(?:Error|Exception|Warning|Interrupt|Exit|Failure|Failed)"
     r"(?::|\b)"
@@ -195,52 +224,275 @@ def _split_timestamp_prefix(line: str) -> tuple[str | None, str]:
     return timestamp, line[match.end() :].lstrip()
 
 
-def dedup_identical_lines(text: str) -> tuple[str, bool]:
-    """Collapse runs of identical consecutive lines into ``[xN identical lines]``.
+def _strip_log_level_prefix(text: str) -> str:
+    """Remove a leading log level token (``ERROR``, ``[WARN]``, ...)."""
+    match = _LOG_LEVEL_RE.match(text)
+    if match is None:
+        return text
+    rest = text[match.end() :].lstrip()
+    return rest if rest else text
 
-    Leading log timestamps are ignored when comparing lines, so a retry loop
-    with identical messages but different timestamps still collapses.  The
-    collapsed marker keeps the count plus the first and last timestamps.
+
+def _clean_line_content(line: str) -> str:
+    """Strip timestamp, pytest ``E`` marker and log level for detection."""
+    _, body = _split_timestamp_prefix(line)
+    return _strip_log_level_prefix(
+        _PYTEST_ERROR_PREFIX_RE.sub("", body.strip()).strip()
+    )
+
+
+def _line_indent_width(line: str) -> int:
+    """Return content indentation after timestamp/log-level prefixes.
+
+    A log level token and its single separator space are prefix syntax, not
+    indentation, so traceback frames logged on every line still report their
+    original indentation.
+    """
+    match = _TIMESTAMP_PREFIX_RE.match(line)
+    rest = line[match.end() :] if match is not None else line
+    if match is not None and rest.startswith((" ", "\t")):
+        rest = rest[1:]
+    leading = len(rest) - len(rest.lstrip(" \t"))
+    candidate = rest[leading:]
+    level_match = _LOG_LEVEL_TOKEN_RE.match(candidate)
+    if level_match is not None:
+        after = candidate[level_match.end() :]
+        if after[:1] in (":", "|", "-"):
+            after = after[1:]
+        whitespace = len(after) - len(after.lstrip(" \t"))
+        return leading + (max(0, whitespace - 1) if whitespace else 0)
+    return leading
+
+
+def _clean_exception_candidate(line: str) -> str | None:
+    """Return the cleaned exception text if *line* is an exception line.
+
+    Detection is generic: camel-case exception class names (including custom
+    names without an ``Error`` suffix when followed by ``: message``), dotted
+    module-qualified exceptions, pytest ``E   ...`` lines and common runtime
+    panic/exception headers are accepted.
+    """
+    body = _clean_line_content(line)
+    if not body:
+        return None
+    if _SPECIAL_EXCEPTION_RE.match(body):
+        return body
+    match = _EXCEPTION_CANDIDATE_RE.match(body)
+    if match is None:
+        return None
+    name = match.group("name")
+    colon = match.group("colon")
+    last = name.rsplit(".", 1)[-1]
+    if not any(ch.isupper() for ch in last) or not any(
+        ch.islower() for ch in last
+    ):
+        return None
+    if colon is None and not _EXCEPTION_SUFFIX_RE.search(last):
+        return None
+    return body
+
+
+def _clean_exception_text(line: str) -> str | None:
+    """Return a cleaned exception line, including single-token custom names."""
+    candidate = _clean_exception_candidate(line)
+    if candidate is not None:
+        return candidate
+    clean = _clean_line_content(line)
+    if _SINGLE_EXCEPTION_TOKEN_RE.match(clean):
+        last = clean.rsplit(".", 1)[-1]
+        if any(ch.isupper() for ch in last) and any(
+            ch.islower() for ch in last
+        ):
+            return clean
+    return None
+
+
+def _is_traceback_header(clean_line: str) -> bool:
+    return _TRACEBACK_HEADER in clean_line
+
+
+def _is_chain_marker(clean_line: str) -> bool:
+    return clean_line.startswith(_TRACEBACK_CHAIN_MARKERS)
+
+
+def _is_traceback_body_line(line: str, clean_line: str) -> bool:
+    if _line_indent_width(line) > 0:
+        return True
+    return clean_line.startswith(
+        ('File "', "File '", "at ", "...", "^", "~")
+    )
+
+
+def _traceback_regions(
+    lines: list[str],
+) -> list[tuple[int, int, int | None]]:
+    """Return ``(start, end, exception_index)`` for each Python traceback.
+
+    ``end`` is exclusive and ``exception_index`` points at the final exception
+    line (or ``None`` when the traceback was truncated).  Indented continuation
+    lines of the exception message are part of the region.
+    """
+    regions: list[tuple[int, int, int | None]] = []
+    total = len(lines)
+    index = 0
+    while index < total:
+        if _TRACEBACK_HEADER not in lines[index]:
+            index += 1
+            continue
+        clean = _clean_line_content(lines[index])
+        if not _is_traceback_header(clean):
+            index += 1
+            continue
+        start = index
+        exception_index: int | None = None
+        probe = index + 1
+        while probe < total:
+            raw = lines[probe]
+            clean = _clean_line_content(raw)
+            if not clean:
+                # A blank line before the exception means the traceback was
+                # truncated; do not swallow the next log line as its error.
+                break
+            if _is_chain_marker(clean):
+                break
+            if _is_traceback_header(clean):
+                # Leave the next traceback header for the outer scan.
+                break
+            if _is_traceback_body_line(raw, clean):
+                probe += 1
+                continue
+            exception_text = _clean_exception_text(raw)
+            if exception_text is None:
+                # Log lines (with/without timestamps), pytest summaries and
+                # other non-exception output end the traceback region.
+                break
+            exception_index = probe
+            probe += 1
+            # Absorb indented exception notes / multi-line message details.
+            while probe < total:
+                next_raw = lines[probe]
+                next_clean = _clean_line_content(next_raw)
+                if not next_clean or _is_chain_marker(next_clean):
+                    break
+                if _is_traceback_header(next_clean):
+                    break
+                if _is_traceback_body_line(next_raw, next_clean):
+                    probe += 1
+                    continue
+                break
+            break
+        regions.append((start, probe, exception_index))
+        index = max(probe, start + 1)
+    return regions
+
+
+def _traceback_line_indices(lines: list[str]) -> set[int]:
+    """Indices belonging to traceback blocks that must stay verbatim."""
+    masked: set[int] = set()
+    for start, end, _ in _traceback_regions(lines):
+        masked.update(range(start, end))
+    for index, line in enumerate(lines):
+        if any(marker in line for marker in _TRACEBACK_CHAIN_MARKERS):
+            if _is_chain_marker(_clean_line_content(line)):
+                masked.add(index)
+    # JS/Node stack traces without a Python traceback header: exception line
+    # followed by contiguous ``at ...`` frames.
+    js_frames = [
+        index
+        for index, line in enumerate(lines)
+        if _JS_FRAME_RE.match(line) is not None
+    ]
+    if js_frames:
+        index = 0
+        while index < len(js_frames):
+            block_start = js_frames[index]
+            block_end = block_start
+            while (
+                index + 1 < len(js_frames)
+                and js_frames[index + 1] == block_end + 1
+            ):
+                index += 1
+                block_end = js_frames[index]
+            candidate_index = block_start - 1
+            if (
+                candidate_index >= 0
+                and _clean_exception_candidate(lines[candidate_index])
+                is not None
+            ):
+                masked.add(candidate_index)
+                masked.update(range(block_start, block_end + 1))
+            index += 1
+    return masked
+
+
+def dedup_identical_lines(text: str) -> tuple[str, bool]:
+    """Collapse identical lines into ``[xN identical lines]`` markers.
+
+    Leading log timestamps are ignored when comparing timestamped lines, and
+    identical lines are grouped even when they are not consecutive (the total
+    count plus first/last timestamps are kept).  Traceback blocks are left
+    verbatim so stack traces keep every frame and line in order.
     """
     lines = text.split("\n")
+    masked: set[int] = set()
+    if _TRACEBACK_HEADER in text or _JS_STACK_HINT_RE.search(text):
+        masked = _traceback_line_indices(lines)
+
+    stats: dict[tuple[bool, str], dict[str, Any]] = {}
+    parsed: list[tuple[str | None, tuple[bool, str]] | None] = []
+    for index, line in enumerate(lines):
+        if index in masked or not line.strip():
+            parsed.append(None)
+            continue
+        timestamp, body = _split_timestamp_prefix(line)
+        key = (timestamp is not None, body if timestamp is not None else line)
+        entry = stats.get(key)
+        if entry is None:
+            stats[key] = {
+                "count": 1,
+                "first_ts": timestamp,
+                "last_ts": timestamp,
+            }
+        else:
+            entry["count"] += 1
+            if timestamp is not None:
+                entry["last_ts"] = timestamp
+                if entry["first_ts"] is None:
+                    entry["first_ts"] = timestamp
+        parsed.append((timestamp, key))
+
     output: list[str] = []
     changed = False
-    index = 0
-    while index < len(lines):
-        current = lines[index]
-        current_ts, current_body = _split_timestamp_prefix(current)
-        key = current_body if current_ts is not None else current
-        run = 1
-        last_ts = current_ts
-        while index + run < len(lines):
-            candidate = lines[index + run]
-            candidate_ts, candidate_body = _split_timestamp_prefix(candidate)
-            if (candidate_ts is None) != (current_ts is None):
-                break
-            candidate_key = (
-                candidate_body if candidate_ts is not None else candidate
-            )
-            if candidate_key != key:
-                break
-            if candidate_ts is not None:
-                last_ts = candidate_ts
-            run += 1
-        if run > 1 and current.strip():
-            if current_ts is not None:
+    seen: set[tuple[bool, str]] = set()
+    for index, line in enumerate(lines):
+        record = parsed[index]
+        if record is None:
+            if index in masked:
+                output.append(line)
+            elif output and not output[-1].strip():
+                # Collapse consecutive blank lines to a single blank line.
+                changed = True
+            else:
+                output.append(line)
+            continue
+        timestamp, key = record
+        if key in seen:
+            changed = True
+            continue
+        seen.add(key)
+        entry = stats[key]
+        count = int(entry["count"])
+        if count > 1:
+            if timestamp is not None:
                 output.append(
-                    f"{current} [x{run} identical lines] "
-                    f"(first_ts={current_ts}, last_ts={last_ts})"
+                    f"{line} [x{count} identical lines] "
+                    f"(first_ts={entry['first_ts']}, last_ts={entry['last_ts']})"
                 )
             else:
-                output.append(f"{current} [x{run} identical lines]")
-            changed = True
-        elif run > 1:
-            # Collapse repeated blank lines to a single blank line.
-            output.append(current)
+                output.append(f"{line} [x{count} identical lines]")
             changed = True
         else:
-            output.append(current)
-        index += run
+            output.append(line)
     return "\n".join(output), changed
 
 

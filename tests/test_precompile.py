@@ -152,6 +152,116 @@ def test_dedup_does_not_merge_timestamped_with_plain_lines() -> None:
     assert compiled == raw
 
 
+def test_dedup_merges_nonconsecutive_timestamped_lines_and_keeps_bounds() -> None:
+    raw = "\n".join(
+        [
+            "2026-03-14T08:15:01.250Z WARN queue lag threshold reached=42",
+            "2026-03-14T08:15:02.100Z INFO worker-7 acknowledged batch 91",
+            "2026-03-14T08:15:03.750Z WARN queue lag threshold reached=42",
+            "2026-03-14T08:15:04.900Z INFO lease renewed shard=west",
+            "2026-03-14T08:15:05.000Z WARN queue lag threshold reached=42",
+        ]
+    )
+    compiled, changed = dedup_identical_lines(raw)
+    assert changed is True
+    assert compiled.count("queue lag threshold reached=42") == 1
+    assert "[x3 identical lines]" in compiled
+    assert "first_ts=2026-03-14T08:15:01.250Z" in compiled
+    assert "last_ts=2026-03-14T08:15:05.000Z" in compiled
+    lines = compiled.split("\n")
+    assert len(lines) == 3
+    assert lines[0].startswith(
+        "2026-03-14T08:15:01.250Z WARN queue lag threshold reached=42"
+    )
+    assert lines[1] == (
+        "2026-03-14T08:15:02.100Z INFO worker-7 acknowledged batch 91"
+    )
+    assert lines[2] == "2026-03-14T08:15:04.900Z INFO lease renewed shard=west"
+
+
+def test_dedup_merges_nonconsecutive_plain_lines() -> None:
+    raw = "\n".join(
+        [
+            "cache warmup started",
+            "loading shard alpha",
+            "cache warmup started",
+            "loading shard beta",
+            "cache warmup started",
+        ]
+    )
+    compiled, changed = dedup_identical_lines(raw)
+    assert changed is True
+    lines = compiled.split("\n")
+    assert lines == [
+        "cache warmup started [x3 identical lines]",
+        "loading shard alpha",
+        "loading shard beta",
+    ]
+
+
+def test_dedup_keeps_traceback_verbatim_while_merging_outer_lines() -> None:
+    raw = "\n".join(
+        [
+            "2026-04-02 09:00:01,100 ERROR upstream call failed code=503",
+            "2026-04-02 09:00:01,200 INFO retrying upstream call",
+            "Traceback (most recent call last):",
+            '  File "/srv/payments/ledger.py", line 118, in settle',
+            "    post_entry(entry)",
+            '  File "/srv/payments/ledger.py", line 118, in settle',
+            "    post_entry(entry)",
+            "payments.LedgerConflict: duplicate entry 771",
+            "2026-04-02 09:00:02,400 ERROR upstream call failed code=503",
+            "2026-04-02 09:00:02,500 INFO retrying upstream call",
+            "2026-04-02 09:00:03,000 ERROR upstream call failed code=503",
+        ]
+    )
+    compiled, changed = dedup_identical_lines(raw)
+    assert changed is True
+    lines = compiled.split("\n")
+    assert len(lines) == 8
+    assert lines[0].startswith(
+        "2026-04-02 09:00:01,100 ERROR upstream call failed code=503"
+    )
+    assert "[x3 identical lines]" in lines[0]
+    assert "first_ts=2026-04-02 09:00:01,100" in lines[0]
+    assert "last_ts=2026-04-02 09:00:03,000" in lines[0]
+    assert lines[1] == (
+        "2026-04-02 09:00:01,200 INFO retrying upstream call "
+        "[x2 identical lines] "
+        "(first_ts=2026-04-02 09:00:01,200, last_ts=2026-04-02 09:00:02,500)"
+    )
+    assert lines[2] == "Traceback (most recent call last):"
+    assert lines[3] == '  File "/srv/payments/ledger.py", line 118, in settle'
+    assert lines[4] == "    post_entry(entry)"
+    assert lines[5] == '  File "/srv/payments/ledger.py", line 118, in settle'
+    assert lines[6] == "    post_entry(entry)"
+    assert lines[7] == "payments.LedgerConflict: duplicate entry 771"
+
+
+def test_dedup_preserves_timestamped_traceback_lines_verbatim() -> None:
+    prefix = "2026-06-07 01:02:03,100 ERROR "
+    raw = "\n".join(
+        [
+            "2026-06-07 01:02:03,000 WARN retry scheduled",
+            prefix + "Traceback (most recent call last):",
+            prefix + '  File "/opt/worker/runner.py", line 17, in execute',
+            prefix + "    dispatch(task)",
+            prefix + '  File "/opt/worker/runner.py", line 17, in execute',
+            prefix + "    dispatch(task)",
+            prefix + "worker.TaskAborted: lease expired",
+            "2026-06-07 01:02:04,000 WARN retry scheduled",
+        ]
+    )
+    compiled, changed = dedup_identical_lines(raw)
+    assert changed is True
+    lines = compiled.split("\n")
+    assert len(lines) == 7
+    assert "[x2 identical lines]" in lines[0]
+    assert sum("File \"/opt/worker/runner.py\"" in line for line in lines) == 2
+    assert sum("dispatch(task)" in line for line in lines) == 2
+    assert lines[-1] == prefix + "worker.TaskAborted: lease expired"
+
+
 def test_timestamped_log_reduction_and_latency_target() -> None:
     vault = make_vault()
     parts = [

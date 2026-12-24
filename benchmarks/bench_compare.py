@@ -21,7 +21,10 @@ reports are always marked `gate_valid=false` (mock is not a Gate).
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import shutil
+import sqlite3
 import sys
 import tempfile
 import uuid
@@ -40,6 +43,7 @@ for _path in (str(SRC), str(BENCH_DIR)):
 from delta_harness import __version__ as HARNESS_VERSION  # noqa: E402
 from delta_harness.compiler.vault import LocalTokenVault  # noqa: E402
 from delta_harness.config import load_config  # noqa: E402
+from delta_harness.ledger import db as ledger_db  # noqa: E402
 from delta_harness.router import API_KEY_ENV, api_key_issue  # noqa: E402
 import bench_ab as _bench_ab  # noqa: E402
 from compare_harnesses import (  # noqa: E402
@@ -78,8 +82,10 @@ from compare_scenarios import (  # noqa: E402
     ScenarioSpec,
     TestOutcome,
     apply_mock_solution,
+    attach_fixture_tamper,
     get_scenario_spec,
     materialize_scenario,
+    restore_fixture_integrity,
     run_fixture_tests,
 )
 
@@ -95,14 +101,162 @@ def _tail(text: str, limit: int = 300) -> str:
     return "..." + cleaned[-limit:]
 
 
-def _redact_secret_text(text: str, vault: LocalTokenVault | None = None) -> str:
+def _replace_env_secret(text: str) -> str:
     raw = str(text or "")
     key = os.environ.get(API_KEY_ENV)
     if key:
         stripped = key.strip()
         if stripped:
             raw = raw.replace(stripped, "[REDACTED]")
+    return raw
+
+
+def _redact_secret_text(text: str, vault: LocalTokenVault | None = None) -> str:
+    raw = _replace_env_secret(text)
     return scrub_text(raw, vault)
+
+
+def _artifact_root_for(
+    output_dir: str | Path | None, run_id: str
+) -> Path:
+    base = (
+        Path(output_dir)
+        if output_dir is not None
+        else ROOT / "benchmarks" / "results"
+    )
+    return base.resolve() / str(run_id) / "runs"
+
+
+def _prepare_artifact_root(
+    output_dir: str | Path | None, run_id: str
+) -> Path:
+    root = _artifact_root_for(output_dir, run_id)
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _write_artifact_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def _empty_ledger_export(reason: str) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "available": False,
+        "reason": reason,
+        "session_id": None,
+        "lane": None,
+        "sessions": [],
+        "turns": [],
+        "turns_by_lane": {},
+        "files": [],
+        "receipts": [],
+    }
+
+
+def _export_delta_ledger(workspace: Path) -> dict[str, Any]:
+    ledger_path = workspace / ".delta_harness" / "ledger.db"
+    if not ledger_path.is_file():
+        return _empty_ledger_export("ledger database not found")
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = ledger_db.connect(ledger_path)
+        export = ledger_db.export_audit(conn)
+        export["available"] = True
+        return export
+    except (OSError, sqlite3.Error) as exc:
+        return _empty_ledger_export(f"{type(exc).__name__}: {exc}")
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _persist_workspace(
+    workspace: Path, destination: Path, *, move: bool
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() or destination.is_symlink():
+        if destination.is_symlink() or destination.is_file():
+            destination.unlink()
+        else:
+            shutil.rmtree(destination)
+    if move:
+        shutil.move(str(workspace), str(destination))
+    else:
+        shutil.copytree(workspace, destination, symlinks=True)
+
+
+def _save_run_artifacts(
+    artifact_root: Path,
+    *,
+    run_id: str,
+    scenario: str,
+    harness: str,
+    run_index: int,
+    workspace: Path,
+    outcome: HarnessOutcome | None,
+    vault: LocalTokenVault,
+    move_workspace: bool,
+) -> dict[str, Any]:
+    """Persist one run's workspace, scrubbed harness output and ledger."""
+    run_dir = artifact_root / f"{scenario}-{harness}-run{run_index}"
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    # Read the ledger from the original workspace before copying it so any
+    # SQLite journal state is handled by the live connection.
+    ledger_export = (
+        _export_delta_ledger(workspace) if harness == HARNESS_DELTA else None
+    )
+    workspace_path = run_dir / "workspace"
+    _persist_workspace(workspace, workspace_path, move=move_workspace)
+
+    stdout_text = _redact_secret_text(
+        outcome.stdout if outcome is not None else "", vault
+    )
+    stderr_text = _redact_secret_text(
+        outcome.stderr if outcome is not None else "", vault
+    )
+    stdout_path = run_dir / "harness_stdout.txt"
+    stderr_path = run_dir / "harness_stderr.txt"
+    _write_artifact_text(stdout_path, stdout_text)
+    _write_artifact_text(stderr_path, stderr_text)
+
+    ledger_export_path: Path | None = None
+    if ledger_export is not None:
+        ledger_export_path = run_dir / "ledger_export.json"
+        payload = json.dumps(ledger_export, indent=2, ensure_ascii=False) + "\n"
+        # Ledger columns are scrubbed at write time; only redact an accidental
+        # raw API key here so content hashes in the audit export stay intact.
+        _write_artifact_text(ledger_export_path, _replace_env_secret(payload))
+
+    return {
+        "run_id": run_id,
+        "scenario": scenario,
+        "harness": harness,
+        "run_index": run_index,
+        "run_dir": str(run_dir),
+        "workspace_path": str(workspace_path),
+        "harness_stdout_path": str(stdout_path),
+        "harness_stderr_path": str(stderr_path),
+        "ledger_export_path": (
+            str(ledger_export_path) if ledger_export_path is not None else None
+        ),
+    }
+
+
+def _attach_artifact_paths(
+    row: dict[str, Any], artifact: Mapping[str, Any]
+) -> None:
+    row["run_dir"] = artifact.get("run_dir")
+    row["workspace_path"] = artifact["workspace_path"]
+    row["harness_stdout_path"] = artifact["harness_stdout_path"]
+    row["harness_stderr_path"] = artifact["harness_stderr_path"]
+    row["ledger_export_path"] = artifact["ledger_export_path"]
 
 
 def _normalize_scenarios(values: Sequence[str] | None) -> tuple[str, ...]:
@@ -191,6 +345,8 @@ def _base_row(
         "test_pass_rate": 0.0,
         "task_passed": False,
         "task_pass_rate": 0.0,
+        "fixture_tampered": False,
+        "fixture_tamper_details": [],
         "usage_status": "unknown",
         "input_tokens": None,
         "cached_tokens": None,
@@ -202,6 +358,11 @@ def _base_row(
         "effective_cost_ref_0.1": None,
         "effective_cost_ref_0.25": None,
         "cost_estimate_idr": None,
+        "run_dir": None,
+        "workspace_path": None,
+        "harness_stdout_path": None,
+        "harness_stderr_path": None,
+        "ledger_export_path": None,
         "error": None,
     }
 
@@ -234,6 +395,15 @@ def _apply_test_outcome(row: dict[str, Any], outcome: TestOutcome) -> None:
     passed = bool(getattr(outcome, "task_passed", False))
     row["task_passed"] = passed
     row["task_pass_rate"] = 1.0 if passed else 0.0
+    row["fixture_tampered"] = bool(
+        getattr(outcome, "fixture_tampered", False)
+    )
+    row["fixture_tamper_details"] = [
+        str(item)
+        for item in (
+            getattr(outcome, "fixture_tamper_details", ()) or ()
+        )
+    ]
 
 
 def _apply_dcp_evidence(row: dict[str, Any], evidence: Mapping[str, Any]) -> None:
@@ -305,18 +475,26 @@ def _run_mock_fixtures(
     *,
     test_runner: Callable[..., TestOutcome],
     vault: LocalTokenVault,
-) -> dict[str, TestOutcome]:
+    seed_root: Path | None = None,
+) -> tuple[dict[str, TestOutcome], dict[str, Path]]:
     outcomes: dict[str, TestOutcome] = {}
+    seeds: dict[str, Path] = {}
     with tempfile.TemporaryDirectory(prefix="delta-bench-mock-") as temp_dir:
         root = Path(temp_dir)
         for scenario in scenarios:
             workspace = materialize_scenario(scenario, root / scenario)
             apply_mock_solution(scenario, workspace)
+            tamper = restore_fixture_integrity(workspace, scenario=scenario)
             outcome = test_runner(workspace, scenario=scenario)
+            outcome = attach_fixture_tamper(outcome, tamper)
             outcomes[scenario] = outcome
+            if seed_root is not None:
+                destination = seed_root / scenario
+                _persist_workspace(workspace, destination, move=False)
+                seeds[scenario] = destination
             # Keep going on failed fixtures so the report records the honest
             # test result instead of aborting the whole smoke matrix.
-    return outcomes
+    return outcomes, seeds
 
 
 def _validate_live_preconditions() -> None:
@@ -424,6 +602,7 @@ def _run_live_rows(
     harness_runner: Callable[..., HarnessOutcome],
     test_runner: Callable[..., TestOutcome],
     vault: LocalTokenVault,
+    artifact_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="delta-bench-live-") as temp_dir:
@@ -484,7 +663,13 @@ def _run_live_rows(
                                 "'DCP V2 initialized'"
                             )
 
+                    tamper = restore_fixture_integrity(
+                        workspace, scenario=scenario
+                    )
                     test_outcome = test_runner(workspace, scenario=scenario)
+                    test_outcome = attach_fixture_tamper(
+                        test_outcome, tamper
+                    )
                     _apply_test_outcome(row, test_outcome)
                     row["error"] = _compose_error(
                         outcome,
@@ -492,6 +677,19 @@ def _run_live_rows(
                         vault=vault,
                         extra_errors=extra_errors,
                     )
+                    if artifact_root is not None:
+                        artifact = _save_run_artifacts(
+                            artifact_root,
+                            run_id=run_id,
+                            scenario=scenario,
+                            harness=harness,
+                            run_index=run_index,
+                            workspace=workspace,
+                            outcome=outcome,
+                            vault=vault,
+                            move_workspace=False,
+                        )
+                        _attach_artifact_paths(row, artifact)
                     rows.append(row)
     return rows
 
@@ -610,6 +808,8 @@ def run_benchmark(
     tools_dir: str | Path | None = None,
     opencode_bin: str | Path | None = None,
     npm_bin: str | Path | None = None,
+    output_dir: str | Path | None = None,
+    keep_workspaces: bool = False,
     harness_runner: Callable[..., HarnessOutcome] | None = None,
     test_runner: Callable[..., TestOutcome] | None = None,
     toolchain_resolver: Callable[..., OpencodeToolchain] | None = None,
@@ -643,42 +843,67 @@ def run_benchmark(
     runner = harness_runner or run_harness
     resolved_test_runner = test_runner or run_fixture_tests
     mode = "mock" if mock else "live"
+    resolved_keep = bool(keep_workspaces)
     rows: list[dict[str, Any]] = []
     toolchain: OpencodeToolchain | None = None
+    artifact_root: Path | None = None
 
     if mock:
-        outcomes = _run_mock_fixtures(
-            resolved_scenarios, test_runner=resolved_test_runner, vault=vault
-        )
-        for scenario in resolved_scenarios:
-            outcome = outcomes[scenario]
-            for harness in resolved_harnesses:
-                for run_index in range(1, resolved_runs + 1):
-                    row = _base_row(
-                        run_id=resolved_run_id,
-                        harness=harness,
-                        scenario=scenario,
-                        run_index=run_index,
-                        mode="mock",
-                    )
-                    _apply_usage(
-                        row,
-                        _mock_usage(
-                            harness,
-                            scenario,
-                            run_index,
-                            config=config,
-                            model_id=resolved_model,
-                        ),
-                    )
-                    _apply_test_outcome(row, outcome)
-                    if not outcome.task_passed:
-                        row["error"] = _redact_secret_text(
-                            "mock reference fixture tests failed: "
-                            + _tail(outcome.output_tail, 300),
-                            vault,
+        if resolved_keep:
+            artifact_root = _prepare_artifact_root(
+                output_dir, resolved_run_id
+            )
+        with tempfile.TemporaryDirectory(
+            prefix="delta-bench-mock-seeds-"
+        ) as seed_dir:
+            outcomes, seeds = _run_mock_fixtures(
+                resolved_scenarios,
+                test_runner=resolved_test_runner,
+                vault=vault,
+                seed_root=Path(seed_dir) if artifact_root is not None else None,
+            )
+            for scenario in resolved_scenarios:
+                outcome = outcomes[scenario]
+                for harness in resolved_harnesses:
+                    for run_index in range(1, resolved_runs + 1):
+                        row = _base_row(
+                            run_id=resolved_run_id,
+                            harness=harness,
+                            scenario=scenario,
+                            run_index=run_index,
+                            mode="mock",
                         )
-                    rows.append(row)
+                        _apply_usage(
+                            row,
+                            _mock_usage(
+                                harness,
+                                scenario,
+                                run_index,
+                                config=config,
+                                model_id=resolved_model,
+                            ),
+                        )
+                        _apply_test_outcome(row, outcome)
+                        if not outcome.task_passed:
+                            row["error"] = _redact_secret_text(
+                                "mock reference fixture tests failed: "
+                                + _tail(outcome.output_tail, 300),
+                                vault,
+                            )
+                        if artifact_root is not None:
+                            artifact = _save_run_artifacts(
+                                artifact_root,
+                                run_id=resolved_run_id,
+                                scenario=scenario,
+                                harness=harness,
+                                run_index=run_index,
+                                workspace=seeds[scenario],
+                                outcome=None,
+                                vault=vault,
+                                move_workspace=False,
+                            )
+                            _attach_artifact_paths(row, artifact)
+                        rows.append(row)
     else:
         _validate_live_preconditions()
         toolchain, resolved_tools = _prepare_live_toolchain(
@@ -688,6 +913,10 @@ def run_benchmark(
             npm_bin=npm_bin,
             toolchain_resolver=toolchain_resolver,
         )
+        if resolved_keep:
+            artifact_root = _prepare_artifact_root(
+                output_dir, resolved_run_id
+            )
         rows = _run_live_rows(
             resolved_scenarios,
             resolved_harnesses,
@@ -701,6 +930,7 @@ def run_benchmark(
             harness_runner=runner,
             test_runner=resolved_test_runner,
             vault=vault,
+            artifact_root=artifact_root,
         )
 
     report = build_report(
@@ -727,6 +957,11 @@ def run_benchmark(
     report["gate_passed"] = bool(gate["gate_passed"])
     report["gate_status"] = gate["status"]
     report["gate_blockers"] = list(gate["blockers"])
+    report["artifacts"] = {
+        "keep_workspaces": resolved_keep,
+        "root": str(artifact_root) if artifact_root is not None else None,
+        "runs": len(rows) if artifact_root is not None else 0,
+    }
     return report
 
 
@@ -775,6 +1010,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory for JSON/CSV output (default: benchmarks/results).",
     )
+    parser.add_argument(
+        "--keep-workspaces",
+        action="store_true",
+        help=(
+            "Persist each run's workspace, scrubbed harness stdout/stderr and "
+            "DeltaHarness ledger export under <output-dir>/<run-id>/runs/."
+        ),
+    )
     parser.add_argument("--json-out", default=None, help="Explicit JSON output path.")
     parser.add_argument("--csv-out", default=None, help="Explicit CSV output path.")
     parser.add_argument(
@@ -814,6 +1057,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             tools_dir=args.tools_dir,
             opencode_bin=args.opencode_bin,
             npm_bin=args.npm_bin,
+            output_dir=args.output_dir,
+            keep_workspaces=bool(args.keep_workspaces),
         )
         json_path, csv_path = export_report(
             report,

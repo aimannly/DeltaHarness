@@ -136,6 +136,113 @@ def test_receipt_without_explicit_exit_code(ledger, vault) -> None:
     assert receipt.exit_code is None
 
 
+def test_receipt_top_error_uses_last_exception_line_of_chained_traceback(
+    ledger, vault
+) -> None:
+    prefix = "2026-07-08 09:10:11,000 ERROR "
+    raw_output = "\n".join(
+        [
+            prefix + "Traceback (most recent call last):",
+            prefix + '  File "/srv/billing/worker.py", line 44, in run',
+            prefix + "    settle(invoice)",
+            prefix + "worker.LedgerMismatch: debit total mismatch",
+            prefix
+            + "During handling of the above exception, another exception occurred:",
+            prefix + "Traceback (most recent call last):",
+            prefix + '  File "/srv/billing/worker.py", line 61, in settle',
+            prefix + '    raise RetryableFailure("queue closed")',
+            prefix + "worker.RetryableFailure: queue closed",
+            "2026-07-08 09:10:12,000 INFO shutdown requested",
+        ]
+    )
+    receipt = create_receipt(
+        ledger,
+        vault,
+        session_id="S-1",
+        tool_name="shell",
+        command_or_target="worker --queue billing",
+        raw_output=raw_output,
+        exit_code=1,
+    )
+    assert receipt.top_error == "worker.RetryableFailure: queue closed"
+    assert "top_err: worker.RetryableFailure: queue closed" in receipt.pointer
+    row = ledger.execute(
+        "SELECT top_error FROM action_receipts WHERE receipt_id = ?",
+        (receipt.receipt_id,),
+    ).fetchone()
+    assert row["top_error"] == "worker.RetryableFailure: queue closed"
+
+
+def test_receipt_top_error_custom_exception_and_multiline_message(
+    ledger, vault
+) -> None:
+    raw_output = "\n".join(
+        [
+            "Traceback (most recent call last):",
+            '  File "/opt/jobs/dispatch.py", line 73, in process',
+            "    raise QuotaExceeded(job_id)",
+            "jobs.errors.QuotaExceeded: quota exhausted for tenant 19",
+            "    retry_after=120s",
+            "2026-07-08 01:02:03,000 WARN follow-up job queued",
+        ]
+    )
+    receipt = create_receipt(
+        ledger,
+        vault,
+        session_id="S-1",
+        tool_name="shell",
+        command_or_target="python -m jobs dispatch",
+        raw_output=raw_output,
+        exit_code=1,
+    )
+    assert receipt.top_error == "jobs.errors.QuotaExceeded: quota exhausted for tenant 19"
+
+
+def test_receipt_top_error_ignores_unrelated_log_after_truncated_traceback(
+    ledger, vault
+) -> None:
+    raw_output = "\n".join(
+        [
+            "Traceback (most recent call last):",
+            '  File "/opt/jobs/dispatch.py", line 73, in process',
+            "    run_step()",
+            "2026-07-08 01:02:03,000 WARN retrying request later",
+        ]
+    )
+    receipt = create_receipt(
+        ledger,
+        vault,
+        session_id="S-1",
+        tool_name="shell",
+        command_or_target="python -m jobs dispatch",
+        raw_output=raw_output,
+        exit_code=1,
+    )
+    assert receipt.top_error is None
+
+
+def test_receipt_top_error_generic_runtime_fatal_header(ledger, vault) -> None:
+    raw_output = "\n".join(
+        [
+            "2026-07-08 01:02:03,000 ERROR fatal error: concurrent map writes",
+            "",
+            "goroutine 1 [running]:",
+            "main.main()",
+            "\t/srv/app/main.go:10 +0x1d",
+        ]
+    )
+    receipt = create_receipt(
+        ledger,
+        vault,
+        session_id="S-1",
+        tool_name="shell",
+        command_or_target="go run ./cmd/worker",
+        raw_output=raw_output,
+        exit_code=2,
+    )
+    assert receipt.top_error == "fatal error: concurrent map writes"
+
+
 def test_format_receipt_pointer_is_compact() -> None:
     pointer = format_receipt_pointer(
         "RCPT-07",

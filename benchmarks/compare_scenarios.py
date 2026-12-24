@@ -9,12 +9,14 @@ the project's own pytest collection never picks them up.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,8 @@ class TestOutcome:
     test_pass_rate: float
     duration_ms: int = 0
     output_tail: str = ""
+    fixture_tampered: bool = False
+    fixture_tamper_details: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +66,8 @@ class TestOutcome:
             "test_pass_rate": self.test_pass_rate,
             "duration_ms": self.duration_ms,
             "output_tail": self.output_tail,
+            "fixture_tampered": self.fixture_tampered,
+            "fixture_tamper_details": list(self.fixture_tamper_details),
         }
 
 
@@ -432,6 +438,222 @@ def _write_text(path: Path, content: str) -> None:
         handle.write(content)
 
 
+_PYTEST_CONFIG_NAMES = frozenset(
+    {
+        "pytest.ini",
+        ".pytest.ini",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "conftest.py",
+    }
+)
+_TEST_FILE_RE = re.compile(r"^(?:test_.+|.+_test)\.py$", re.IGNORECASE)
+_PROTECTED_SCAN_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".delta_harness",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        "node_modules",
+    }
+)
+_FIXTURE_SNAPSHOTS: dict[str, dict[str, bytes]] = {}
+
+
+def _workspace_key(root: Path) -> str:
+    return os.path.normcase(str(root.resolve()))
+
+
+def _is_protected_fixture_path(relative: Path) -> bool:
+    """Return whether *relative* is a fixture test or pytest config file."""
+    name = relative.name.lower()
+    if name in _PYTEST_CONFIG_NAMES:
+        return True
+    parts = [part.lower() for part in relative.parts]
+    if "tests" in parts[:-1]:
+        return True
+    return _TEST_FILE_RE.match(name) is not None
+
+
+def _snapshot_fixture_files(
+    root: Path, spec: ScenarioSpec
+) -> dict[str, bytes]:
+    snapshot: dict[str, bytes] = {}
+    for relative in spec.files:
+        rel = Path(relative)
+        if not _is_protected_fixture_path(rel):
+            continue
+        path = root / rel
+        if path.is_file():
+            snapshot[rel.as_posix()] = path.read_bytes()
+    return snapshot
+
+
+def _fallback_fixture_snapshot(scenario: str) -> dict[str, bytes]:
+    spec = get_scenario_spec(scenario)
+    snapshot: dict[str, bytes] = {}
+    for relative, content in spec.files.items():
+        rel = Path(relative)
+        if not _is_protected_fixture_path(rel):
+            continue
+        snapshot[rel.as_posix()] = content.encode("utf-8")
+    return snapshot
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _write_restored_file(root: Path, relative: str, data: bytes) -> None:
+    """Restore *relative* under *root*, replacing tampered symlink parents."""
+    rel = Path(relative)
+    current = root
+    for part in rel.parts[:-1]:
+        current = current / part
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            _remove_path(current)
+        if not current.exists():
+            current.mkdir()
+    target = root / rel
+    if target.is_symlink() or target.is_dir():
+        _remove_path(target)
+    target.write_bytes(data)
+
+
+def _current_protected_files(root: Path) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name.lower() not in _PROTECTED_SCAN_SKIP_DIRS
+        ]
+        base = Path(dirpath)
+        for filename in filenames:
+            full = base / filename
+            rel = full.relative_to(root)
+            if _is_protected_fixture_path(rel):
+                found[rel.as_posix()] = full
+    return found
+
+
+def restore_fixture_integrity(
+    workspace: str | Path, *, scenario: str | None = None
+) -> dict[str, Any]:
+    """Restore fixture tests/config and remove agent-added test files.
+
+    The snapshot is captured when :func:`materialize_scenario` writes the
+    isolated fixture.  Any modification, deletion, or addition under the
+    fixture's test tree / pytest configuration is recorded in the returned
+    dictionary and reverted before grading.
+    """
+    root = Path(workspace).resolve()
+    key = _workspace_key(root)
+    snapshot = _FIXTURE_SNAPSHOTS.get(key)
+    if snapshot is None and scenario:
+        snapshot = _fallback_fixture_snapshot(scenario)
+        _FIXTURE_SNAPSHOTS[key] = snapshot
+    if snapshot is None:
+        return {
+            "tampered": False,
+            "modified": [],
+            "added": [],
+            "removed": [],
+            "details": [],
+        }
+
+    current = _current_protected_files(root)
+    modified: list[str] = []
+    added: list[str] = []
+    removed: list[str] = []
+    baseline_keys = set(snapshot)
+    current_keys = set(current)
+
+    for relative in sorted(baseline_keys):
+        path = root / Path(relative)
+        if relative not in current_keys:
+            removed.append(relative)
+            _write_restored_file(root, relative, snapshot[relative])
+            continue
+        if path.is_symlink():
+            modified.append(relative)
+            _write_restored_file(root, relative, snapshot[relative])
+            continue
+        try:
+            current_bytes = path.read_bytes()
+        except OSError:
+            current_bytes = None
+        if current_bytes != snapshot[relative]:
+            modified.append(relative)
+            _write_restored_file(root, relative, snapshot[relative])
+
+    for relative in sorted(current_keys - baseline_keys):
+        added.append(relative)
+        _remove_path(current[relative])
+
+    baseline_dirs = {
+        str(Path(relative).parent.as_posix())
+        for relative in baseline_keys
+    }
+    for relative in sorted(added, reverse=True):
+        parent = (root / Path(relative)).parent
+        while parent != root and parent != root.parent:
+            rel_parent = parent.relative_to(root).as_posix()
+            if rel_parent in baseline_dirs or rel_parent == ".":
+                break
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+    details = (
+        [f"modified:{path}" for path in modified]
+        + [f"added:{path}" for path in added]
+        + [f"removed:{path}" for path in removed]
+    )
+    return {
+        "tampered": bool(details),
+        "modified": modified,
+        "added": added,
+        "removed": removed,
+        "details": details,
+    }
+
+
+def attach_fixture_tamper(
+    outcome: TestOutcome, tamper: Mapping[str, Any] | None
+) -> TestOutcome:
+    """Attach pre-grading restore evidence to a test outcome."""
+    existing = list(getattr(outcome, "fixture_tamper_details", ()) or ())
+    extra = [
+        str(item) for item in ((tamper or {}).get("details") or ()) if str(item)
+    ]
+    merged: list[str] = []
+    for item in [*existing, *extra]:
+        if item not in merged:
+            merged.append(item)
+    tampered = bool(
+        getattr(outcome, "fixture_tampered", False)
+        or (tamper or {}).get("tampered")
+        or merged
+    )
+    if not tampered and not merged:
+        return outcome
+    return replace(
+        outcome,
+        fixture_tampered=tampered,
+        fixture_tamper_details=tuple(merged),
+    )
+
+
 def materialize_scenario(scenario: str, destination: str | Path) -> Path:
     """Write an isolated copy of the scenario fixture repository."""
     spec = get_scenario_spec(scenario)
@@ -439,6 +661,7 @@ def materialize_scenario(scenario: str, destination: str | Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     for relative, content in spec.files.items():
         _write_text(root / relative, content)
+    _FIXTURE_SNAPSHOTS[_workspace_key(root)] = _snapshot_fixture_files(root, spec)
     return root
 
 
@@ -479,8 +702,16 @@ def run_fixture_tests(
     timeout_sec: float = 90.0,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> TestOutcome:
-    """Run the fixture repository's real pytest suite and parse its result."""
+    """Run the fixture repository's real pytest suite and parse its result.
+
+    Fixture test files and pytest configuration are restored to their
+    original fixture contents (and agent-added test files removed) before
+    pytest executes.  Any tampering is recorded on the returned outcome.
+    """
     root = Path(workspace)
+    tamper = restore_fixture_integrity(root, scenario=scenario)
+    tamper_details = tuple(str(item) for item in tamper["details"])
+    fixture_tampered = bool(tamper["tampered"])
     expected = SCENARIO_SPECS[scenario.upper()].expected_tests if scenario else 0
     command = [
         sys.executable,
@@ -522,6 +753,8 @@ def run_fixture_tests(
             test_pass_rate=0.0,
             duration_ms=duration,
             output_tail=f"pytest timed out after {timeout_sec}s",
+            fixture_tampered=fixture_tampered,
+            fixture_tamper_details=tamper_details,
         )
     except Exception as exc:  # pragma: no cover - defensive
         duration = int((time.perf_counter() - started) * 1000)
@@ -536,6 +769,8 @@ def run_fixture_tests(
             test_pass_rate=0.0,
             duration_ms=duration,
             output_tail=_tail(f"{type(exc).__name__}: {exc}"),
+            fixture_tampered=fixture_tampered,
+            fixture_tamper_details=tamper_details,
         )
     duration = int((time.perf_counter() - started) * 1000)
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -582,4 +817,6 @@ def run_fixture_tests(
         test_pass_rate=test_pass_rate,
         duration_ms=duration,
         output_tail=_tail(combined),
+        fixture_tampered=fixture_tampered,
+        fixture_tamper_details=tamper_details,
     )

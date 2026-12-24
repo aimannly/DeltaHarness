@@ -13,7 +13,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from delta_harness.compiler.precompile import precompile
+from delta_harness.compiler.precompile import (
+    _clean_exception_text,
+    _clean_line_content,
+    _traceback_regions,
+    precompile,
+)
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import load_config
 from delta_harness.ledger import db
@@ -80,12 +85,44 @@ def _single_line(value: str) -> str:
 
 
 def _extract_top_error(compiled_text: str) -> str | None:
-    for line in compiled_text.split("\n"):
-        stripped = line.strip()
+    """Return the last exception line of the traceback (or best fallback).
+
+    A traceback's final non-indented line after its frames is preferred even
+    for custom exception class names that do not end in ``Error``.  Chained
+    tracebacks therefore yield the final/root exception line.  When no
+    traceback is present, the last exception-shaped line (e.g. pytest's
+    ``E   AssertionError: ...``) is used, with a final fallback to the last
+    broad error-hint line.
+    """
+    lines = compiled_text.split("\n")
+    for _start, _end, exception_index in reversed(
+        _traceback_regions(lines)
+    ):
+        if exception_index is None:
+            continue
+        raw = lines[exception_index]
+        candidate = _clean_exception_text(raw)
+        if candidate:
+            return _single_line(candidate)[:200]
+
+    exception_candidates: list[str] = []
+    error_hints: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
         if not stripped:
             continue
+        candidate = _clean_exception_text(raw)
+        if candidate is not None:
+            exception_candidates.append(candidate)
         if _ERROR_HINT_RE.search(stripped):
-            return _single_line(stripped)[:200]
+            cleaned = _clean_line_content(raw) or stripped
+            if "Traceback (most recent call last)" in cleaned:
+                continue
+            error_hints.append(cleaned)
+    if exception_candidates:
+        return _single_line(exception_candidates[-1])[:200]
+    if error_hints:
+        return _single_line(error_hints[-1])[:200]
     return None
 
 

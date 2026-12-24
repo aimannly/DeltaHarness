@@ -201,6 +201,8 @@ def test_pinned_harness_catalog_and_cli_defaults() -> None:
     assert args.mock is False
     assert args.role == "executor"
     assert args.timeout_sec == bench.DEFAULT_TIMEOUT_SEC
+    assert args.keep_workspaces is False
+    assert bench.build_parser().parse_args(["--keep-workspaces"]).keep_workspaces is True
 
 
 def test_build_opencode_config_isolated_and_pinned() -> None:
@@ -474,6 +476,242 @@ def test_run_fixture_tests_executes_real_pytest_and_detects_fix(
     assert after.task_passed is True
     assert after.test_pass_rate == pytest.approx(1.0)
     assert "3 passed" in after.output_tail
+
+
+def test_fixture_integrity_restores_tests_and_config_and_removes_added_files(
+    tmp_path: Path,
+) -> None:
+    workspace = scenarios_mod.materialize_scenario("B", tmp_path / "integrity")
+    spec = scenarios_mod.get_scenario_spec("B")
+    test_path = workspace / "tests" / "test_contract.py"
+    original = test_path.read_bytes()
+    test_path.write_text(
+        "def test_tampered():\n    assert True\n", encoding="utf-8"
+    )
+    injected_test = workspace / "tests" / "test_extra.py"
+    injected_test.write_text(
+        "def test_extra():\n    assert True\n", encoding="utf-8"
+    )
+    helper = workspace / "tests" / "helpers.py"
+    helper.write_text("VALUE = 1\n", encoding="utf-8")
+    conftest = workspace / "conftest.py"
+    conftest.write_text(
+        "def pytest_collection_modifyitems(items):\n    items.clear()\n",
+        encoding="utf-8",
+    )
+    pytest_ini = workspace / "pytest.ini"
+    pytest_ini.write_text("[pytest]\naddopts = -k impossible\n", encoding="utf-8")
+    pycache = workspace / "tests" / "__pycache__"
+    pycache.mkdir()
+    cache_file = pycache / "test_contract.cpython-312.pyc"
+    cache_file.write_bytes(b"compiled-cache")
+
+    tamper = scenarios_mod.restore_fixture_integrity(workspace, scenario="B")
+    assert tamper["tampered"] is True
+    assert "tests/test_contract.py" in tamper["modified"]
+    assert {
+        "tests/test_extra.py",
+        "tests/helpers.py",
+        "conftest.py",
+        "pytest.ini",
+    } <= set(tamper["added"])
+    assert tamper["removed"] == []
+    assert "modified:tests/test_contract.py" in tamper["details"]
+    assert test_path.read_bytes() == original
+    assert (
+        test_path.read_text(encoding="utf-8")
+        == spec.files["tests/test_contract.py"]
+    )
+    for path in (injected_test, helper, conftest, pytest_ini):
+        assert not path.exists()
+    # Normal interpreter test caches are not fixture tampering.
+    assert cache_file.exists()
+    assert not any("__pycache__" in item for item in tamper["details"])
+
+    deleted_workspace = scenarios_mod.materialize_scenario(
+        "C", tmp_path / "deleted"
+    )
+    removed_test = deleted_workspace / "tests" / "test_inventory.py"
+    removed_test.unlink()
+    deletion = scenarios_mod.restore_fixture_integrity(
+        deleted_workspace, scenario="C"
+    )
+    assert deletion["tampered"] is True
+    assert deletion["removed"] == ["tests/test_inventory.py"]
+    assert "removed:tests/test_inventory.py" in deletion["details"]
+    assert removed_test.read_text(encoding="utf-8") == (
+        scenarios_mod.get_scenario_spec("C").files["tests/test_inventory.py"]
+    )
+
+
+def test_run_fixture_tests_restores_tampering_before_grading(
+    tmp_path: Path,
+) -> None:
+    workspace = scenarios_mod.materialize_scenario("A", tmp_path / "tampered")
+    tampered_test = workspace / "tests" / "test_pricing.py"
+    tampered_test.write_text(
+        "def test_always_passes():\n    assert True\n", encoding="utf-8"
+    )
+    extra_test = workspace / "test_extra.py"
+    extra_test.write_text(
+        "def test_extra():\n    assert True\n", encoding="utf-8"
+    )
+    outcome = scenarios_mod.run_fixture_tests(workspace, scenario="A")
+    assert outcome.executed is True
+    assert outcome.fixture_tampered is True
+    assert any(
+        "tests/test_pricing.py" in item
+        for item in outcome.fixture_tamper_details
+    )
+    assert any(
+        "test_extra.py" in item for item in outcome.fixture_tamper_details
+    )
+    assert outcome.tests_total == 3
+    assert outcome.tests_passed == 2
+    assert outcome.tests_failed == 1
+    assert outcome.task_passed is False
+    assert tampered_test.read_text(encoding="utf-8") == (
+        scenarios_mod.get_scenario_spec("A").files["tests/test_pricing.py"]
+    )
+    assert not extra_test.exists()
+
+
+def test_live_grading_restores_tampered_fixture_before_custom_test_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+    spec = scenarios_mod.get_scenario_spec("A")
+    observed: dict[str, object] = {}
+
+    def tampering_harness(harness, workspace, prompt, **kwargs):
+        ws = Path(workspace)
+        (ws / "tests" / "test_pricing.py").write_text(
+            "def test_cheat():\n    assert True\n", encoding="utf-8"
+        )
+        (ws / "pytest.ini").write_text(
+            "[pytest]\naddopts = -k test_cheat\n", encoding="utf-8"
+        )
+        (ws / "tests" / "test_agent_added.py").write_text(
+            "def test_added():\n    assert True\n", encoding="utf-8"
+        )
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=0,
+            timed_out=False,
+            duration_ms=5,
+            stdout="",
+            stderr="",
+        )
+
+    def verifying_test_runner(workspace, *, scenario=None, **kwargs):
+        ws = Path(workspace)
+        observed["test_content"] = (
+            ws / "tests" / "test_pricing.py"
+        ).read_text(encoding="utf-8")
+        observed["pytest_ini_exists"] = (ws / "pytest.ini").exists()
+        observed["extra_exists"] = (
+            ws / "tests" / "test_agent_added.py"
+        ).exists()
+        return _fake_test_outcome(scenario)
+
+    report = bench.run_benchmark(
+        mock=False,
+        runs=1,
+        scenarios=["A"],
+        harnesses=[HARNESS_DELTA],
+        run_id="live-tamper",
+        harness_runner=tampering_harness,
+        test_runner=verifying_test_runner,
+    )
+    assert observed == {
+        "test_content": spec.files["tests/test_pricing.py"],
+        "pytest_ini_exists": False,
+        "extra_exists": False,
+    }
+    row = report["results"][0]
+    assert row["fixture_tampered"] is True
+    details = row["fixture_tamper_details"]
+    assert "modified:tests/test_pricing.py" in details
+    assert "added:pytest.ini" in details
+    assert "added:tests/test_agent_added.py" in details
+    assert report["fixture_integrity"]["tampered_runs"] == 1
+    assert report["fixture_integrity"]["events"][0]["details"] == details
+
+
+def test_mock_report_records_fixture_tampering_fields_and_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+
+    def tampered_runner(workspace, *, scenario=None, **kwargs):
+        return scenarios_mod.TestOutcome(
+            executed=True,
+            returncode=0,
+            tests_total=3,
+            tests_passed=3,
+            tests_failed=0,
+            task_passed=True,
+            test_pass_rate=1.0,
+            duration_ms=2,
+            output_tail="3 passed",
+            fixture_tampered=True,
+            fixture_tamper_details=(
+                "modified:tests/test_pricing.py",
+                "added:test_extra.py",
+            ),
+        )
+
+    report = bench.run_benchmark(
+        mock=True,
+        runs=1,
+        scenarios=["A"],
+        run_id="tamper-report",
+        test_runner=tampered_runner,
+        harness_runner=lambda *a, **k: pytest.fail("mock must not run harness"),
+    )
+    assert len(report["results"]) == 3
+    for row in report["results"]:
+        assert row["fixture_tampered"] is True
+        assert row["fixture_tamper_details"] == [
+            "modified:tests/test_pricing.py",
+            "added:test_extra.py",
+        ]
+    integrity = report["fixture_integrity"]
+    assert integrity["tampered_runs"] == 3
+    assert len(integrity["events"]) == 3
+    assert integrity["events"][0] == {
+        "scenario": "A",
+        "harness": HARNESS_DELTA,
+        "run_index": 1,
+        "details": [
+            "modified:tests/test_pricing.py",
+            "added:test_extra.py",
+        ],
+    }
+    assert (
+        "fixture_tampering: tampered_runs=3"
+        in report_mod.format_table(report)
+    )
+
+    json_path, csv_path = report_mod.export_report(
+        report, output_dir=tmp_path / "out"
+    )
+    exported = json.loads(json_path.read_text(encoding="utf-8"))
+    assert exported["fixture_integrity"]["tampered_runs"] == 3
+    assert all(
+        row["fixture_tamper_details"]
+        == ["modified:tests/test_pricing.py", "added:test_extra.py"]
+        for row in exported["results"]
+    )
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        csv_rows = list(csv.DictReader(handle))
+    assert len(csv_rows) == 3
+    for csv_row in csv_rows:
+        assert csv_row["fixture_tampered"] == "True"
+        assert (
+            csv_row["fixture_tamper_details"]
+            == "modified:tests/test_pricing.py; added:test_extra.py"
+        )
 
 
 # --- Telemetry parsing and cost fields --------------------------------------
@@ -1096,6 +1334,11 @@ def test_mock_mode_runs_full_90_matrix_offline_and_is_never_gate(
     assert all(row["error"] is None for row in rows)
     assert all(row["dcp_plugin_loaded"] is None for row in rows)
     assert all(row["dcp_pruned"] is None for row in rows)
+    assert report["artifacts"] == {
+        "keep_workspaces": False,
+        "root": None,
+        "runs": 0,
+    }
     assert report["dcp_summary"] == {
         "runs": 30,
         "plugin_loaded_runs": 0,
@@ -1505,6 +1748,237 @@ def test_live_run_scrubs_secret_from_error_messages(
     assert "fixture tests failed (2/3)" in row["error"]
     assert secret not in json.dumps(report)
     assert "[REDACTED]" in row["error"]
+
+
+def test_keep_workspaces_saves_workspace_scrubbed_output_and_delta_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from delta_harness.ledger import db as ledger_db
+
+    secret = "keep-workspace-router-secret"
+    github_token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    monkeypatch.setenv(API_KEY_ENV, secret)
+    seen_workspaces: list[Path] = []
+
+    def fake_harness_runner(harness, workspace, prompt, **kwargs):
+        ws = Path(workspace)
+        seen_workspaces.append(ws)
+        if harness == HARNESS_DELTA:
+            _write_usage_db(ws / ".delta_harness" / "global_usage.db")
+            ledger_path = ws / ".delta_harness" / "ledger.db"
+            ledger_db.init_ledger_db(ledger_path)
+            conn = ledger_db.connect(ledger_path)
+            try:
+                ledger_db.insert_session(
+                    conn, session_id="S-keep", pinned_prefix_hash="prefix-hash"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            (ws / "agent_work.txt").write_text(
+                "changed app files\n", encoding="utf-8"
+            )
+            stdout = f"delta stdout key={secret} token={github_token}"
+            stderr = f"delta stderr key={secret} token={github_token}"
+        else:
+            stdout = (
+                json.dumps(
+                    {
+                        "type": "step_finish",
+                        "part": {
+                            "type": "step_finish",
+                            "tokens": {
+                                "input": 3000,
+                                "output": 50,
+                                "cache": {"read": 200, "write": 0},
+                            },
+                        },
+                    }
+                )
+                + f"\nopencode stdout key={secret} token={github_token}"
+            )
+            stderr = f"opencode stderr token={github_token}"
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=0,
+            timed_out=False,
+            duration_ms=15,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    def fake_toolchain_resolver(tools_dir, *, opencode_bin=None, npm_bin=None):
+        plugin_dir = (
+            Path(tools_dir) / "node_modules" / "@tarquinen" / "opencode-dcp"
+        )
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        return harnesses_mod.OpencodeToolchain(
+            binary=Path(tools_dir) / "opencode.exe",
+            version=OPENCODE_VERSION,
+            plugin_version=DCP_PLUGIN_VERSION,
+            plugin_dir=plugin_dir,
+        )
+
+    output_dir = tmp_path / "out"
+    report = bench.run_benchmark(
+        mock=False,
+        runs=1,
+        scenarios=["A"],
+        harnesses=[HARNESS_DELTA, HARNESS_OPENCODE_PLAIN],
+        run_id="keep-run",
+        timeout_sec=30.0,
+        tools_dir=tmp_path / "tools",
+        output_dir=output_dir,
+        keep_workspaces=True,
+        harness_runner=fake_harness_runner,
+        test_runner=lambda workspace, *, scenario=None, **kwargs: (
+            _fake_test_outcome(scenario)
+        ),
+        toolchain_resolver=fake_toolchain_resolver,
+    )
+    assert all(not workspace.exists() for workspace in seen_workspaces)
+    root = bench._artifact_root_for(output_dir, "keep-run")
+    assert report["artifacts"] == {
+        "keep_workspaces": True,
+        "root": str(root),
+        "runs": 2,
+    }
+    rows = {row["harness"]: row for row in report["results"]}
+    for row in rows.values():
+        for key in (
+            "run_dir",
+            "workspace_path",
+            "harness_stdout_path",
+            "harness_stderr_path",
+        ):
+            assert row[key], key
+            assert Path(row[key]).exists(), key
+        stdout_text = Path(row["harness_stdout_path"]).read_text(
+            encoding="utf-8"
+        )
+        stderr_text = Path(row["harness_stderr_path"]).read_text(
+            encoding="utf-8"
+        )
+        assert secret not in stdout_text
+        assert secret not in stderr_text
+        assert "[REDACTED]" in stdout_text
+        assert github_token not in stdout_text
+        assert github_token not in stderr_text
+        assert "[SEC_" in stdout_text
+        assert "[SEC_" in stderr_text
+
+    delta = rows[HARNESS_DELTA]
+    delta_workspace = Path(delta["workspace_path"])
+    assert (delta_workspace / "app" / "pricing.py").is_file()
+    assert (delta_workspace / "agent_work.txt").read_text(
+        encoding="utf-8"
+    ) == "changed app files\n"
+    assert (delta_workspace / ".delta_harness" / "ledger.db").is_file()
+    assert delta["ledger_export_path"] is not None
+    ledger_export_path = Path(delta["ledger_export_path"])
+    assert ledger_export_path.is_file()
+    export = json.loads(ledger_export_path.read_text(encoding="utf-8"))
+    assert export["available"] is True
+    assert export["schema_version"] == 1
+    assert [item["session_id"] for item in export["sessions"]] == ["S-keep"]
+    assert secret not in ledger_export_path.read_text(encoding="utf-8")
+
+    plain = rows[HARNESS_OPENCODE_PLAIN]
+    assert plain["ledger_export_path"] is None
+    assert not (Path(plain["run_dir"]) / "ledger_export.json").exists()
+    assert (Path(plain["workspace_path"]) / "app" / "pricing.py").is_file()
+
+
+def test_default_run_without_keep_workspaces_creates_no_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    output_dir = tmp_path / "out"
+    report = bench.run_benchmark(
+        mock=True,
+        runs=1,
+        scenarios=["A"],
+        run_id="no-keep",
+        output_dir=output_dir,
+        test_runner=lambda workspace, *, scenario=None, **kwargs: (
+            _fake_test_outcome(scenario)
+        ),
+        harness_runner=lambda *a, **k: pytest.fail("mock must not run harness"),
+    )
+    assert report["artifacts"] == {
+        "keep_workspaces": False,
+        "root": None,
+        "runs": 0,
+    }
+    assert all(row["workspace_path"] is None for row in report["results"])
+    assert all(row["ledger_export_path"] is None for row in report["results"])
+    assert not output_dir.exists()
+
+
+def test_main_mock_cli_keep_workspaces_persists_artifacts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    monkeypatch.setattr(
+        bench,
+        "run_fixture_tests",
+        lambda workspace, *, scenario=None, **kwargs: _fake_test_outcome(scenario),
+    )
+    output_dir = tmp_path / "out"
+    code = bench.main(
+        [
+            "--mock",
+            "--keep-workspaces",
+            "--runs",
+            "1",
+            "--scenario",
+            "A",
+            "--harness",
+            HARNESS_DELTA,
+            "--config",
+            str(CONFIG_PATH),
+            "--output-dir",
+            str(output_dir),
+            "--run-id",
+            "cli-keep",
+        ]
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "run_id=cli-keep mode=mock" in captured.out
+    root = bench._artifact_root_for(output_dir, "cli-keep")
+    run_dir = root / "A-delta_harness-run1"
+    workspace = run_dir / "workspace"
+    solution = scenarios_mod.get_scenario_spec("A").solution_files[
+        "app/pricing.py"
+    ]
+    assert (workspace / "app" / "pricing.py").read_text(
+        encoding="utf-8"
+    ) == solution
+    assert (run_dir / "harness_stdout.txt").read_text(encoding="utf-8") == ""
+    assert (run_dir / "harness_stderr.txt").read_text(encoding="utf-8") == ""
+    export = json.loads(
+        (run_dir / "ledger_export.json").read_text(encoding="utf-8")
+    )
+    assert export["available"] is False
+    assert "ledger" in export["reason"]
+    report = json.loads(
+        (output_dir / "compare_cli-keep.json").read_text(encoding="utf-8")
+    )
+    assert report["artifacts"] == {
+        "keep_workspaces": True,
+        "root": str(root),
+        "runs": 1,
+    }
+    row = report["results"][0]
+    assert row["run_dir"] == str(run_dir)
+    assert row["workspace_path"] == str(workspace)
+    assert row["harness_stdout_path"] == str(run_dir / "harness_stdout.txt")
+    assert row["harness_stderr_path"] == str(run_dir / "harness_stderr.txt")
+    assert row["ledger_export_path"] == str(run_dir / "ledger_export.json")
+    assert workspace.is_dir()
 
 
 def test_gate_valid_full_live_matrix_with_real_semantics() -> None:
