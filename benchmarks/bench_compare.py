@@ -90,7 +90,7 @@ from compare_scenarios import (  # noqa: E402
 )
 
 DEFAULT_RUNS = GATE_RUNS
-DEFAULT_TIMEOUT_SEC = 300.0
+DEFAULT_TIMEOUT_SEC = 600.0
 DEFAULT_TOOLS_DIRNAME = "delta_harness_bench_tools"
 
 
@@ -403,7 +403,11 @@ def _apply_test_outcome(row: dict[str, Any], outcome: TestOutcome) -> None:
     row["tests_passed"] = int(getattr(outcome, "tests_passed", 0) or 0)
     row["tests_failed"] = int(getattr(outcome, "tests_failed", 0) or 0)
     row["test_pass_rate"] = float(getattr(outcome, "test_pass_rate", 0.0) or 0.0)
-    passed = bool(getattr(outcome, "task_passed", False))
+    # A timed-out harness run is always a failed task for every harness, even
+    # if pytest happened to pass after partial edits.
+    passed = bool(getattr(outcome, "task_passed", False)) and not bool(
+        row.get("harness_timed_out")
+    )
     row["task_passed"] = passed
     row["task_pass_rate"] = 1.0 if passed else 0.0
     row["fixture_tampered"] = bool(
@@ -576,6 +580,8 @@ def _compose_error(
     errors: list[str] = []
     if outcome.error:
         errors.append(str(outcome.error))
+    elif outcome.timed_out:
+        errors.append("harness timed out")
     if not outcome.executed and not outcome.error:
         errors.append("harness did not execute")
     if outcome.executed and outcome.returncode not in (0, None):
@@ -1062,7 +1068,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout-sec",
         type=float,
         default=DEFAULT_TIMEOUT_SEC,
-        help="Per-harness run timeout in seconds (default: 300).",
+        help="Per-harness run timeout in seconds (default: 600).",
     )
     return parser
 

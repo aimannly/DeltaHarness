@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -192,6 +193,19 @@ def test_pinned_harness_catalog_and_cli_defaults() -> None:
         DCP_PLUGIN_SPEC
     )
     assert bench.DEFAULT_RUNS == 10
+    assert bench.DEFAULT_TIMEOUT_SEC == 600.0
+    assert (
+        inspect.signature(harnesses_mod.run_harness)
+        .parameters["timeout_sec"]
+        .default
+        == 600.0
+    )
+    assert (
+        inspect.signature(bench.run_benchmark)
+        .parameters["timeout_sec"]
+        .default
+        == 600.0
+    )
     assert report_mod.GATE_RUNS == 10
     assert report_mod.GATE_COST_REDUCTION_MIN == 0.30
     assert report_mod.GATE_FAILURE_SLACK == 1
@@ -200,6 +214,7 @@ def test_pinned_harness_catalog_and_cli_defaults() -> None:
     assert args.runs == 10
     assert args.mock is False
     assert args.role == "executor"
+    assert args.timeout_sec == 600.0
     assert args.timeout_sec == bench.DEFAULT_TIMEOUT_SEC
     assert args.keep_workspaces is False
     assert bench.build_parser().parse_args(["--keep-workspaces"]).keep_workspaces is True
@@ -1249,6 +1264,7 @@ def test_run_harness_opencode_plain_and_dcp_commands(
         assert "--auto" in cmd
         assert cmd[cmd.index("--model") + 1] == f"9router/{EXEC_MODEL}"
         assert cmd[-1] == "fix the bug"
+        assert item["timeout"] == 600.0
         env = item["env"]
         assert env[API_KEY_ENV] == secret
         assert env["NODE_PATH"].split(os.pathsep)[0] == str(
@@ -1320,6 +1336,114 @@ def test_run_harness_timeout_returns_structured_outcome(
     assert outcome.stdout == "partial out"
     assert outcome.stderr == "partial err"
     assert "timed out after 1.0s" in (outcome.error or "")
+
+
+def _fake_toolchain(tools_dir: Path) -> harnesses_mod.OpencodeToolchain:
+    plugin_dir = tools_dir / "node_modules" / "@tarquinen" / "opencode-dcp"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    return harnesses_mod.OpencodeToolchain(
+        binary=tools_dir / "opencode.exe",
+        version=OPENCODE_VERSION,
+        plugin_version=DCP_PLUGIN_VERSION,
+        plugin_dir=plugin_dir,
+    )
+
+
+def test_timed_out_runs_fail_task_for_all_harnesses_and_report_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+    seen_timeouts: dict[str, float] = {}
+
+    def timed_out_runner(harness, workspace, prompt, **kwargs):
+        seen_timeouts[harness] = float(kwargs["timeout_sec"])
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=None,
+            timed_out=True,
+            duration_ms=600000,
+            stdout="partial output",
+            stderr="partial error",
+        )
+
+    report = bench.run_benchmark(
+        mock=False,
+        runs=1,
+        scenarios=["A"],
+        harnesses=list(HARNESSES),
+        run_id="timeout-all-harnesses",
+        tools_dir=tmp_path / "tools",
+        harness_runner=timed_out_runner,
+        test_runner=lambda workspace, *, scenario=None, **kwargs: (
+            _fake_test_outcome(scenario)
+        ),
+        toolchain_resolver=lambda tools_dir, **kwargs: _fake_toolchain(
+            Path(tools_dir)
+        ),
+    )
+    assert seen_timeouts == {harness: 600.0 for harness in HARNESSES}
+    rows = report["results"]
+    assert len(rows) == len(HARNESSES)
+    for row in rows:
+        assert row["harness_timed_out"] is True
+        assert row["tests_executed"] is True
+        assert row["tests_passed"] == row["tests_total"]
+        assert row["task_passed"] is False
+        assert row["task_pass_rate"] == 0.0
+        assert "harness timed out" in (row["error"] or "")
+
+    aggregate = report["aggregate"]
+    assert aggregate["runs"] == 3
+    assert aggregate["harness_timed_out_runs"] == 3
+    assert aggregate["task_passed"] == 0
+    assert aggregate["task_failed"] == 3
+    assert aggregate["task_pass_rate"] == 0.0
+    expected_by_harness = {harness: 1 for harness in HARNESSES}
+    assert report["timeout_summary"] == {
+        "runs": 3,
+        "timed_out_runs": 3,
+        "by_harness": expected_by_harness,
+    }
+    for harness in HARNESSES:
+        stats = aggregate["by_harness"][harness]
+        assert stats["harness_timed_out_runs"] == 1
+        assert stats["task_passed"] == 0
+        cell = aggregate["by_cell"][f"{harness}:A"]
+        assert cell["harness_timed_out_runs"] == 1
+        assert cell["task_passed"] == 0
+    assert aggregate["by_scenario"]["A"]["harness_timed_out_runs"] == 3
+    table = report_mod.format_table(report)
+    assert "timeouts: timed_out_runs=3/3" in table
+    assert (
+        "by_harness=[delta_harness=1 opencode_plain=1 opencode_dcp=1]"
+        in table
+    )
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_report_normalizes_timed_out_rows_to_task_failed(
+    harness: str,
+) -> None:
+    config = _config()
+    rows = _full_rows(config, runs=1, scenarios=("A",))
+    timed_out = next(row for row in rows if row["harness"] == harness)
+    timed_out["harness_timed_out"] = True
+    timed_out["task_passed"] = True
+    timed_out["task_pass_rate"] = 1.0
+    report = _build_matrix_report(
+        config, rows, runs=1, scenarios=("A",)
+    )
+    row = next(
+        item for item in report["results"] if item["harness"] == harness
+    )
+    assert row["task_passed"] is False
+    assert row["task_pass_rate"] == 0.0
+    assert report["aggregate"]["harness_timed_out_runs"] == 1
+    stats = report["aggregate"]["by_harness"][harness]
+    assert stats["harness_timed_out_runs"] == 1
+    assert stats["task_passed"] == 0
+    assert report["timeout_summary"]["timed_out_runs"] == 1
+    assert report["timeout_summary"]["by_harness"][harness] == 1
 
 
 # --- Mock mode (offline, non-Gate) ------------------------------------------

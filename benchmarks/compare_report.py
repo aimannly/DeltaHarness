@@ -75,9 +75,17 @@ ROW_FIELDS: tuple[str, ...] = (
 CSV_FIELDS = ROW_FIELDS
 
 
+def _row_task_passed(row: Mapping[str, Any]) -> bool:
+    """Timed-out harness runs can never count as a passed task."""
+    return bool(row.get("task_passed")) and not bool(
+        row.get("harness_timed_out")
+    )
+
+
 def _stats(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     runs = len(rows)
-    passed = sum(1 for row in rows if bool(row.get("task_passed")))
+    passed = sum(1 for row in rows if _row_task_passed(row))
+    timed_out = sum(1 for row in rows if bool(row.get("harness_timed_out")))
     tests_total = sum(int(row.get("tests_total") or 0) for row in rows)
     tests_passed = sum(int(row.get("tests_passed") or 0) for row in rows)
     tests_failed = sum(int(row.get("tests_failed") or 0) for row in rows)
@@ -96,6 +104,7 @@ def _stats(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "task_passed": passed,
         "task_failed": runs - passed,
         "task_pass_rate": (passed / runs) if runs else 0.0,
+        "harness_timed_out_runs": timed_out,
         "tests_total": tests_total,
         "tests_passed": tests_passed,
         "tests_failed": tests_failed,
@@ -430,6 +439,14 @@ def evaluate_gate(report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _normalize_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = dict(row)
+    if bool(normalized.get("harness_timed_out")):
+        normalized["task_passed"] = False
+        normalized["task_pass_rate"] = 0.0
+    return normalized
+
+
 def build_report(
     *,
     run_id: str,
@@ -442,6 +459,7 @@ def build_report(
     model_id: str,
     extra_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    normalized_rows = [_normalize_row(row) for row in rows]
     spec = {
         "runs_per_cell": runs_per_cell,
         "runs_required_for_gate": GATE_RUNS,
@@ -470,9 +488,9 @@ def build_report(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "harness_version": HARNESS_VERSION,
         "spec": spec,
-        "results": [dict(row) for row in rows],
+        "results": normalized_rows,
         "aggregate": aggregate_results(
-            rows,
+            normalized_rows,
             expected_runs=spec["total_expected_runs"],
             scenarios=scenarios,
             harnesses=harnesses,
@@ -510,7 +528,7 @@ def build_report(
         ),
     }
     tampered_rows = [
-        row for row in rows if bool(row.get("fixture_tampered"))
+        row for row in normalized_rows if bool(row.get("fixture_tampered"))
     ]
     report["fixture_integrity"] = {
         "tampered_runs": len(tampered_rows),
@@ -523,6 +541,21 @@ def build_report(
             }
             for row in tampered_rows
         ],
+    }
+    timed_out_rows = [
+        row for row in normalized_rows if bool(row.get("harness_timed_out"))
+    ]
+    report["timeout_summary"] = {
+        "runs": len(normalized_rows),
+        "timed_out_runs": len(timed_out_rows),
+        "by_harness": {
+            harness: sum(
+                1
+                for row in timed_out_rows
+                if row.get("harness") == harness
+            )
+            for harness in harnesses
+        },
     }
     gate = evaluate_gate(report)
     report["gate"] = gate
@@ -676,6 +709,20 @@ def format_table(report: Mapping[str, Any]) -> str:
             "fixture_tampering: tampered_runs="
             f"{integrity.get('tampered_runs')}"
         )
+    timeouts = report.get("timeout_summary", {}) or {}
+    if timeouts.get("runs"):
+        by_harness = timeouts.get("by_harness", {}) or {}
+        breakdown = " ".join(
+            f"{harness}={int(by_harness.get(harness, 0) or 0)}"
+            for harness in spec.get("harnesses") or []
+        )
+        line = (
+            "timeouts: timed_out_runs="
+            f"{timeouts.get('timed_out_runs', 0)}/{timeouts.get('runs', 0)}"
+        )
+        if breakdown:
+            line += f" by_harness=[{breakdown}]"
+        lines.append(line)
     return "\n".join(lines)
 
 

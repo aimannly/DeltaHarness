@@ -145,7 +145,11 @@ OpenCode `2.6.4` dan DCP `3.2.2` di-provision sekali secara terisolasi lewat npm
 ke direktori toolchain (default `%TEMP%\delta_harness_bench_tools`, bisa diubah
 dengan `--tools-dir`); versi yang berbeda ditolak. Opsi lain: `--runs`,
 `--scenario`, `--harness`, `--timeout-sec`, `--config`, `--model`, `--output-dir`,
-dan `--keep-workspaces`.
+dan `--keep-workspaces`. Timeout per run harness default **600 detik** dan sama
+untuk ketiga harness. Run dengan `harness_timed_out=true` selalu dihitung
+`task_passed=false` meskipun pytest kebetulan lulus setelah perubahan parsial;
+jumlahnya dilaporkan di `timeout_summary`, agregat `harness_timed_out_runs`, dan
+baris `timeouts:` pada tabel.
 
 Dengan `--keep-workspaces`, setiap run menyimpan salinan workspace, stdout/stderr
 harness yang sudah discrub (`harness_stdout.txt`, `harness_stderr.txt`), dan

@@ -677,7 +677,7 @@ def run_harness(
     *,
     config: Mapping[str, Any],
     model_id: str,
-    timeout_sec: float = 300.0,
+    timeout_sec: float = 600.0,
     opencode_toolchain: OpencodeToolchain | None = None,
     tools_dir: str | Path | None = None,
 ) -> HarnessOutcome:
