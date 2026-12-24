@@ -20,7 +20,7 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 
-from delta_harness import __version__, usage as usage_mod
+from delta_harness import __version__, awareness, usage as usage_mod
 from delta_harness.compiler import jit_rules, repo_map
 from delta_harness.compiler.precompile import collect_precompile_metrics
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
@@ -685,6 +685,7 @@ class HarnessSession:
         self.task_id: str | None = None
         self._turn_counter = 0
         self.total_turns = 0
+        self._tool_categories: dict[str, str] = {}
         self._pending_tier0_saved_tokens_est = 0
         self._pending_rehydration_count = 0
         self._closed = False
@@ -782,6 +783,42 @@ class HarnessSession:
             text = f"Usage: {exc}"
         self.console.print(
             self.vault.scrub(text).text,
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+
+    # --- /context breakdown (FR-16) ---------------------------------------
+
+    def context_breakdown(self) -> awareness.ContextBreakdown:
+        """Estimate the next request's tokens per context section."""
+        capsule = epoch.assemble_capsule(
+            self.conn,
+            self.session_id,
+            self.lane,
+            self._current_epoch(),
+            self.vault,
+            self.system_prompt,
+            self.active_model_id,
+            self.toolset_digest,
+            self.binding.context_limit,
+            self.binding.output_limit,
+            safety_margin=self.safety_margin_tokens,
+        )
+        return awareness.build_context_breakdown(
+            capsule,
+            system_prompt=self.vault.scrub(self.system_prompt).text,
+            tool_schemas=self.tool_schemas,
+            tool_categories=self._tool_categories,
+            context_limit=self.binding.context_limit,
+        )
+
+    def render_context(self) -> str:
+        return self.context_breakdown().render()
+
+    def print_context(self) -> None:
+        self.console.print(
+            self.vault.scrub(self.render_context()).text,
             markup=False,
             highlight=False,
             soft_wrap=True,
@@ -885,6 +922,7 @@ class HarnessSession:
                 call_id = str(call["id"])
                 function = call["function"]
                 name = str(function.get("name") or "")
+                self._tool_categories[call_id] = awareness.classify_tool(name)
                 arguments_raw = function.get("arguments")
                 error: str | None = None
                 tool_succeeded = False
@@ -1589,6 +1627,9 @@ def run_session(
                 if not user_input.strip():
                     continue
                 command = user_input.strip()
+                if command.lower() == "/context":
+                    session.print_context()
+                    continue
                 if command.lower().startswith("/usage"):
                     parts = command.split()
                     usage_days = 1

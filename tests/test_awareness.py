@@ -1,0 +1,206 @@
+"""Tests for v0.4 token awareness: /context, pre-send estimate, budget
+warnings, cache-break alarm and end-of-task summary (FR-16..FR-20)."""
+
+from __future__ import annotations
+
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from rich.console import Console
+
+from delta_harness import awareness
+from delta_harness.cli import HarnessSession, run_session
+from delta_harness.config import load_config
+from delta_harness.ledger.capsule import Capsule, Layer
+from delta_harness.router import UsageMetrics
+
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+
+EXACT_USAGE = UsageMetrics(
+    input_tokens=1000,
+    cached_tokens=400,
+    cache_write_tokens=0,
+    output_tokens=100,
+    usage_status="exact",
+    t_miss=600,
+)
+
+
+class FakeClient:
+    """Minimal async client that replays a fixed sequence of responses."""
+
+    def __init__(self, responses: list[Any]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if not self._responses:
+            raise AssertionError("unexpected extra chat call")
+        item = self._responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+class NoChatClient:
+    async def chat(self, **kwargs: Any) -> Any:  # pragma: no cover - must not run
+        raise AssertionError("slash command must not call the LLM")
+
+
+def make_result(
+    content: str = "",
+    *,
+    tool_calls: list[dict[str, Any]] | None = None,
+    usage: UsageMetrics = EXACT_USAGE,
+) -> SimpleNamespace:
+    return SimpleNamespace(content=content, tool_calls=tool_calls, usage=usage)
+
+
+def make_console() -> tuple[Console, StringIO]:
+    stream = StringIO()
+    console = Console(
+        file=stream, width=220, force_terminal=False, color_system=None
+    )
+    return console, stream
+
+
+def make_session(
+    tmp_path: Path,
+    client: Any,
+    *,
+    config: dict[str, Any] | None = None,
+    console: Console | None = None,
+    **kwargs: Any,
+) -> tuple[HarnessSession, StringIO]:
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    if console is None:
+        console, stream = make_console()
+    else:
+        stream = console.file  # type: ignore[assignment]
+    assert isinstance(stream, StringIO)
+    session = HarnessSession(
+        config=config if config is not None else load_config(CONFIG_PATH),
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=client,
+        console=console,
+        interactive=kwargs.pop("interactive", True),
+        session_id=kwargs.pop("session_id", "S-awareness"),
+        ledger_path=kwargs.pop("ledger_path", tmp_path / "ledger.db"),
+        usage_db_path=kwargs.pop("usage_db_path", tmp_path / "global_usage.db"),
+        project_hash="test-project",
+        **kwargs,
+    )
+    return session, stream
+
+
+def make_layer_capsule() -> Capsule:
+    return Capsule(
+        pinned_prefix=Layer(
+            name="pinned_prefix",
+            messages=({"role": "system", "content": "system prompt"},),
+            token_estimate=100,
+        ),
+        frozen=Layer(
+            name="frozen",
+            messages=({"role": "system", "content": "[Repo Map L0]\nmap"},),
+            token_estimate=10,
+        ),
+        window=Layer(
+            name="window",
+            messages=(
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-file",
+                    "content": "file line\n" * 40,
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-log",
+                    "content": "log line\n" * 40,
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-other",
+                    "content": "x" * 400,
+                },
+                {"role": "user", "content": "hello"},
+            ),
+            token_estimate=500,
+        ),
+        total_tokens=610,
+        pinned_prefix_hash="hash",
+    )
+
+
+# --- FR-16: /context breakdown ----------------------------------------------
+
+
+def test_context_breakdown_has_five_estimated_sections(tmp_path: Path) -> None:
+    session, _ = make_session(tmp_path, NoChatClient())
+    try:
+        breakdown = session.context_breakdown()
+        names = [name for name, _tokens in breakdown.sections]
+        assert names == [
+            "System prompt",
+            "Skema tool",
+            "File",
+            "Log",
+            "Riwayat",
+        ]
+        assert breakdown.total == sum(tokens for _name, tokens in breakdown.sections)
+        assert breakdown.total > 0
+        rendered = breakdown.render()
+        assert "Rincian konteks" in rendered
+        assert "estimasi" in rendered
+        assert f"Total: {breakdown.total} token" in rendered
+        for name in names:
+            assert name in rendered
+    finally:
+        session.close()
+
+
+def test_context_breakdown_classifies_file_log_and_history() -> None:
+    capsule = make_layer_capsule()
+    breakdown = awareness.build_context_breakdown(
+        capsule,
+        system_prompt="system prompt",
+        tool_schemas=[{"type": "function", "function": {"name": "read_file"}}],
+        tool_categories={"call-file": "file", "call-log": "log"},
+    )
+    assert breakdown.total == capsule.total_tokens
+    assert breakdown.tokens("File") > 0
+    assert breakdown.tokens("Log") > 0
+    assert breakdown.tokens("Riwayat") > 0
+    assert breakdown.tokens("System prompt") > 0
+    assert breakdown.tokens("Skema tool") > 0
+    assert sum(tokens for _name, tokens in breakdown.sections) == capsule.total_tokens
+
+
+def test_context_slash_command_prints_breakdown_without_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = iter(["/context", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    console, stream = make_console()
+    code, output = run_session(
+        config_path=CONFIG_PATH,
+        workspace=tmp_path / "ws",
+        client=NoChatClient(),
+        console=console,
+        session_id="S-context",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 0
+    assert output == ""
+    rendered = stream.getvalue()
+    assert "Rincian konteks" in rendered
+    assert "estimasi" in rendered
+    for name in ("System prompt", "Skema tool", "File", "Log", "Riwayat"):
+        assert name in rendered
