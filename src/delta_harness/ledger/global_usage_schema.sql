@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS llm_usage_events (
     reasoning_tokens INTEGER,
     cache_write_tokens INTEGER,
     rehydration_count INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    failed_attempts_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (source, request_id)
 );
 

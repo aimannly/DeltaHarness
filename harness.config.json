@@ -2,6 +2,7 @@
   "gateway": {
     "base_url": "http://localhost:20128/v1",
     "timeout_sec": 120,
+    "request_timeout_sec": 300,
     "version": "0.6.3"
   },
   "models": {

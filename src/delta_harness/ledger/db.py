@@ -107,11 +107,26 @@ def init_global_usage_db(db_path: str | Path) -> Path:
             str(row[1])
             for row in conn.execute("PRAGMA table_info(llm_usage_events)").fetchall()
         }
+        changed = False
         if "rehydration_count" not in columns:
             conn.execute(
                 "ALTER TABLE llm_usage_events "
                 "ADD COLUMN rehydration_count INTEGER NOT NULL DEFAULT 0"
             )
+            changed = True
+        if "attempts" not in columns:
+            conn.execute(
+                "ALTER TABLE llm_usage_events "
+                "ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1"
+            )
+            changed = True
+        if "failed_attempts_json" not in columns:
+            conn.execute(
+                "ALTER TABLE llm_usage_events "
+                "ADD COLUMN failed_attempts_json TEXT NOT NULL DEFAULT '[]'"
+            )
+            changed = True
+        if changed:
             conn.commit()
     finally:
         conn.close()
@@ -931,6 +946,8 @@ def insert_usage_event(
     tier0_saved_tokens_est: int = 0,
     esgl_saved_tokens_est: int = 0,
     rehydration_count: int = 0,
+    attempts: int = 1,
+    failed_attempts_json: ScrubbedText | None = None,
     cost_usd_est: float | None = None,
     usage_status: str = "exact",
     latency_ms: int | None = None,
@@ -951,9 +968,9 @@ def insert_usage_event(
         "tier0_saved_tokens_est, esgl_saved_tokens_est, cost_usd_est, "
         "usage_status, latency_ms, recorded_date, task_id, run_id, scenario, "
         "variant, lane, epoch_number, flush_reason, reasoning_tokens, "
-        "cache_write_tokens, rehydration_count) "
+        "cache_write_tokens, rehydration_count, attempts, failed_attempts_json) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             request_id,
             project_hash,
@@ -985,6 +1002,12 @@ def insert_usage_event(
             reasoning_tokens,
             cache_write_tokens,
             int(rehydration_count or 0),
+            max(1, int(attempts or 1)),
+            (
+                _scrubbed(failed_attempts_json, "failed_attempts_json")
+                if failed_attempts_json is not None
+                else "[]"
+            ),
         ),
     )
 

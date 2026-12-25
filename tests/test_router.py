@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +20,10 @@ from delta_harness.procenv import clean_env
 from delta_harness.router import (
     API_KEY_ENV,
     NineRouterClient,
+    RouterAttemptEvent,
     RouterError,
     RouterHTTPError,
+    RouterTimeoutError,
     api_key_issue,
     normalize_usage,
     resolve_model_binding,
@@ -627,6 +630,12 @@ def test_retry_records_exactly_one_row_per_request_id(tmp_path: Path) -> None:
     assert rows[0]["usage_status"] == "exact"
     assert rows[0]["input_tokens"] == 4000
     assert rows[0]["agent_tier"] == "executor"
+    assert rows[0]["attempts"] == 2
+    failed = json.loads(rows[0]["failed_attempts_json"])
+    assert len(failed) == 1
+    assert failed[0]["attempt"] == 1
+    assert failed[0]["model"] == "kenari/muse-ember-1-1"
+    assert "503" in failed[0]["reason"]
 
 
 def test_retry_records_tier0_and_rehydration_metrics_once(
@@ -702,6 +711,71 @@ def test_fallback_records_one_row_with_fallback_tier(tmp_path: Path) -> None:
     assert row["usage_status"] == "exact"
     assert row["input_tokens"] == 7000
     assert row["cost_usd_est"] is None
+    assert row["attempts"] == 2
+    failed = json.loads(row["failed_attempts_json"])
+    assert failed == [
+        {
+            "attempt": 1,
+            "model": "kenari/muse-ember-1-1",
+            "reason": "9Router HTTP 400: {\"error\":\"primary down\"}",
+        }
+    ]
+
+
+def test_retry_and_fallback_events_include_attempt_model_and_reason(
+    tmp_path: Path,
+) -> None:
+    models_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        models_seen.append(body["model"])
+        if body["model"] == "kenari/muse-ember-1-1":
+            return httpx.Response(503, json={"error": "busy"})
+        return json_response(
+            {
+                "id": "events-1",
+                "model": "kenari/deepseek-v4-1-flash-1214",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5000, "completion_tokens": 50},
+            }
+        )
+
+    events: list[RouterAttemptEvent] = []
+    client, db_path = make_client(
+        tmp_path, handler, max_retries=1, on_attempt_event=events.append
+    )
+    result = asyncio.run(
+        client.chat([{"role": "user", "content": "events"}], request_id="req-events")
+    )
+    assert result.attempts == 3
+    assert result.fallback_used is True
+    assert models_seen == [
+        "kenari/muse-ember-1-1",
+        "kenari/muse-ember-1-1",
+        "kenari/deepseek-v4-1-flash-1214",
+    ]
+    assert [(event.kind, event.attempt, event.model_id) for event in events] == [
+        ("retry", 2, "kenari/muse-ember-1-1"),
+        ("fallback", 3, "kenari/deepseek-v4-1-flash-1214"),
+    ]
+    assert all("503" in event.reason for event in events)
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["attempts"] == 3
+    failed = json.loads(row["failed_attempts_json"])
+    assert [item["attempt"] for item in failed] == [1, 2]
+    assert [item["model"] for item in failed] == [
+        "kenari/muse-ember-1-1",
+        "kenari/muse-ember-1-1",
+    ]
+    assert all("503" in item["reason"] for item in failed)
 
 
 def test_total_failure_records_one_failed_row(tmp_path: Path) -> None:
@@ -730,6 +804,10 @@ def test_total_failure_records_one_failed_row(tmp_path: Path) -> None:
     assert row["raw_input_tokens"] is None
     assert row["output_tokens"] is None
     assert row["cost_usd_est"] is None
+    assert row["attempts"] == 2
+    failed = json.loads(row["failed_attempts_json"])
+    assert [item["attempt"] for item in failed] == [1, 2]
+    assert all("500" in item["reason"] for item in failed)
 
 
 def test_transport_error_records_failed_row(tmp_path: Path) -> None:
@@ -770,6 +848,110 @@ def test_reusing_request_id_does_not_duplicate_row(tmp_path: Path) -> None:
         )
     rows = usage_rows(db_path)
     assert len(rows) == 1
+
+
+# --- Total per-request timeout ----------------------------------------------
+
+
+class _SlowSSEStream(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield (
+            b'data: {"id":"slow","choices":[{"index":0,'
+            b'"delta":{"content":"partial"}}]}\n\n'
+        )
+        await asyncio.sleep(2.0)
+        yield b"data: [DONE]\n\n"
+
+    async def aclose(self) -> None:
+        return None
+
+
+def test_total_request_timeout_non_streaming(tmp_path: Path) -> None:
+    calls = {"n": 0}
+    config = make_config()
+    config["gateway"].pop("request_timeout_sec", None)
+    config["gateway"]["total_timeout_sec"] = 0.05
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        await asyncio.sleep(2.0)
+        return json_response({"choices": []})
+
+    db_path = tmp_path / "global_usage.db"
+    client = NineRouterClient(
+        config,
+        usage_db_path=db_path,
+        vault=make_vault(),
+        transport=httpx.MockTransport(handler),
+        retry_backoff_sec=0.0,
+        max_retries=2,
+    )
+    started = time.monotonic()
+    with pytest.raises(RouterTimeoutError):
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "slow"}],
+                request_id="req-timeout",
+            )
+        )
+    assert time.monotonic() - started < 1.5
+    assert calls["n"] == 1
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["usage_status"] == "failed"
+    assert row["attempts"] == 1
+    failed = json.loads(row["failed_attempts_json"])
+    assert len(failed) == 1
+    assert failed[0]["attempt"] == 1
+    assert failed[0]["model"] == "kenari/muse-ember-1-1"
+    assert "timeout" in failed[0]["reason"].lower()
+
+
+def test_total_request_timeout_applies_to_streaming(tmp_path: Path) -> None:
+    calls = {"n": 0}
+    config = make_config()
+    config["gateway"]["request_timeout_sec"] = 0.05
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_SlowSSEStream(),
+        )
+
+    db_path = tmp_path / "global_usage.db"
+    client = NineRouterClient(
+        config,
+        usage_db_path=db_path,
+        vault=make_vault(),
+        transport=httpx.MockTransport(handler),
+        retry_backoff_sec=0.0,
+        max_retries=2,
+    )
+    deltas: list[str] = []
+    started = time.monotonic()
+    with pytest.raises(RouterTimeoutError):
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "slow stream"}],
+                stream=True,
+                on_delta=deltas.append,
+                request_id="req-timeout-stream",
+            )
+        )
+    assert time.monotonic() - started < 1.5
+    assert calls["n"] == 1
+    assert deltas == ["partial"]
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["usage_status"] == "failed"
+    assert row["attempts"] == 1
+    failed = json.loads(row["failed_attempts_json"])
+    assert len(failed) == 1
+    assert "timeout" in failed[0]["reason"].lower()
 
 
 # --- Security & privacy ------------------------------------------------------

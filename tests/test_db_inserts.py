@@ -272,7 +272,10 @@ def test_agent_task_free_text_requires_scrubbed_text(
         db.insert_agent_task(ledger, **kwargs)
 
 
-@pytest.mark.parametrize("field_name", ["task_id", "run_id", "scenario", "variant"])
+@pytest.mark.parametrize(
+    "field_name",
+    ["task_id", "run_id", "scenario", "variant", "failed_attempts_json"],
+)
 def test_usage_event_free_text_requires_scrubbed_text(
     usage_conn, vault: LocalTokenVault, field_name: str
 ) -> None:
@@ -338,6 +341,36 @@ def test_usage_event_records_raw_and_corrected_tokens(
     assert row["esgl_saved_tokens_est"] == 33
     assert row["rehydration_count"] == 2
     assert row["scenario"] == "C"
+    assert row["attempts"] == 1
+    assert row["failed_attempts_json"] == "[]"
+
+
+def test_usage_event_records_attempts_and_failed_attempt_reasons(
+    usage_conn, vault: LocalTokenVault
+) -> None:
+    failures = vault.scrub(
+        '[{"attempt": 1, "model": "kenari/muse-ember-1-1", '
+        '"reason": "9Router HTTP 503: busy"}]'
+    )
+    db.insert_usage_event(
+        usage_conn,
+        request_id="req-attempts",
+        project_hash="proj",
+        session_id="S-1",
+        execution_mode="coding",
+        agent_tier="executor",
+        provider="kenari",
+        model_id="kenari/muse-ember-1-1",
+        attempts=3,
+        failed_attempts_json=failures,
+        recorded_date="2026-12-22",
+    )
+    row = usage_conn.execute(
+        "SELECT attempts, failed_attempts_json FROM llm_usage_events "
+        "WHERE request_id = 'req-attempts'"
+    ).fetchone()
+    assert row["attempts"] == 3
+    assert row["failed_attempts_json"] == failures.text
 
 
 def test_immediate_transaction_commits_and_rolls_back(tmp_path) -> None:

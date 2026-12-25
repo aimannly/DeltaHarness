@@ -10,7 +10,7 @@ import re
 import sqlite3
 import sys
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -65,15 +65,44 @@ app = typer.Typer(
     no_args_is_help=False,
 )
 
-SYSTEM_PROMPT = (
-    "You are DeltaHarness in single-lane executor mode. Use the provided tools "
-    "(read_file, write_file, replace_text, shell, inspect_receipt, rehydrate_ref, "
-    "read_zoom, patch_symbol, ripgrep) carefully. Prefer read_zoom (L0/L1/L2) to inspect "
-    "large source files, ripgrep for broad read-only search, and patch_symbol for symbol-scoped edits. Large tool "
-    "outputs arrive as RCPT-XX pointers; call inspect_receipt or rehydrate_ref "
-    "when you need more detail. Shell commands and protected files require "
-    "manual user confirmation. Never repeat the same failing action three times."
-)
+def build_system_prompt(visible_tool_names: Sequence[str]) -> str:
+    """Build the system prompt from the tools actually exposed to the model."""
+    names = tuple(str(name) for name in visible_tool_names)
+    visible = set(names)
+    listed = ", ".join(names) if names else "none"
+    parts = [
+        "You are DeltaHarness in single-lane executor mode.",
+        f"Use the provided tools ({listed}) carefully.",
+    ]
+    guidance: list[str] = []
+    if "read_zoom" in visible:
+        guidance.append("Prefer read_zoom (L0/L1/L2) to inspect large source files")
+    if "ripgrep" in visible:
+        guidance.append("use ripgrep for broad read-only search")
+    if "patch_symbol" in visible:
+        guidance.append("use patch_symbol for symbol-scoped edits")
+    if guidance:
+        parts.append("; ".join(guidance) + ".")
+    receipt_tools = [
+        name for name in ("inspect_receipt", "rehydrate_ref") if name in visible
+    ]
+    if receipt_tools:
+        parts.append(
+            "Large tool outputs arrive as RCPT-XX pointers; call "
+            + " or ".join(receipt_tools)
+            + " when you need more detail."
+        )
+    if "shell" in visible:
+        parts.append(
+            "Shell commands and protected files require manual user confirmation."
+        )
+    else:
+        parts.append("Protected files require manual user confirmation.")
+    parts.append("Never repeat the same failing action three times.")
+    return " ".join(parts)
+
+
+SYSTEM_PROMPT = build_system_prompt(LOCKED_TOOL_NAMES)
 
 
 @dataclass
@@ -539,7 +568,6 @@ class HarnessSession:
         self.session_id = session_id or f"S-{uuid.uuid4().hex[:12]}"
         self.project_hash = project_hash
         self.lane = "executor"
-        self.system_prompt = SYSTEM_PROMPT
 
         models_cfg = self.config.get("models", {}) or {}
         role = str(models_cfg.get("default_single_lane_role", "executor") or "executor")
@@ -603,6 +631,7 @@ class HarnessSession:
         visible_names = tuple(
             str(schema["function"]["name"]) for schema in self.tool_schemas
         )
+        self.system_prompt = build_system_prompt(visible_names)
         self.toolset_digest = self.vault.internal_hash(
             json.dumps(list(visible_names), sort_keys=True)
         )
@@ -679,8 +708,10 @@ class HarnessSession:
                 project_hash=self.project_hash,
             )
         )
+        if hasattr(self.client, "on_attempt_event"):
+            self.client.on_attempt_event = self._on_router_attempt
         self.messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.vault.scrub(SYSTEM_PROMPT).text}
+            {"role": "system", "content": self.vault.scrub(self.system_prompt).text}
         ]
         self.task_id: str | None = None
         self._turn_counter = 0
@@ -692,6 +723,29 @@ class HarnessSession:
         self._pending_tier0_saved_tokens_est = 0
         self._pending_rehydration_count = 0
         self._closed = False
+
+    def _on_router_attempt(self, event: Any) -> None:
+        """Print one line for every retry/fallback attempt decision."""
+        kind = str(getattr(event, "kind", "retry") or "retry").lower()
+        label = "fallback" if kind == "fallback" else "retry"
+        attempt = getattr(event, "attempt", "?")
+        model_id = str(getattr(event, "model_id", "") or "")
+        failed_model_id = str(getattr(event, "failed_model_id", "") or "")
+        if failed_model_id and failed_model_id != model_id:
+            model_text = f"{model_id} (gagal: {failed_model_id})"
+        else:
+            model_text = model_id
+        reason = " ".join(str(getattr(event, "reason", "") or "").split())
+        line = (
+            f"Router {label} percobaan ke-{attempt} | "
+            f"model: {model_text} | alasan: {reason}"
+        )
+        self.console.print(
+            self.vault.scrub(line).text,
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
 
     # --- Transcript / task helpers ----------------------------------------
 

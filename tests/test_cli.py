@@ -165,6 +165,16 @@ def task_row(ledger_path: Path, task_id: str) -> Any:
         conn.close()
 
 
+def usage_rows(usage_db_path: Path) -> list[Any]:
+    conn = db.connect(usage_db_path)
+    try:
+        return conn.execute(
+            "SELECT * FROM llm_usage_events ORDER BY request_id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
 # --- CLI commands: help / status / info / wiring -----------------------------
 
 
@@ -1830,3 +1840,154 @@ def test_session_omits_denied_tool_schemas_from_model_request(
         assert sent == visible
     finally:
         session.close()
+
+
+def test_system_prompt_lists_only_visible_tools_and_omits_denied_shell(
+    tmp_path: Path,
+) -> None:
+    config = copy.deepcopy(load_config(CONFIG_PATH))
+    config["runtime"]["denied_tools"] = ["shell", "ripgrep"]
+    fake = FakeClient([make_result("ok")])
+    session, _, _ = make_session(
+        tmp_path, fake, config=config, session_id="S-prompt-visible"
+    )
+    try:
+        prompt = session.system_prompt
+        assert "shell" not in prompt.lower()
+        assert "ripgrep" not in prompt
+        visible = [
+            schema["function"]["name"] for schema in session.tool_schemas
+        ]
+        for name in visible:
+            assert name in prompt
+        assert session.process_message("hi") == "ok"
+        sent_prompt = fake.calls[0]["messages"][0]["content"]
+        assert prompt in sent_prompt
+        assert "shell" not in sent_prompt.lower()
+    finally:
+        session.close()
+
+
+def _router_json_response(model: str, content: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "cli-router-1",
+            "model": model,
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 5000, "completion_tokens": 20},
+        },
+    )
+
+
+def test_cli_prints_one_retry_line_with_attempt_model_and_reason(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"error": "busy"})
+        return _router_json_response(body["model"], "ok after retry")
+
+    usage_db = tmp_path / "global_usage.db"
+    client = NineRouterClient(
+        load_config(CONFIG_PATH),
+        usage_db_path=usage_db,
+        vault=LocalTokenVault(
+            include_repo_git_shas=False, include_lockfile_hashes=False
+        ),
+        transport=httpx.MockTransport(handler),
+        retry_backoff_sec=0.0,
+        max_retries=1,
+    )
+    console, stream = make_console()
+    code, _ = run_session(
+        prompt="retry please",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=client,
+        console=console,
+        session_id="S-cli-retry",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=usage_db,
+    )
+    assert code == 0
+    retry_lines = [
+        line
+        for line in stream.getvalue().splitlines()
+        if line.startswith("Router retry")
+    ]
+    assert len(retry_lines) == 1
+    line = retry_lines[0]
+    assert "percobaan ke-2" in line
+    assert "kenari/muse-ember-1-1" in line
+    assert "503" in line
+    rows = usage_rows(usage_db)
+    assert len(rows) == 1
+    assert rows[0]["attempts"] == 2
+    assert len(json.loads(rows[0]["failed_attempts_json"])) == 1
+
+
+def test_cli_prints_one_fallback_line_with_attempt_model_and_reason(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if body["model"] == "kenari/muse-ember-1-1":
+            return httpx.Response(400, json={"error": "primary down"})
+        return _router_json_response(body["model"], "ok from fallback")
+
+    usage_db = tmp_path / "global_usage.db"
+    client = NineRouterClient(
+        load_config(CONFIG_PATH),
+        usage_db_path=usage_db,
+        vault=LocalTokenVault(
+            include_repo_git_shas=False, include_lockfile_hashes=False
+        ),
+        transport=httpx.MockTransport(handler),
+        retry_backoff_sec=0.0,
+        max_retries=1,
+    )
+    console, stream = make_console()
+    code, _ = run_session(
+        prompt="fallback please",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=client,
+        console=console,
+        session_id="S-cli-fallback",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=usage_db,
+    )
+    assert code == 0
+    fallback_lines = [
+        line
+        for line in stream.getvalue().splitlines()
+        if line.startswith("Router fallback")
+    ]
+    assert len(fallback_lines) == 1
+    line = fallback_lines[0]
+    assert "percobaan ke-2" in line
+    assert "kenari/deepseek-v4-1-flash-1214" in line
+    assert "400" in line
+    rows = usage_rows(usage_db)
+    assert len(rows) == 1
+    assert rows[0]["attempts"] == 2
+    failed = json.loads(rows[0]["failed_attempts_json"])
+    assert len(failed) == 1
+    assert "400" in failed[0]["reason"]

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 import time
 import uuid
@@ -35,8 +36,10 @@ __all__ = [
     "ChatResult",
     "ModelBinding",
     "NineRouterClient",
+    "RouterAttemptEvent",
     "RouterError",
     "RouterHTTPError",
+    "RouterTimeoutError",
     "RouterTransportError",
     "UsageMetrics",
     "api_key_issue",
@@ -48,6 +51,7 @@ API_KEY_ENV = "NINE_ROUTER_API_KEY"
 DEFAULT_BASE_URL = "http://localhost:20128/v1"
 DEFAULT_BUFFER_TOKENS = 2000
 DEFAULT_GATEWAY_VERSION = "0.6.3"
+DEFAULT_REQUEST_TIMEOUT_SEC = 300.0
 DEFAULT_WORKER_LIMITS = (120_000, 16_000)
 _RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
@@ -81,6 +85,22 @@ class RouterHTTPError(RouterError):
 
 class RouterTransportError(RouterError):
     """Network / timeout failure while talking to 9Router."""
+
+
+class RouterTimeoutError(RouterTransportError):
+    """The total per-request time budget was exceeded."""
+
+
+@dataclass(frozen=True)
+class RouterAttemptEvent:
+    """Retry/fallback notification emitted by :meth:`NineRouterClient.chat`."""
+
+    kind: str
+    attempt: int
+    model_id: str
+    reason: str
+    failed_attempt: int | None = None
+    failed_model_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -427,6 +447,8 @@ class NineRouterClient:
         *,
         base_url: str | None = None,
         timeout_sec: float | None = None,
+        request_timeout_sec: float | None = None,
+        total_timeout_sec: float | None = None,
         gateway_version: str | None = None,
         buffer_tokens: int | None = None,
         usage_db_path: str | Path | None = None,
@@ -438,6 +460,7 @@ class NineRouterClient:
         execution_mode: str = "coding",
         max_retries: int = 2,
         retry_backoff_sec: float = 0.0,
+        on_attempt_event: Callable[[RouterAttemptEvent], Any] | None = None,
     ) -> None:
         self.config = _load_config(config)
         gateway = self.config.get("gateway", {}) or {}
@@ -446,6 +469,32 @@ class NineRouterClient:
         self.timeout_sec = float(
             timeout_sec if timeout_sec is not None else gateway.get("timeout_sec", 120)
         )
+        if request_timeout_sec is None and total_timeout_sec is not None:
+            request_timeout_sec = total_timeout_sec
+        if request_timeout_sec is None:
+            raw_total_timeout: Any = gateway.get("request_timeout_sec")
+            if raw_total_timeout is None:
+                raw_total_timeout = gateway.get("total_timeout_sec")
+            if raw_total_timeout is None:
+                runtime_cfg = self.config.get("runtime", {}) or {}
+                raw_total_timeout = runtime_cfg.get("request_timeout_sec")
+            if raw_total_timeout is None:
+                raw_total_timeout = self.config.get("request_timeout_sec")
+            if raw_total_timeout is None:
+                raw_total_timeout = gateway.get(
+                    "total_request_timeout_sec", DEFAULT_REQUEST_TIMEOUT_SEC
+                )
+        else:
+            raw_total_timeout = request_timeout_sec
+        parsed_total_timeout: float | None
+        if raw_total_timeout is None:
+            parsed_total_timeout = None
+        else:
+            parsed_total_timeout = float(raw_total_timeout)
+            if parsed_total_timeout <= 0:
+                parsed_total_timeout = None
+        self.request_timeout_sec = parsed_total_timeout
+        self.total_timeout_sec = parsed_total_timeout
         self.gateway_version = str(
             gateway_version
             if gateway_version is not None
@@ -465,6 +514,7 @@ class NineRouterClient:
         self.execution_mode = execution_mode
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+        self.on_attempt_event = on_attempt_event
         self._usage_db_initialized = False
 
     # --- Public helpers ---------------------------------------------------
@@ -795,6 +845,8 @@ class NineRouterClient:
         tier0_saved_tokens_est: int,
         esgl_saved_tokens_est: int,
         rehydration_count: int = 0,
+        attempts: int = 1,
+        failed_attempts: list[dict[str, Any]] | None = None,
     ) -> None:
         if self.usage_db_path is None:
             return
@@ -807,6 +859,13 @@ class NineRouterClient:
             ).fetchone()
             if exists is not None:
                 return
+            failed_attempts_json = self.vault.scrub(
+                json.dumps(
+                    list(failed_attempts or []),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
             db.insert_usage_event(
                 conn,
                 request_id=request_id,
@@ -828,6 +887,8 @@ class NineRouterClient:
                 tier0_saved_tokens_est=int(tier0_saved_tokens_est or 0),
                 esgl_saved_tokens_est=int(esgl_saved_tokens_est or 0),
                 rehydration_count=int(rehydration_count or 0),
+                attempts=attempts,
+                failed_attempts_json=failed_attempts_json,
                 cost_usd_est=None,
                 usage_status=usage.usage_status,
                 latency_ms=latency_ms,
@@ -874,6 +935,7 @@ class NineRouterClient:
         tier0_saved_tokens_est: int = 0,
         esgl_saved_tokens_est: int = 0,
         rehydration_count: int = 0,
+        on_attempt_event: Callable[[RouterAttemptEvent], Any] | None = None,
     ) -> ChatResult:
         """Send one logical chat request; always records one usage row."""
         if on_delta is not None:
@@ -900,17 +962,52 @@ class NineRouterClient:
 
         scrubbed_messages = _scrub_messages(messages, self.vault)
         started = time.perf_counter()
+        deadline = (
+            time.monotonic() + self.request_timeout_sec
+            if self.request_timeout_sec is not None
+            else None
+        )
         attempts = 0
         last_binding = binding
         last_error: RouterError | None = None
         fallback_used = False
+        timed_out = False
+        failed_attempts: list[dict[str, Any]] = []
+
+        def timeout_exc() -> RouterTimeoutError:
+            return RouterTimeoutError(
+                self._safe_error(
+                    "9Router total request timeout after "
+                    f"{self.request_timeout_sec:g}s"
+                )
+            )
+
+        def deadline_expired() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
+        event_handler = (
+            on_attempt_event
+            if on_attempt_event is not None
+            else self.on_attempt_event
+        )
+
+        async def emit_attempt_event(event: RouterAttemptEvent) -> None:
+            if event_handler is None:
+                return
+            outcome = event_handler(event)
+            if inspect.isawaitable(outcome):
+                await outcome
 
         for candidate_index, (candidate, is_fallback) in enumerate(candidates):
-            last_binding = candidate
             for retry in range(self.max_retries + 1):
+                if deadline_expired():
+                    last_error = timeout_exc()
+                    timed_out = True
+                    break
+                last_binding = candidate
                 attempts += 1
                 try:
-                    result = await self._attempt(
+                    attempt_coro = self._attempt(
                         candidate,
                         scrubbed_messages,
                         stream=stream,
@@ -923,23 +1020,95 @@ class NineRouterClient:
                         reasoning_effort=reasoning_effort,
                         extra_body=extra_body,
                     )
+                    if deadline is None:
+                        result = await attempt_coro
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            attempt_coro.close()
+                            raise timeout_exc()
+                        try:
+                            result = await asyncio.wait_for(
+                                attempt_coro, timeout=remaining
+                            )
+                        except TimeoutError as exc:
+                            raise timeout_exc() from exc
                 except RouterError as exc:
                     last_error = exc
-                    if isinstance(exc, RouterHTTPError):
+                    reason = self._safe_error(str(exc))
+                    if isinstance(exc, RouterTimeoutError):
+                        retryable = False
+                        timed_out = True
+                    elif isinstance(exc, RouterHTTPError):
                         retryable = exc.status_code in _RETRYABLE_STATUS
                     elif isinstance(exc, RouterTransportError):
                         retryable = True
                     else:
                         retryable = False
+                    if deadline_expired():
+                        retryable = False
+                    has_next_candidate = candidate_index < len(candidates) - 1
+                    next_action: str | None = None
                     if retryable and retry < self.max_retries:
-                        if self.retry_backoff_sec:
-                            await asyncio.sleep(self.retry_backoff_sec * (retry + 1))
+                        next_action = "retry"
+                    elif (
+                        has_next_candidate
+                        and not deadline_expired()
+                        and not isinstance(exc, RouterTimeoutError)
+                    ):
+                        next_action = "fallback"
+                    failed_attempts.append(
+                        {
+                            "attempt": attempts,
+                            "model": candidate.model_id,
+                            "reason": reason,
+                        }
+                    )
+                    if next_action == "retry":
+                        delay = (
+                            self.retry_backoff_sec * (retry + 1)
+                            if self.retry_backoff_sec
+                            else 0.0
+                        )
+                        if delay > 0:
+                            if deadline is not None:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    last_error = timeout_exc()
+                                    timed_out = True
+                                    break
+                                delay = min(delay, remaining)
+                            await asyncio.sleep(delay)
+                            if deadline_expired():
+                                last_error = timeout_exc()
+                                timed_out = True
+                                break
+                        await emit_attempt_event(
+                            RouterAttemptEvent(
+                                kind="retry",
+                                attempt=attempts + 1,
+                                model_id=candidate.model_id,
+                                reason=reason,
+                                failed_attempt=attempts,
+                                failed_model_id=candidate.model_id,
+                            )
+                        )
                         continue
+                    if next_action == "fallback":
+                        next_candidate = candidates[candidate_index + 1][0]
+                        await emit_attempt_event(
+                            RouterAttemptEvent(
+                                kind="fallback",
+                                attempt=attempts + 1,
+                                model_id=next_candidate.model_id,
+                                reason=reason,
+                                failed_attempt=attempts,
+                                failed_model_id=candidate.model_id,
+                            )
+                        )
                     break
                 latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
                 fallback_used = is_fallback
-                if is_fallback:
-                    candidate = candidate
                 result.latency_ms = latency_ms
                 result.attempts = attempts
                 result.fallback_used = fallback_used
@@ -961,8 +1130,12 @@ class NineRouterClient:
                     tier0_saved_tokens_est=tier0_saved_tokens_est,
                     esgl_saved_tokens_est=esgl_saved_tokens_est,
                     rehydration_count=rehydration_count,
+                    attempts=attempts,
+                    failed_attempts=failed_attempts,
                 )
                 return result
+            if timed_out:
+                break
             if candidate_index == len(candidates) - 1:
                 break
 
@@ -985,6 +1158,8 @@ class NineRouterClient:
             tier0_saved_tokens_est=tier0_saved_tokens_est,
             esgl_saved_tokens_est=esgl_saved_tokens_est,
             rehydration_count=rehydration_count,
+            attempts=attempts,
+            failed_attempts=failed_attempts,
         )
         if last_error is not None:
             raise last_error
