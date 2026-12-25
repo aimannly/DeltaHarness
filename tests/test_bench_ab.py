@@ -120,7 +120,7 @@ def test_run_benchmark_mock_three_scenarios_and_metadata() -> None:
     )
     assert report["run_id"] == "test-run"
     assert report["mode"] == "mock"
-    assert report["harness_version"] == "0.3.0"
+    assert report["harness_version"] == "0.4.0"
     assert report["gateway_version"] == "0.6.3"
     assert report["gateway_buffer_tokens"] == 2000
     assert report["model_id"] == "kenari/muse-ember-1-1"
@@ -145,7 +145,7 @@ def test_run_benchmark_mock_three_scenarios_and_metadata() -> None:
     for row in results:
         assert row["run_id"] == "test-run"
         assert row["mode"] == "mock"
-        assert row["harness_version"] == "0.3.0"
+        assert row["harness_version"] == "0.4.0"
         assert row["gateway_version"] == "0.6.3"
         assert row["gateway_buffer_tokens"] == 2000
         assert row["model_id"] == "kenari/muse-ember-1-1"

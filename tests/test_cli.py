@@ -202,7 +202,7 @@ def test_status_shows_config_models_and_key_presence(
     result = runner.invoke(app, ["status", "--config", str(CONFIG_PATH)])
     assert result.exit_code == 0
     output = result.output
-    assert "DeltaHarness v0.3.0" in output
+    assert "DeltaHarness v0.4.0" in output
     assert "Config:" in output
     assert "Workspace:" in output
     assert "Model aktif (executor): kenari/muse-ember-1-1" in output
