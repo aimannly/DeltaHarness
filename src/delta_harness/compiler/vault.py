@@ -131,6 +131,39 @@ _KEYWORD_SPACE_RE = re.compile(
     """
 )
 
+# Quoted JSON-style keys (including keys/values escaped inside another JSON
+# string, e.g. ``{\"token\":\"...\"}``).  Only the value span is replaced so
+# the surrounding JSON stays syntactically valid.
+_SENSITIVE_JSON_KEY = (
+    r"(?:api[_-]?key|apikey|x[_-]?api[_-]?key|access[_-]?key|secret[_-]?key|"
+    r"private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"client[_-]?secret|auth(?:orization)?|token|secret|password|passwd|pwd|key)"
+)
+
+_PLAIN_JSON_DOUBLE_RE = re.compile(
+    rf'(?<!\\)"(?P<key>{_SENSITIVE_JSON_KEY})"\s*:\s*'
+    r'"(?P<value>(?:\\.|[^"\\\r\n])*)"',
+    re.IGNORECASE,
+)
+
+_PLAIN_JSON_SINGLE_RE = re.compile(
+    rf"(?<!\\)'(?P<key>{_SENSITIVE_JSON_KEY})'\s*:\s*"
+    r"'(?P<value>(?:\\.|[^'\\\r\n])*)'",
+    re.IGNORECASE,
+)
+
+_ESCAPED_JSON_DOUBLE_RE = re.compile(
+    rf'\\+"(?P<key>{_SENSITIVE_JSON_KEY})\\+"\s*:\s*'
+    r'\\+"(?P<value>[^"\\\r\n]*)\\+"',
+    re.IGNORECASE,
+)
+
+_ESCAPED_JSON_SINGLE_RE = re.compile(
+    rf"\\+'(?P<key>{_SENSITIVE_JSON_KEY})\\+'\s*:\s*"
+    r"\\+'(?P<value>[^'\\\r\n]*)\\+'",
+    re.IGNORECASE,
+)
+
 _HEX_CANDIDATE_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{16,}(?![0-9A-Za-z])"
 )
@@ -324,6 +357,31 @@ class LocalTokenVault:
             if value.startswith(_KEYWORD_STOP_PREFIXES):
                 continue
             candidates.append((start, end, 2))
+
+        if '"' in cleaned or "'" in cleaned:
+            for pattern in (_PLAIN_JSON_DOUBLE_RE, _PLAIN_JSON_SINGLE_RE):
+                for match in pattern.finditer(cleaned):
+                    start, end = match.span("value")
+                    value = match.group("value")
+                    if not value:
+                        continue
+                    if value.lower() in _KEYWORD_STOPVALUES:
+                        continue
+                    if value.startswith(_KEYWORD_STOP_PREFIXES):
+                        continue
+                    candidates.append((start, end, 4))
+        if '\\"' in cleaned or "\\'" in cleaned:
+            for pattern in (_ESCAPED_JSON_DOUBLE_RE, _ESCAPED_JSON_SINGLE_RE):
+                for match in pattern.finditer(cleaned):
+                    start, end = match.span("value")
+                    value = match.group("value")
+                    if not value:
+                        continue
+                    if value.lower() in _KEYWORD_STOPVALUES:
+                        continue
+                    if value.startswith(_KEYWORD_STOP_PREFIXES):
+                        continue
+                    candidates.append((start, end, 4))
 
         for match in _HEX_CANDIDATE_RE.finditer(cleaned):
             value = match.group(0)

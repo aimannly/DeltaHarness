@@ -1991,3 +1991,161 @@ def test_cli_prints_one_fallback_line_with_attempt_model_and_reason(
     failed = json.loads(rows[0]["failed_attempts_json"])
     assert len(failed) == 1
     assert "400" in failed[0]["reason"]
+
+
+def _sse_bytes(events: list[dict[str, Any] | str]) -> bytes:
+    chunks: list[str] = []
+    for event in events:
+        chunks.append(
+            f"data: {event if isinstance(event, str) else json.dumps(event)}\n\n"
+        )
+    return "".join(chunks).encode("utf-8")
+
+
+class _BrokenSSEStream(httpx.AsyncByteStream):
+    def __init__(self, first: bytes) -> None:
+        self._first = first
+
+    async def __aiter__(self):
+        yield self._first
+        raise httpx.ReadError("stream putus di tengah")
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _streaming_client_with_partial_then_success(
+    tmp_path: Path,
+    *,
+    max_retries: int,
+    final_text: str,
+    final_model: str = "kenari/deepseek-v4-1-flash-1214",
+) -> tuple[NineRouterClient, Path, list[str]]:
+    models_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        models_seen.append(body["model"])
+        if len(models_seen) == 1:
+            partial = {
+                "id": "stream-partial",
+                "model": body["model"],
+                "choices": [
+                    {"index": 0, "delta": {"content": "partial answer"}}
+                ],
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_BrokenSSEStream(_sse_bytes([partial])),
+            )
+        model = final_model if max_retries == 0 else body["model"]
+        events: list[dict[str, Any] | str] = [
+            {
+                "id": "stream-final",
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": final_text},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+            {
+                "id": "stream-final",
+                "model": model,
+                "choices": [],
+                "usage": {"prompt_tokens": 5000, "completion_tokens": 20},
+            },
+            "[DONE]",
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_bytes(events),
+        )
+
+    usage_db = tmp_path / "global_usage.db"
+    client = NineRouterClient(
+        load_config(CONFIG_PATH),
+        usage_db_path=usage_db,
+        vault=LocalTokenVault(
+            include_repo_git_shas=False, include_lockfile_hashes=False
+        ),
+        transport=httpx.MockTransport(handler),
+        retry_backoff_sec=0.0,
+        max_retries=max_retries,
+    )
+    return client, usage_db, models_seen
+
+
+def test_cli_streaming_partial_then_retry_marks_cancelled_and_prints_once(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    client, usage_db, models_seen = _streaming_client_with_partial_then_success(
+        tmp_path, max_retries=1, final_text="final answer"
+    )
+    console, stream = make_console()
+    code, _ = run_session(
+        prompt="retry stream",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=client,
+        console=console,
+        session_id="S-cli-stream-retry",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=usage_db,
+    )
+    assert code == 0
+    assert len(models_seen) == 2
+    rendered = stream.getvalue()
+    assert rendered.count("partial answer") == 1
+    assert rendered.count("final answer") == 1, rendered
+    assert "dibatalkan" in rendered
+    retry_lines = [
+        line for line in rendered.splitlines() if line.startswith("Router retry")
+    ]
+    assert len(retry_lines) == 1, rendered
+    assert rendered.index("partial answer") < rendered.index("dibatalkan")
+    assert rendered.index("dibatalkan") < rendered.index("Router retry")
+    assert "partial answerRouter retry" not in rendered
+
+
+def test_cli_streaming_partial_then_fallback_marks_cancelled_and_prints_once(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    client, usage_db, models_seen = _streaming_client_with_partial_then_success(
+        tmp_path, max_retries=0, final_text="final from fallback"
+    )
+    console, stream = make_console()
+    code, _ = run_session(
+        prompt="fallback stream",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=client,
+        console=console,
+        session_id="S-cli-stream-fallback",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=usage_db,
+    )
+    assert code == 0
+    assert models_seen == [
+        "kenari/muse-ember-1-1",
+        "kenari/deepseek-v4-1-flash-1214",
+    ]
+    rendered = stream.getvalue()
+    assert rendered.count("partial answer") == 1
+    assert rendered.count("final from fallback") == 1, rendered
+    assert "dibatalkan" in rendered
+    fallback_lines = [
+        line for line in rendered.splitlines() if line.startswith("Router fallback")
+    ]
+    assert len(fallback_lines) == 1, rendered
+    assert rendered.index("partial answer") < rendered.index("dibatalkan")
+    assert rendered.index("dibatalkan") < rendered.index("Router fallback")
+    assert "partial answerRouter fallback" not in rendered

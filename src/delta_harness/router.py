@@ -619,7 +619,7 @@ class NineRouterClient:
             raise RouterTransportError(self._safe_error(f"9Router transport error: {exc}")) from exc
         if response.status_code >= 400:
             raise RouterHTTPError(
-                response.status_code, self._safe_error(response.text[:500])
+                response.status_code, self._safe_error(response.text)[:500]
             )
         try:
             payload = response.json()
@@ -658,7 +658,9 @@ class NineRouterClient:
                         raw = await response.aread()
                         raise RouterHTTPError(
                             response.status_code,
-                            self._safe_error(raw.decode("utf-8", "replace")[:500]),
+                            self._safe_error(
+                                raw.decode("utf-8", "replace")
+                            )[:500],
                         )
                     content_type = str(
                         response.headers.get("content-type", "")

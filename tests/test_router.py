@@ -1146,6 +1146,80 @@ def test_chat_preserves_tool_call_ids_and_scrubs_arguments_and_content(
     assert "[SEC_" in tool_message["content"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_http_error_json_secret_scrubbed_and_failed_attempts_json_valid(
+    tmp_path: Path, stream: bool
+) -> None:
+    secret = "abcdefgh12345678"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": "bad request",
+                "token": secret,
+                "max_tokens": 4096,
+            },
+        )
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+    with pytest.raises(RouterHTTPError) as excinfo:
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                stream=stream,
+                request_id=f"req-json-secret-{stream}",
+                allow_fallback=False,
+            )
+        )
+    message = str(excinfo.value)
+    assert secret not in message
+    assert "[SEC_" in message
+    assert '"max_tokens": 4096' in message or '"max_tokens":4096' in message
+
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    failed_raw = rows[0]["failed_attempts_json"]
+    failed = json.loads(failed_raw)
+    assert isinstance(failed, list) and len(failed) == 1
+    assert secret not in failed_raw
+    assert "[SEC_" in failed[0]["reason"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_http_error_body_scrubbed_before_truncating_to_500(
+    tmp_path: Path, stream: bool
+) -> None:
+    secret = "abcdefgh12345678"
+    pad = "x" * 473
+    body = '{"error":"' + pad + '","token":"' + secret + '"}'
+    secret_start = body.index(secret)
+    assert secret_start < 500 < secret_start + len(secret)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, content=body.encode("utf-8"))
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+    with pytest.raises(RouterHTTPError) as excinfo:
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                stream=stream,
+                request_id=f"req-truncated-secret-{stream}",
+                allow_fallback=False,
+            )
+        )
+    message = str(excinfo.value)
+    # Old order truncated first, leaking the part of the secret before index 500.
+    assert secret[:6] not in message
+    assert "[SEC_" in message
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    failed = json.loads(rows[0]["failed_attempts_json"])
+    assert isinstance(failed, list) and len(failed) == 1
+    assert secret[:6] not in failed[0]["reason"]
+
+
 def test_prompt_and_cost_never_store_idr_amount(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return json_response(

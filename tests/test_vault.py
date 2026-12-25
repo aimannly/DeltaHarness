@@ -74,6 +74,61 @@ def test_keyword_contexts_are_redacted() -> None:
         assert PLACEHOLDER_RE.search(result.text), text
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "token",
+        "password",
+        "api_key",
+        "secret",
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "passwd",
+    ],
+)
+def test_json_quoted_sensitive_values_are_redacted(key: str) -> None:
+    vault = make_vault()
+    payload = json.dumps({key: "abcdefgh12345678"})
+    result = vault.scrub(payload)
+    assert "abcdefgh12345678" not in result.text
+    parsed = json.loads(result.text)
+    assert PLACEHOLDER_RE.fullmatch(parsed[key])
+
+
+def test_json_escaped_quote_sensitive_value_is_redacted() -> None:
+    vault = make_vault()
+    inner = '{"token":"abcdefgh12345678"}'
+    escaped = json.dumps(inner)
+    assert '\\"token\\"' in escaped
+
+    result = vault.scrub(escaped)
+    assert "abcdefgh12345678" not in result.text
+    decoded_inner = json.loads(result.text)
+    parsed_inner = json.loads(decoded_inner)
+    assert PLACEHOLDER_RE.fullmatch(parsed_inner["token"])
+
+
+def test_json_usage_token_numbers_are_not_redacted() -> None:
+    vault = make_vault()
+    payload = json.dumps(
+        {
+            "max_tokens": 4096,
+            "prompt_tokens": 12345,
+            "completion_tokens": 678,
+            "token": "abcdefgh12345678",
+        }
+    )
+    result = vault.scrub(payload)
+    parsed = json.loads(result.text)
+    assert parsed["max_tokens"] == 4096
+    assert parsed["prompt_tokens"] == 12345
+    assert parsed["completion_tokens"] == 678
+    assert "abcdefgh12345678" not in result.text
+    assert PLACEHOLDER_RE.fullmatch(parsed["token"])
+
+
 def test_hex_and_base64_entropy_detection() -> None:
     vault = make_vault()
     high_hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"

@@ -553,6 +553,8 @@ class HarnessSession:
         self.stream = bool(stream)
         self.stream_prefix = ""
         self.last_response_streamed = False
+        self._streamed_parts: list[str] = []
+        self._stream_prefix_printed = False
         self.console = console or Console()
         if confirm_fn is not None:
             self.confirm_fn: Callable[[str], bool] | None = confirm_fn
@@ -726,6 +728,18 @@ class HarnessSession:
 
     def _on_router_attempt(self, event: Any) -> None:
         """Print one line for every retry/fallback attempt decision."""
+        had_partial = bool(self._streamed_parts)
+        if had_partial:
+            self.console.print(
+                " [dibatalkan]",
+                end="",
+                markup=False,
+                highlight=False,
+                soft_wrap=True,
+            )
+            self.console.print("", markup=False, highlight=False)
+        self._streamed_parts.clear()
+        self._stream_prefix_printed = False
         kind = str(getattr(event, "kind", "retry") or "retry").lower()
         label = "fallback" if kind == "fallback" else "retry"
         attempt = getattr(event, "attempt", "?")
@@ -1198,18 +1212,17 @@ class HarnessSession:
             }
             if self.model_override:
                 chat_kwargs["model"] = self.model_override
-            streamed_parts: list[str] = []
-            prefix_printed = False
+            self._streamed_parts = []
+            self._stream_prefix_printed = False
 
             def on_delta(piece: str) -> None:
-                nonlocal prefix_printed
                 text = str(piece or "")
                 if not text:
                     return
                 scrubbed = self.vault.scrub(text).text
                 if not scrubbed:
                     return
-                if self.stream_prefix and not prefix_printed:
+                if self.stream_prefix and not self._stream_prefix_printed:
                     self.console.print(
                         self.stream_prefix,
                         end="",
@@ -1217,8 +1230,8 @@ class HarnessSession:
                         highlight=False,
                         soft_wrap=True,
                     )
-                    prefix_printed = True
-                streamed_parts.append(scrubbed)
+                    self._stream_prefix_printed = True
+                self._streamed_parts.append(scrubbed)
                 self.console.print(
                     scrubbed,
                     end="",
@@ -1245,7 +1258,7 @@ class HarnessSession:
             except RouterError as exc:
                 self.guard.check_error(f"9router transport error: {exc}")
                 raise
-            if streamed_parts:
+            if self._streamed_parts:
                 self.console.print("", markup=False, highlight=False)
             try:
                 self.meter.update(result, estimate_tokens=capsule_estimated)
@@ -1266,8 +1279,8 @@ class HarnessSession:
             raw_tool_calls = getattr(result, "tool_calls", None) or None
             if not raw_tool_calls:
                 self.last_response_streamed = bool(
-                    streamed_parts
-                    and "".join(streamed_parts) == content_scrubbed.text
+                    self._streamed_parts
+                    and "".join(self._streamed_parts) == content_scrubbed.text
                 )
                 self.messages.append(
                     {"role": "assistant", "content": content_scrubbed.text}
