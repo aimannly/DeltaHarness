@@ -806,6 +806,12 @@ class NineRouterClient:
                 if function.get("arguments"):
                     entry["function"]["arguments"] += str(function["arguments"])
 
+    @staticmethod
+    def _error_reason(exc: RouterError) -> str:
+        if isinstance(exc, RouterHTTPError):
+            return f"HTTP {exc.status_code}"
+        return type(exc).__name__
+
     def _safe_error(self, message: str) -> str:
         return self.vault.scrub(str(message)).text
 
@@ -1037,7 +1043,7 @@ class NineRouterClient:
                             raise timeout_exc() from exc
                 except RouterError as exc:
                     last_error = exc
-                    reason = self._safe_error(str(exc))
+                    reason = self._error_reason(exc)
                     if isinstance(exc, RouterTimeoutError):
                         retryable = False
                         timed_out = True

@@ -1993,6 +1993,68 @@ def test_cli_prints_one_fallback_line_with_attempt_model_and_reason(
     assert "400" in failed[0]["reason"]
 
 
+def test_cli_retry_and_fallback_lines_omit_error_body(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    marker = "marker-7f3a9c"
+    calls: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"error": marker, "detail": marker})
+        if len(calls) == 2:
+            return httpx.Response(400, json={"error": marker})
+        return _router_json_response(body["model"], "ok after fallback")
+
+    usage_db = tmp_path / "global_usage.db"
+    client = NineRouterClient(
+        load_config(CONFIG_PATH),
+        usage_db_path=usage_db,
+        vault=LocalTokenVault(
+            include_repo_git_shas=False, include_lockfile_hashes=False
+        ),
+        transport=httpx.MockTransport(handler),
+        retry_backoff_sec=0.0,
+        max_retries=1,
+    )
+    console, stream = make_console()
+    code, _ = run_session(
+        prompt="reason without body please",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=client,
+        console=console,
+        session_id="S-cli-reason-no-body",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=usage_db,
+    )
+    assert code == 0
+    assert [body["model"] for body in calls] == [
+        "kenari/muse-ember-1-1",
+        "kenari/muse-ember-1-1",
+        "kenari/deepseek-v4-1-flash-1214",
+    ]
+    rendered = stream.getvalue()
+    assert marker not in rendered
+    retry_lines = [
+        line for line in rendered.splitlines() if line.startswith("Router retry")
+    ]
+    fallback_lines = [
+        line for line in rendered.splitlines() if line.startswith("Router fallback")
+    ]
+    assert len(retry_lines) == 1, rendered
+    assert len(fallback_lines) == 1, rendered
+    assert "HTTP 503" in retry_lines[0]
+    assert "HTTP 400" in fallback_lines[0]
+    rows = usage_rows(usage_db)
+    assert len(rows) == 1
+    failed = json.loads(rows[0]["failed_attempts_json"])
+    assert [item["reason"] for item in failed] == ["HTTP 503", "HTTP 400"]
+    assert marker not in rows[0]["failed_attempts_json"]
+
+
 def _sse_bytes(events: list[dict[str, Any] | str]) -> bytes:
     chunks: list[str] = []
     for event in events:

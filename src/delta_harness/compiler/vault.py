@@ -132,46 +132,43 @@ _KEYWORD_SPACE_RE = re.compile(
 )
 
 # Quoted JSON-style keys (including keys/values escaped inside another JSON
-# string, e.g. ``{\"token\":\"...\"}``).  Only the value span is replaced so
-# the surrounding JSON stays syntactically valid.
-_JSON_SECRET_SUFFIX = r"(?:token|secret|password|passwd|pwd|access[_-]?key)"
-_SENSITIVE_JSON_KEY = (
-    rf"(?:"
-    rf"[A-Za-z0-9_-]*{_JSON_SECRET_SUFFIX}|"
-    rf"api[_-]?key|x[_-]?api[_-]?key|apikey|"
-    rf"secret[_-]?key|private[_-]?key|"
-    rf"auth(?:orization)?"
-    rf")"
+# string, e.g. ``{\"token\":\"...\"}``).  Key names are normalized by
+# lowercasing and removing ``_``, ``-``, ``.`` before suffix matching; only the
+# value span is replaced so the surrounding JSON stays syntactically valid.
+_JSON_SECRET_SUFFIXES = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "authorization",
+    "cookie",
+    "credential",
+    "credentials",
+)
+_JSON_KEY_CHARS = r"[A-Za-z0-9_.-]+"
+
+_PLAIN_JSON_DOUBLE_KEY_RE = re.compile(
+    rf'(?<!\\)"(?P<key>{_JSON_KEY_CHARS})"\s*:\s*'
 )
 
-_PLAIN_JSON_DOUBLE_RE = re.compile(
-    rf'(?<!\\)"(?P<key>{_SENSITIVE_JSON_KEY})"\s*:\s*'
-    r'"(?P<value>(?:\\.|[^"\\\r\n])*)"',
-    re.IGNORECASE,
+_PLAIN_JSON_SINGLE_KEY_RE = re.compile(
+    rf"(?<!\\)'(?P<key>{_JSON_KEY_CHARS})'\s*:\s*"
 )
 
-_PLAIN_JSON_SINGLE_RE = re.compile(
-    rf"(?<!\\)'(?P<key>{_SENSITIVE_JSON_KEY})'\s*:\s*"
-    r"'(?P<value>(?:\\.|[^'\\\r\n])*)'",
-    re.IGNORECASE,
-)
-
-_ESCAPED_JSON_DOUBLE_RE = re.compile(
-    rf'(?<!\\)(?P<esc>\\+)"(?P<key>{_SENSITIVE_JSON_KEY})'
+_ESCAPED_JSON_DOUBLE_KEY_RE = re.compile(
+    rf'(?<!\\)(?P<esc>\\+)"(?P<key>{_JSON_KEY_CHARS})'
     r'(?<!\\)(?P=esc)"\s*:\s*'
-    r'(?<!\\)(?P=esc)"'
-    r'(?P<value>(?:(?!(?<!\\)(?P=esc)").)*?)'
-    r'(?<!\\)(?P=esc)"',
-    re.IGNORECASE,
 )
 
-_ESCAPED_JSON_SINGLE_RE = re.compile(
-    rf"(?<!\\)(?P<esc>\\+)'(?P<key>{_SENSITIVE_JSON_KEY})"
+_ESCAPED_JSON_SINGLE_KEY_RE = re.compile(
+    rf"(?<!\\)(?P<esc>\\+)'(?P<key>{_JSON_KEY_CHARS})"
     r"(?<!\\)(?P=esc)'\s*:\s*"
-    r"(?<!\\)(?P=esc)'"
-    r"(?P<value>(?:(?!(?<!\\)(?P=esc)').)*?)"
-    r"(?<!\\)(?P=esc)'",
-    re.IGNORECASE,
 )
 
 _HEX_CANDIDATE_RE = re.compile(
@@ -195,6 +192,150 @@ _KEYWORD_STOPVALUES = {
     "redacted",
 }
 _KEYWORD_STOP_PREFIXES = ("[SEC_", "$", "{", "%", "<")
+
+
+def _is_sensitive_json_key(key: str) -> bool:
+    normalized = key.lower().replace("_", "").replace("-", "").replace(".", "")
+    if normalized == "auth":
+        return True
+    return normalized.endswith(_JSON_SECRET_SUFFIXES)
+
+
+def _plain_json_string_span(
+    text: str, pos: int, quote: str
+) -> tuple[int, int, int] | None:
+    """Return ``(content_start, content_end, after_close)`` for a quoted string."""
+    n = len(text)
+    if pos >= n or text[pos] != quote:
+        return None
+    i = pos + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return pos + 1, i, i + 1
+        if ch in "\r\n":
+            return None
+        i += 1
+    return None
+
+
+def _plain_json_array_spans(text: str, pos: int) -> list[tuple[int, int]]:
+    """Collect direct string-element content spans in the array at ``pos``."""
+    if pos >= len(text) or text[pos] != "[":
+        return []
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    containers: list[str] = []
+    i = pos
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            parsed = _plain_json_string_span(text, i, ch)
+            if parsed is None:
+                i += 1
+                continue
+            start, end, after = parsed
+            if containers and all(item == "[" for item in containers):
+                j = after
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if not (j < n and text[j] == ":"):
+                    spans.append((start, end))
+            i = after
+            continue
+        if ch in "[{":
+            containers.append(ch)
+        elif ch in "]}":
+            if containers:
+                containers.pop()
+            if not containers:
+                return spans
+        i += 1
+    return spans
+
+
+def _escaped_json_string_span(
+    text: str, pos: int, run_len: int, quote: str
+) -> tuple[int, int, int] | None:
+    """Like :func:`_plain_json_string_span` for JSON escaped inside a string."""
+    prefix = "\\" * run_len + quote
+    if not text.startswith(prefix, pos):
+        return None
+    content_start = pos + run_len + 1
+    n = len(text)
+    i = content_start
+    while i < n:
+        ch = text[i]
+        if ch == quote:
+            backslashes = 0
+            j = i - 1
+            while j >= content_start and text[j] == "\\":
+                backslashes += 1
+                j -= 1
+            if backslashes == run_len:
+                return content_start, i - run_len, i + 1
+        elif ch in "\r\n":
+            return None
+        i += 1
+    return None
+
+
+def _escaped_json_array_spans(
+    text: str, pos: int, run_len: int, quote: str
+) -> list[tuple[int, int]]:
+    """Collect direct escaped string-element spans inside an escaped array."""
+    if pos >= len(text) or text[pos] != "[":
+        return []
+    n = len(text)
+    prefix = "\\" * run_len + quote
+    spans: list[tuple[int, int]] = []
+    containers: list[str] = []
+    i = pos
+    while i < n:
+        ch = text[i]
+        if (
+            ch == "\\"
+            and text.startswith(prefix, i)
+            and (i == 0 or text[i - 1] != "\\")
+        ):
+            parsed = _escaped_json_string_span(text, i, run_len, quote)
+            if parsed is None:
+                i += 1
+                continue
+            start, end, after = parsed
+            if containers and all(item == "[" for item in containers):
+                j = after
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if not (j < n and text[j] == ":"):
+                    spans.append((start, end))
+            i = after
+            continue
+        if ch in "[{":
+            containers.append(ch)
+        elif ch in "]}":
+            if containers:
+                containers.pop()
+            if not containers:
+                return spans
+        i += 1
+    return spans
+
+
+def _append_json_value_candidate(
+    candidates: list[tuple[int, int, int]], text: str, start: int, end: int
+) -> None:
+    if end <= start:
+        return
+    value = text[start:end]
+    if value.lower() in _KEYWORD_STOPVALUES:
+        return
+    if value.startswith(_KEYWORD_STOP_PREFIXES):
+        return
+    candidates.append((start, end, 4))
 
 _LOCKFILE_NAMES = (
     "uv.lock",
@@ -369,29 +510,48 @@ class LocalTokenVault:
             candidates.append((start, end, 2))
 
         if '"' in cleaned or "'" in cleaned:
-            for pattern in (_PLAIN_JSON_DOUBLE_RE, _PLAIN_JSON_SINGLE_RE):
+            for pattern in (_PLAIN_JSON_DOUBLE_KEY_RE, _PLAIN_JSON_SINGLE_KEY_RE):
                 for match in pattern.finditer(cleaned):
-                    start, end = match.span("value")
-                    value = match.group("value")
-                    if not value:
+                    if not _is_sensitive_json_key(match.group("key")):
                         continue
-                    if value.lower() in _KEYWORD_STOPVALUES:
+                    pos = match.end()
+                    if pos >= len(cleaned):
                         continue
-                    if value.startswith(_KEYWORD_STOP_PREFIXES):
-                        continue
-                    candidates.append((start, end, 4))
+                    value_char = cleaned[pos]
+                    if value_char in ('"', "'"):
+                        parsed = _plain_json_string_span(cleaned, pos, value_char)
+                        if parsed is not None:
+                            _append_json_value_candidate(
+                                candidates, cleaned, parsed[0], parsed[1]
+                            )
+                    elif value_char == "[":
+                        for start, end in _plain_json_array_spans(cleaned, pos):
+                            _append_json_value_candidate(candidates, cleaned, start, end)
         if '\\"' in cleaned or "\\'" in cleaned:
-            for pattern in (_ESCAPED_JSON_DOUBLE_RE, _ESCAPED_JSON_SINGLE_RE):
+            for pattern, quote in (
+                (_ESCAPED_JSON_DOUBLE_KEY_RE, '"'),
+                (_ESCAPED_JSON_SINGLE_KEY_RE, "'"),
+            ):
                 for match in pattern.finditer(cleaned):
-                    start, end = match.span("value")
-                    value = match.group("value")
-                    if not value:
+                    if not _is_sensitive_json_key(match.group("key")):
                         continue
-                    if value.lower() in _KEYWORD_STOPVALUES:
+                    run_len = len(match.group("esc"))
+                    pos = match.end()
+                    if pos >= len(cleaned):
                         continue
-                    if value.startswith(_KEYWORD_STOP_PREFIXES):
-                        continue
-                    candidates.append((start, end, 4))
+                    if cleaned[pos] == "[":
+                        for start, end in _escaped_json_array_spans(
+                            cleaned, pos, run_len, quote
+                        ):
+                            _append_json_value_candidate(candidates, cleaned, start, end)
+                    else:
+                        parsed = _escaped_json_string_span(
+                            cleaned, pos, run_len, quote
+                        )
+                        if parsed is not None:
+                            _append_json_value_candidate(
+                                candidates, cleaned, parsed[0], parsed[1]
+                            )
 
         for match in _HEX_CANDIDATE_RE.finditer(cleaned):
             value = match.group(0)

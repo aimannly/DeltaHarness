@@ -717,7 +717,7 @@ def test_fallback_records_one_row_with_fallback_tier(tmp_path: Path) -> None:
         {
             "attempt": 1,
             "model": "kenari/muse-ember-1-1",
-            "reason": "9Router HTTP 400: {\"error\":\"primary down\"}",
+            "reason": "HTTP 400",
         }
     ]
 
@@ -776,6 +776,85 @@ def test_retry_and_fallback_events_include_attempt_model_and_reason(
         "kenari/muse-ember-1-1",
     ]
     assert all("503" in item["reason"] for item in failed)
+
+
+def test_retry_and_fallback_event_reasons_omit_error_body(tmp_path: Path) -> None:
+    marker = "marker-7f3a9c"
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(503, json={"error": marker, "detail": marker})
+        return json_response(
+            {
+                "id": "reason-1",
+                "model": "kenari/muse-ember-1-1",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5000, "completion_tokens": 50},
+            }
+        )
+
+    events: list[RouterAttemptEvent] = []
+    client, db_path = make_client(
+        tmp_path, handler, max_retries=1, on_attempt_event=events.append
+    )
+    result = asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "reason"}],
+            request_id="req-reason-retry",
+        )
+    )
+    assert result.attempts == 2
+    assert [event.reason for event in events] == ["HTTP 503"]
+    assert all(marker not in event.reason for event in events)
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    failed = json.loads(rows[0]["failed_attempts_json"])
+    assert failed == [
+        {
+            "attempt": 1,
+            "model": "kenari/muse-ember-1-1",
+            "reason": "HTTP 503",
+        }
+    ]
+    assert marker not in rows[0]["failed_attempts_json"]
+    assert marker not in json.dumps([dict(row) for row in rows], ensure_ascii=False)
+
+
+def test_transport_failure_reason_is_error_class_without_message(
+    tmp_path: Path,
+) -> None:
+    marker = "marker-transport-7f3a"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(marker)
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+    with pytest.raises(Exception):
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "offline"}],
+                request_id="req-reason-transport",
+                allow_fallback=False,
+            )
+        )
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    failed = json.loads(rows[0]["failed_attempts_json"])
+    assert failed == [
+        {
+            "attempt": 1,
+            "model": "kenari/muse-ember-1-1",
+            "reason": "RouterTransportError",
+        }
+    ]
+    assert marker not in rows[0]["failed_attempts_json"]
 
 
 def test_total_failure_records_one_failed_row(tmp_path: Path) -> None:
@@ -1183,7 +1262,7 @@ def test_http_error_json_secret_scrubbed_and_failed_attempts_json_valid(
     failed = json.loads(failed_raw)
     assert isinstance(failed, list) and len(failed) == 1
     assert secret not in failed_raw
-    assert "[SEC_" in failed[0]["reason"]
+    assert failed[0]["reason"] == "HTTP 400"
 
 
 @pytest.mark.parametrize("stream", [False, True])

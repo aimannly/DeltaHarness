@@ -162,6 +162,97 @@ def test_json_usage_token_keys_with_string_values_are_not_redacted() -> None:
     assert result.text == payload
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "NINE_ROUTER_API_KEY",
+        "x-goog-api-key",
+        "aws_private_key",
+        "DJANGO_SECRET_KEY",
+        "proxy-authorization",
+        "set-cookie",
+        "credentials",
+        "credential",
+        "passphrase",
+        "cookie",
+        "auth",
+        "com.example.access_token",
+    ],
+)
+def test_json_normalized_sensitive_key_names_are_redacted(key: str) -> None:
+    vault = make_vault()
+    payload = json.dumps({key: "abcdefgh12345678"})
+    result = vault.scrub(payload)
+    assert "abcdefgh12345678" not in result.text
+    parsed = json.loads(result.text)
+    assert PLACEHOLDER_RE.fullmatch(parsed[key])
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "key",
+        "max_tokens",
+        "prompt_tokens",
+        "total_tokens",
+        "sort_key",
+        "primary_key",
+        "cache_key",
+        "public_key",
+        "oauth",
+        "token_type",
+        "author",
+    ],
+)
+def test_json_normalized_safe_key_names_are_not_redacted(key: str) -> None:
+    vault = make_vault()
+    payload = json.dumps({key: "abcdefgh12345678"})
+    result = vault.scrub(payload)
+    assert result.text == payload
+
+
+def test_json_sensitive_array_values_are_redacted_and_valid() -> None:
+    vault = make_vault()
+    payload = json.dumps(
+        {
+            "api_key": ["abcdefgh12345678", "ijklmnop98765432"],
+            "items": [{"set-cookie": ["qrstuvwx12345678"]}],
+        }
+    )
+    result = vault.scrub(payload)
+    assert "abcdefgh12345678" not in result.text
+    assert "ijklmnop98765432" not in result.text
+    assert "qrstuvwx12345678" not in result.text
+    parsed = json.loads(result.text)
+    assert all(PLACEHOLDER_RE.fullmatch(value) for value in parsed["api_key"])
+    assert PLACEHOLDER_RE.fullmatch(parsed["items"][0]["set-cookie"][0])
+
+
+def test_json_sensitive_array_does_not_redact_nested_safe_key() -> None:
+    vault = make_vault()
+    payload = json.dumps({"api_key": [{"key": "abcdefgh12345678"}]})
+    result = vault.scrub(payload)
+    assert result.text == payload
+
+
+@pytest.mark.parametrize("nesting", [1, 2])
+def test_escaped_json_sensitive_array_values_are_redacted(nesting: int) -> None:
+    vault = make_vault()
+    secret = 'abc"def12345678'
+    payload = json.dumps({"NINE_ROUTER_API_KEY": [secret]})
+    for _ in range(nesting):
+        payload = json.dumps({"payload": payload})
+
+    result = vault.scrub(payload)
+    assert "def12345678" not in result.text
+    assert secret not in result.text
+    decoded: object = json.loads(result.text)
+    while isinstance(decoded, dict) and "payload" in decoded:
+        decoded = json.loads(decoded["payload"])
+    assert isinstance(decoded, dict)
+    assert PLACEHOLDER_RE.fullmatch(decoded["NINE_ROUTER_API_KEY"][0])
+
+
 @pytest.mark.parametrize("nesting", [1, 2])
 def test_nested_json_password_with_escaped_quote_is_fully_redacted(
     nesting: int,
