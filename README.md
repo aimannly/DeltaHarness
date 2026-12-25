@@ -1,12 +1,15 @@
-# DeltaHarness (`v0.3`)
+# DeltaHarness (`v0.4.0`)
 
 Harness coding single-lane hemat token untuk Windows, dengan gateway lokal **9Router**
-(`http://localhost:20128/v1`, kompatibel OpenAI Chat Completions). Fase `v0.1`
-mencakup adapter 9Router + telemetri, ledger SQLite, Action Receipts (`RCPT-XX`),
-Tier 0 pre-compiler, Local Token Vault, Path Guard, Guard anggaran/loop/konteks,
-CLI/TUI dengan Meter Token, dan benchmark A/B/C. Fase `v0.3` menambahkan AST Zoom
-Lens (`read_zoom`), `patch_symbol`, repo map L0, dan JIT Rule Injector untuk
-`AGENTS.md`/`SECURITY.md`/`AGENT_LEARNINGS.md` serta `AGENTS_CHECKPOINT.md`.
+(`http://localhost:20128/v1`, kompatibel OpenAI Chat Completions).
+
+Fitur inti mencakup adapter 9Router dengan streaming/retry/fallback dan telemetri,
+ledger SQLite, Action Receipts (`RCPT-XX`), Tier 0 pre-compiler, Local Token Vault,
+Path Guard, Guard anggaran/loop/konteks, kapsul konteks 3-layer dengan resume sesi,
+CLI/TUI dengan Meter Token, AST Zoom Lens (`read_zoom`) multi-simbol, `patch_symbol`,
+`ripgrep`, repo map L0, JIT Rule Injector, laporan usage `/usage` (FR-14), serta
+kesadaran token/budget (FR-16..20). Fase `v0.4` juga memperkuat hardening
+vault, SSE, telemetri, dan alur streaming dari temuan audit.
 
 ## Prasyarat
 
@@ -41,45 +44,70 @@ seperti placeholder, dan tidak pernah mencetak nilai key.
 ## Menjalankan tes
 
 ```powershell
-uv run pytest
+uv run pytest -q
 ```
+
+Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
+**625 passed**.
 
 ## Menjalankan CLI/TUI
 
 ```powershell
 uv run delta-harness
 uv run delta-harness status
+uv run delta-harness info
+uv run delta-harness --session S-123
+uv run delta-harness --prompt "jelaskan struktur proyek" --non-interactive
+uv run delta-harness export --output audit.json
 uv run delta-harness --help
 ```
 
 - Default model: `models.executor` (`kenari/muse-ember-1-1`). Override dengan
   `--model` atau `--config`.
+- `--session`/`-s <id>` membuat sesi baru atau melanjutkan sesi yang sudah ada.
+  Resume memvalidasi `pinned_prefix_hash` (model, system prompt, toolset, versi);
+  mismatch menghasilkan error yang jelas, bukan crash. Riwayat pesan dan pasangan
+  tool-call direkonstruksi dari ledger tanpa `insert_session` ganda.
 - Toolset terkunci per sesi: `read_file`, `write_file`, `replace_text`, `shell`,
   `inspect_receipt`, `rehydrate_ref`, `read_zoom`, `patch_symbol`, `ripgrep`.
 - Setiap pesan pengguna membuat `task_id` di `.delta_harness/ledger.db`
-  (`execution_transcript` + `tasks`).
+  (`execution_transcript` + `tasks`). Status task mencakup `active`, `completed`,
+  `paused`, dan `cancelled` (termasuk saat `KeyboardInterrupt`/`CancelledError`).
 - `--non-interactive` atau `-p/--prompt` hanya untuk query non-shell; perintah
   shell dan path terproteksi tetap ditolak bila tidak ada konfirmasi manual.
+- Slash command interaktif: `/usage [1|7|14|30]` dan `/context` (keduanya lokal,
+  tidak memanggil LLM).
+- Output streaming selalu discrub vault; token yang berpotensi menjadi bagian
+  secret ditahan sampai aman, sehingga secret yang terpecah antar-chunk tidak
+  bocor ke konsol.
 - Meter Token menampilkan pemakaian konteks vs `context_limit`, cache hit ratio,
-  turn/budget tugas, dan **estimasi** biaya sesi dalam IDR (ditandai estimasi;
-  tampil `tidak diketahui` bila usage/tarif tidak tersedia). Kolom
-  `global_usage.db.cost_usd_est` tetap `NULL` di `v0.1`.
+  turn/budget tugas, dan **estimasi** biaya sesi dalam IDR/currency model (ditandai
+  estimasi; tampil `tidak diketahui` bila usage/tarif tidak tersedia).
+- `export` mengekspor turn yang sudah discrub per lane, hash file, dan output
+  receipt dalam JSON; `status`/`info` menampilkan path config/DB, model aktif,
+  gateway, dan status `NINE_ROUTER_API_KEY` tanpa pernah mencetak nilainya.
 
 ## Baca/tulis hemat & JIT (`v0.3`)
 
 - **AST Zoom Lens (`read_zoom`)**: `level` `L0` (map simbol + rentang baris),
-  `L1` (interface/import/docstring), `L2` (body penuh satu simbol), dan `L3`
-  (raw penuh). Python memakai `ast`; JS/TS memakai scanner lokal tanpa dependency
-  eksternal dengan fallback regex. Parse error dikembalikan sebagai fallback
-  berisi nomor baris dan penanda area error. Hasil `read_zoom` discrub vault,
-  dibatasi receipt/output guard, dan tercatat di File Ledger; `[REF:]` untuk
-  pembacaan sebagian hanya dikembalikan bila rentang yang diminta sudah tercakup
-  range terlihat aktif.
+  `L1` (interface/import/docstring), `L2` (body penuh satu atau beberapa simbol
+  via `symbol="foo,bar"` atau newline), dan `L3` (raw penuh). Python memakai
+  `ast`; JS/TS memakai scanner lokal tanpa dependency eksternal dengan fallback
+  regex. Parse error dikembalikan sebagai fallback berisi nomor baris dan penanda
+  area error; fallback malformed tidak menandai baris sebagai visible. Hasil
+  `read_zoom` discrub vault, dibatasi receipt/output guard, dan tercatat di File
+  Ledger; L2 multi-simbol mencatat union rentang eksak per simbol (bukan rentang
+  pembungkus), dan `[REF:]` parsial hanya dikembalikan bila semua subrange yang
+  diminta sudah tercakup range terlihat aktif.
 - **`patch_symbol`**: mengganti satu simbol dari deklarasi penuh, body-only, atau
   unified diff (Python/JS/TS). Placeholder vault hanya di-restore bila berasal
   dari file target, sintaks divalidasi sebelum file ditimpa, Path Guard dan
   konfirmasi path terproteksi tetap berlaku, dan File Ledger disinkronkan dengan
   hash baru serta visible range diinvalidasi (`in_active_context=False`).
+- **`ripgrep`**: pencarian teks read-only di workspace memakai `rg` bila tersedia
+  (fallback regex Python per baris bila tidak ada), menghormati `watcher_ignore`,
+  `guard.deny_paths`, `glob`, `case_sensitive`, dan `max_results`, serta menyimpan
+  output besar sebagai receipt `RCPT-XX` setelah discrub vault.
 - **Repo Map L0**: ringkasan deterministik isi workspace (export/class/signature,
   heading Markdown, key JSON) yang discrub vault, mengecualikan pola
   `watcher_ignore` dan `guard.deny_paths`, disimpan di `epoch_snapshots.repo_map_l0`, dan tampil
@@ -95,6 +123,68 @@ uv run delta-harness --help
 - **`AGENTS_CHECKPOINT.md`**: dimuat terbatas (~600 token / ~60 baris) hanya pada
   Blok 2 (Epoch Snapshot) Turn 1 sesi baru dan otomatis dilepas setelah Epoch
   Flush pertama.
+
+## Kapsul konteks, File Ledger & resume sesi (`v0.4`)
+
+- **Kapsul 3-layer**: `pinned_prefix` (versi, model, system prompt, hash toolset),
+  `frozen` (snapshot epoch, repo map L0, handoff checkpoint), dan `window`
+  (transcript aktif). Ambang flush = `context_limit - output_limit -
+  safety_margin_tokens` (default `120000 - 16000 - 4000 = 100000` token). Flush
+  epoch bersifat atomik dan membuat snapshot baru; capsule yang tetap melebihi
+  ambang dilaporkan eksplisit sebagai over-cap.
+- **File Ledger**: pembacaan ulang konten yang sama mengembalikan `[REF:]` hanya
+  jika seluruh rentang yang diminta sudah visible di lane aktif. Perubahan
+  eksternal kecil (<50% estimasi token full file) dikirim sebagai unified diff;
+  rentang visible dicatat dari hunk new-side diff yang benar-benar dikirim.
+  Request diff full-file mempertahankan perilaku legacy visible penuh. Validasi
+  rentang ketat: `start < 1`, `end < start`, `start/end > total`, atau rentang
+  non-sentinel pada file kosong ditolak (pembacaan seluruh file kosong tetap
+  didukung).
+- **Resume/restart**: sesi yang dibuka kembali memakai `resume_session` dan
+  `reconstruct_capsule_on_restart` untuk membangun ulang pesan system + window
+  beserta pasangan tool-call/result; snapshot epoch awal hanya dibuat bila belum
+  ada. `close()` idempoten dan menutup koneksi SQLite serta `aclose()` klien milik
+  sendiri (bukan klien eksternal yang diinjeksi).
+
+## Laporan Usage & kesadaran token (`v0.4`)
+
+### Usage report & CSV (FR-14)
+
+```powershell
+uv run delta-harness usage --days 7
+uv run delta-harness usage --days 14 --csv --output usage.csv
+uv run delta-harness usage --days 1 --today 2026-12-24 --rate 16000
+```
+
+- Rentang yang didukung: `1`, `7`, `14`, dan `30` hari (inklusif). Opsi lain:
+  `--usage-db`, `--config`, `--rate`, `--rate-date`, `--today`, `--output`.
+- Laporan hanya membaca baris `source='delta_harness'` agar tidak dobel dengan
+  sumber lain, dan menampilkan nama sumber pada header sesuai laporan.
+- Biaya bersifat **estimasi**: `cost_usd_est` telemetri bila ada, selain itu
+  harga `models.*` di config atau `model_pricing_history`; kurs diambil dari
+  `exchange_rates` terbaru dengan tanggal `<= recorded_date`. Field harga/kurs
+  `null` atau invalid tidak membuat crash; nilai yang tidak diketahui ditampilkan
+  `tidak diketahui`/sel kosong. Jika sebagian event known dan sebagian unknown,
+  subtotal known tetap dipertahankan.
+- CSV memakai 14 kolom: `date, source, provider, model, agent_tier, requests, input_tokens, cached_tokens, output_tokens, cost_usd, cost_idr, usd_idr_rate, rate_date, usage_status`.
+- Formatter teks/CSV selalu discrub vault (memakai `LocalTokenVault` baru bila
+  vault tidak diberikan). Slash interaktif `/usage [1|7|14|30]` mencetak laporan
+  lokal tanpa memanggil LLM.
+
+### Awareness & budget (FR-16..20)
+
+- `/context` menampilkan estimasi token dalam 5 bagian: **System prompt**,
+  **Skema tool** (schema yang benar-benar dikirim setelah `denied_tools`), **File**,
+  **Log**, dan **Riwayat**. Semua angka diberi label estimasi.
+- `PreSendEstimator` memberi peringatan sebelum `client.chat` jika estimasi
+  request > 2× median sesi.
+- `BudgetGuard` memberi peringatan 50%/80% sekali per ambang. Ambang tugas reset
+  tiap task; ambang harian sekali per guard/sesi dan membaca telemetri
+  `global_usage.db`.
+- `CacheBreakAlarm` memberi peringatan bila cache hit turun >30 poin dan
+  membandingkan `pinned_prefix_hash` untuk mendeteksi perubahan prefix.
+- `TaskTokenSummary` mencetak total token task beserta 3 sumber terbesar saat task
+  selesai.
 
 ## Benchmark A/B/C
 
@@ -210,29 +300,51 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 
 ## Keamanan (penting)
 
-- **Sandbox OS belum ada di `v0.1`.** Setiap perintah `shell` wajib menampilkan
-  perintah utuh dan meminta **konfirmasi manual** pengguna sebelum dijalankan;
-  selain `y`/`yes` (termasuk EOF / non-interaktif) dianggap ditolak.
+- **Sandbox OS belum ada.** Setiap perintah `shell` wajib menampilkan perintah
+  utuh dan meminta **konfirmasi manual** pengguna sebelum dijalankan; selain
+  `y`/`yes` (termasuk EOF / non-interaktif) dianggap ditolak.
 - Environment subprocess dibersihkan: `NINE_ROUTER_API_KEY` dan variabel sensitif
   lain tidak diwariskan; `PYTHONUTF8=1` dipaksa.
 - `harness.config.json` dan `.delta_harness/**` tidak pernah bisa ditulis tool.
   Path terproteksi (`AGENTS.md`, `SECURITY.md`, `.git/**`, file CI,
   `package.json`, `pyproject.toml`, dll.) butuh konfirmasi manual.
-- Secret diganti placeholder `[SEC_XX]` oleh Local Token Vault sebelum dikirim ke
-  model atau disimpan ke SQLite. Placeholder hanya boleh di-restore saat menulis
-  balik ke file asal; argumen shell dan HTTP tidak pernah menerima placeholder.
+- **Local Token Vault**: secret diganti placeholder `[SEC_XX]` sebelum keluar ke
+  model, konsol streaming, atau SQLite. Deteksi mencakup prefix umum, credential
+  URL, keyword assignment (nilai ber-kutip/bertanda baca, prefix env/underscore,
+  auth scheme tak dikenal, bentuk plural), JSON/repr bersarang (termasuk string
+  polos dan escape `\"`/`\'`/`\u0022`/`\u0027`), serta key JSON dengan Unicode,
+  spasi, atau plural melalui normalisasi—tanpa menambah nama suffix/allowlist
+  baru. Placeholder `[SEC_n]` single-digit maupun multi-digit dikenali guard;
+  restore hanya boleh ke file asal, sedangkan argumen shell dan HTTP tidak pernah
+  menerima placeholder.
+- **Streaming aman**: delta yang memecah secret antar-chunk ditahan dan discrub
+  sebagai satu konteks sebelum dicetak; retry/fallback tidak menduplikasi output
+  yang sudah ditampilkan dan delta setelah partial yang gagal tidak diputar ulang.
+- **Router & telemetri**: nilai `NINE_ROUTER_API_KEY` diredaksi eksplisit dari
+  pesan error/HTTP/transport/SSE sebelum `vault.scrub`; parser SSE mendukung
+  `data:` multi-line, comment/non-data lines, dan melaporkan JSON malformed atau
+  event `error` sebagai `RouterError` yang sudah discrub. Setiap request logis
+  mencatat tepat satu baris usage (sukses, retry, fallback, gagal, maupun
+  exception callback/validasi); identifier seperti `request_id`, `session_id`,
+  `project_hash`, `gateway_version`, `lane`, dan `flush_reason` discrub sebelum
+  disimpan/didedup. Baris usage hanya dianggap dobel jika `source` dan
+  `request_id` (hasil scrub) sama.
+- **Guard loop**: placeholder `[SEC_1]`/`[SEC_42]` dinormalisasi sehingga
+  perubahan ID tidak bisa mem-bypass deteksi error berulang.
 - `PRD.md` bersifat frozen; jangan diubah tanpa izin pemilik.
 
 ## Struktur singkat
 
 | Path | Isi |
 | --- | --- |
-| `src/delta_harness/router.py` | Adapter 9Router, normalisasi usage, telemetri FR-05 |
-| `src/delta_harness/ledger/` | Skema + helper SQLite (`ledger.db`, `global_usage.db`) |
-| `src/delta_harness/compiler/` | Local Token Vault + Tier 0 pre-compiler + `repo_map` L0 + `jit_rules` |
-| `src/delta_harness/tools/` | `path_guard`, `receipts`, `files`, `shell`, `schemas`, `ast_zoom`, `read_zoom`, `patch_symbol` |
-| `src/delta_harness/guard.py` | FR-11: budget, loop guard, pagar konteks |
-| `src/delta_harness/cli.py` | CLI/TUI single-lane + Meter Token |
+| `src/delta_harness/router.py` | Adapter 9Router: streaming/SSE, retry/fallback, normalisasi usage, redaksi error, telemetri FR-05 |
+| `src/delta_harness/usage.py` | Laporan usage 1/7/14/30 hari, estimasi biaya & kurs, teks/CSV (FR-14) |
+| `src/delta_harness/awareness.py` | `/context`, PreSendEstimator, CacheBreakAlarm, budget warning, TaskTokenSummary (FR-16..20) |
+| `src/delta_harness/ledger/` | Skema + helper SQLite (`ledger.db`, `global_usage.db`), kapsul 3-layer, epoch flush, File Ledger |
+| `src/delta_harness/compiler/` | Local Token Vault, Tier 0 pre-compiler, `repo_map` L0, `jit_rules`, helper ignore/glob |
+| `src/delta_harness/tools/` | `path_guard`, `receipts`, `files`, `shell`, `schemas`, `ast_zoom`, `read_zoom`, `patch_symbol`, `ripgrep` |
+| `src/delta_harness/guard.py` | FR-11: budget, loop guard, pagar konteks, normalisasi error |
+| `src/delta_harness/cli.py` | CLI/TUI single-lane, resume sesi, Meter Token, `/usage`, `/context`, export |
 | `benchmarks/bench_ab.py` | Benchmark A/B/C (mock & live) |
 | `benchmarks/bench_compare.py` | Benchmark 3-harness × 3 skenario (mock & live, Gate v0.1) |
 | `benchmarks/compare_*.py` | Fixture + pytest asli, adapter/provisioning OpenCode 2.6.4/DCP 3.2.2, agregasi & Gate |
