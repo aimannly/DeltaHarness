@@ -134,10 +134,14 @@ _KEYWORD_SPACE_RE = re.compile(
 # Quoted JSON-style keys (including keys/values escaped inside another JSON
 # string, e.g. ``{\"token\":\"...\"}``).  Only the value span is replaced so
 # the surrounding JSON stays syntactically valid.
+_JSON_SECRET_SUFFIX = r"(?:token|secret|password|passwd|pwd|access[_-]?key)"
 _SENSITIVE_JSON_KEY = (
-    r"(?:api[_-]?key|apikey|x[_-]?api[_-]?key|access[_-]?key|secret[_-]?key|"
-    r"private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"client[_-]?secret|auth(?:orization)?|token|secret|password|passwd|pwd|key)"
+    rf"(?:"
+    rf"[A-Za-z0-9_-]*{_JSON_SECRET_SUFFIX}|"
+    rf"api[_-]?key|x[_-]?api[_-]?key|apikey|"
+    rf"secret[_-]?key|private[_-]?key|"
+    rf"auth(?:orization)?"
+    rf")"
 )
 
 _PLAIN_JSON_DOUBLE_RE = re.compile(
@@ -153,14 +157,20 @@ _PLAIN_JSON_SINGLE_RE = re.compile(
 )
 
 _ESCAPED_JSON_DOUBLE_RE = re.compile(
-    rf'\\+"(?P<key>{_SENSITIVE_JSON_KEY})\\+"\s*:\s*'
-    r'\\+"(?P<value>[^"\\\r\n]*)\\+"',
+    rf'(?<!\\)(?P<esc>\\+)"(?P<key>{_SENSITIVE_JSON_KEY})'
+    r'(?<!\\)(?P=esc)"\s*:\s*'
+    r'(?<!\\)(?P=esc)"'
+    r'(?P<value>(?:(?!(?<!\\)(?P=esc)").)*?)'
+    r'(?<!\\)(?P=esc)"',
     re.IGNORECASE,
 )
 
 _ESCAPED_JSON_SINGLE_RE = re.compile(
-    rf"\\+'(?P<key>{_SENSITIVE_JSON_KEY})\\+'\s*:\s*"
-    r"\\+'(?P<value>[^'\\\r\n]*)\\+'",
+    rf"(?<!\\)(?P<esc>\\+)'(?P<key>{_SENSITIVE_JSON_KEY})"
+    r"(?<!\\)(?P=esc)'\s*:\s*"
+    r"(?<!\\)(?P=esc)'"
+    r"(?P<value>(?:(?!(?<!\\)(?P=esc)').)*?)"
+    r"(?<!\\)(?P=esc)'",
     re.IGNORECASE,
 )
 

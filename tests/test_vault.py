@@ -129,6 +129,59 @@ def test_json_usage_token_numbers_are_not_redacted() -> None:
     assert PLACEHOLDER_RE.fullmatch(parsed["token"])
 
 
+def test_json_plain_key_is_not_sensitive() -> None:
+    vault = make_vault()
+    for payload in ('{"key": "enter"}', '{"key":"user_id"}'):
+        result = vault.scrub(payload)
+        assert result.text == payload
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["session_token", "id_token", "aws_secret_access_key"],
+)
+def test_json_prefixed_sensitive_keys_are_redacted(key: str) -> None:
+    vault = make_vault()
+    payload = json.dumps({key: "abcdefgh12345678"})
+    result = vault.scrub(payload)
+    assert "abcdefgh12345678" not in result.text
+    parsed = json.loads(result.text)
+    assert PLACEHOLDER_RE.fullmatch(parsed[key])
+
+
+def test_json_usage_token_keys_with_string_values_are_not_redacted() -> None:
+    vault = make_vault()
+    payload = json.dumps(
+        {
+            "max_tokens": "12345",
+            "prompt_tokens": "23456",
+            "completion_tokens": "34567",
+        }
+    )
+    result = vault.scrub(payload)
+    assert result.text == payload
+
+
+@pytest.mark.parametrize("nesting", [1, 2])
+def test_nested_json_password_with_escaped_quote_is_fully_redacted(
+    nesting: int,
+) -> None:
+    vault = make_vault()
+    secret = 'abc"def12345678'
+    payload = json.dumps({"password": secret})
+    for _ in range(nesting):
+        payload = json.dumps({"payload": payload})
+
+    result = vault.scrub(payload)
+    assert "def12345678" not in result.text
+    assert secret not in result.text
+    decoded: object = json.loads(result.text)
+    while isinstance(decoded, dict) and "payload" in decoded:
+        decoded = json.loads(decoded["payload"])
+    assert isinstance(decoded, dict)
+    assert PLACEHOLDER_RE.fullmatch(decoded["password"])
+
+
 def test_hex_and_base64_entropy_detection() -> None:
     vault = make_vault()
     high_hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
