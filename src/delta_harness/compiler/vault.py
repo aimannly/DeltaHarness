@@ -151,25 +151,18 @@ _JSON_SECRET_SUFFIXES = (
     "credential",
     "credentials",
 )
-_JSON_KEY_CHARS = r"[A-Za-z0-9_.-]+"
-
-_PLAIN_JSON_DOUBLE_KEY_RE = re.compile(
-    rf'(?<!\\)"(?P<key>{_JSON_KEY_CHARS})"\s*:\s*'
-)
-
-_PLAIN_JSON_SINGLE_KEY_RE = re.compile(
-    rf"(?<!\\)'(?P<key>{_JSON_KEY_CHARS})'\s*:\s*"
-)
-
-_ESCAPED_JSON_DOUBLE_KEY_RE = re.compile(
-    rf'(?<!\\)(?P<esc>\\+)"(?P<key>{_JSON_KEY_CHARS})'
-    r'(?<!\\)(?P=esc)"\s*:\s*'
-)
-
-_ESCAPED_JSON_SINGLE_KEY_RE = re.compile(
-    rf"(?<!\\)(?P<esc>\\+)'(?P<key>{_JSON_KEY_CHARS})"
-    r"(?<!\\)(?P=esc)'\s*:\s*"
-)
+_JSON_KEY_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+\Z")
+_JSON_SIMPLE_ESCAPES = {
+    '"': '"',
+    "'": "'",
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
 
 _HEX_CANDIDATE_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{16,}(?![0-9A-Za-z])"
@@ -222,111 +215,168 @@ def _plain_json_string_span(
     return None
 
 
-def _plain_json_array_spans(text: str, pos: int) -> list[tuple[int, int]]:
-    """Collect direct string-element content spans in the array at ``pos``."""
-    if pos >= len(text) or text[pos] != "[":
-        return []
+def _json_unescape_with_map(raw: str) -> tuple[str, list[int]]:
+    """Decode JSON-style escapes and map each decoded offset back to ``raw``."""
+    decoded: list[str] = []
+    offsets: list[int] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\" or i + 1 >= n:
+            decoded.append(ch)
+            offsets.append(i)
+            i += 1
+            continue
+        esc = raw[i + 1]
+        if esc == "u" and i + 5 < n:
+            try:
+                decoded_char = chr(int(raw[i + 2 : i + 6], 16))
+            except ValueError:
+                pass
+            else:
+                decoded.append(decoded_char)
+                offsets.append(i)
+                i += 6
+                continue
+        mapped = _JSON_SIMPLE_ESCAPES.get(esc)
+        if mapped is None:
+            mapped = esc
+        decoded.append(mapped)
+        offsets.append(i)
+        i += 2
+    offsets.append(n)
+    return "".join(decoded), offsets
+
+
+def _scan_embedded_json_string(
+    text: str,
+    start: int,
+    end: int,
+    candidates: list[tuple[int, int, int]],
+    span_map: list[int] | None,
+) -> None:
+    raw = text[start:end]
+    if ":" not in raw:
+        return
+    if '\\"' not in raw and "\\'" not in raw:
+        return
+    decoded, local_map = _json_unescape_with_map(raw)
+    if span_map is None:
+        child_map = [start + offset for offset in local_map]
+    else:
+        child_map = [span_map[start + offset] for offset in local_map]
+    _scan_json_layer(decoded, candidates, child_map)
+
+
+def _scan_json_layer(
+    text: str,
+    candidates: list[tuple[int, int, int]],
+    span_map: list[int] | None = None,
+) -> None:
+    """Scan one JSON layer in a single pass with a container stack."""
     n = len(text)
-    spans: list[tuple[int, int]] = []
-    containers: list[str] = []
-    i = pos
+    if n == 0:
+        return
+    # Frame: [container_kind, inside_sensitive_value, pending_sensitive_value]
+    stack: list[list[object]] = [["root", False, False]]
+    i = 0
     while i < n:
         ch = text[i]
         if ch in ('"', "'"):
+            if i > 0 and text[i - 1] == "\\":
+                i += 1
+                continue
             parsed = _plain_json_string_span(text, i, ch)
             if parsed is None:
                 i += 1
                 continue
             start, end, after = parsed
-            if containers and all(item == "[" for item in containers):
-                j = after
-                while j < n and text[j] in " \t\r\n":
-                    j += 1
-                if not (j < n and text[j] == ":"):
-                    spans.append((start, end))
-            i = after
-            continue
-        if ch in "[{":
-            containers.append(ch)
-        elif ch in "]}":
-            if containers:
-                containers.pop()
-            if not containers:
-                return spans
-        i += 1
-    return spans
-
-
-def _escaped_json_string_span(
-    text: str, pos: int, run_len: int, quote: str
-) -> tuple[int, int, int] | None:
-    """Like :func:`_plain_json_string_span` for JSON escaped inside a string."""
-    prefix = "\\" * run_len + quote
-    if not text.startswith(prefix, pos):
-        return None
-    content_start = pos + run_len + 1
-    n = len(text)
-    i = content_start
-    while i < n:
-        ch = text[i]
-        if ch == quote:
-            backslashes = 0
-            j = i - 1
-            while j >= content_start and text[j] == "\\":
-                backslashes += 1
-                j -= 1
-            if backslashes == run_len:
-                return content_start, i - run_len, i + 1
-        elif ch in "\r\n":
-            return None
-        i += 1
-    return None
-
-
-def _escaped_json_array_spans(
-    text: str, pos: int, run_len: int, quote: str
-) -> list[tuple[int, int]]:
-    """Collect direct escaped string-element spans inside an escaped array."""
-    if pos >= len(text) or text[pos] != "[":
-        return []
-    n = len(text)
-    prefix = "\\" * run_len + quote
-    spans: list[tuple[int, int]] = []
-    containers: list[str] = []
-    i = pos
-    while i < n:
-        ch = text[i]
-        if (
-            ch == "\\"
-            and text.startswith(prefix, i)
-            and (i == 0 or text[i - 1] != "\\")
-        ):
-            parsed = _escaped_json_string_span(text, i, run_len, quote)
-            if parsed is None:
-                i += 1
+            j = after
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            frame = stack[-1]
+            content = text[start:end]
+            if j < n and text[j] == ":":
+                frame[2] = bool(
+                    content
+                    and _JSON_KEY_NAME_RE.fullmatch(content)
+                    and _is_sensitive_json_key(content)
+                )
+                i = after
                 continue
-            start, end, after = parsed
-            if containers and all(item == "[" for item in containers):
-                j = after
-                while j < n and text[j] in " \t\r\n":
-                    j += 1
-                if not (j < n and text[j] == ":"):
-                    spans.append((start, end))
+            sensitive = bool(frame[1] or frame[2])
+            frame[2] = False
+            if sensitive:
+                _append_json_value_candidate(candidates, text, start, end, span_map)
+            else:
+                _scan_embedded_json_string(
+                    text, start, end, candidates, span_map
+                )
             i = after
             continue
-        if ch in "[{":
-            containers.append(ch)
-        elif ch in "]}":
-            if containers:
-                containers.pop()
-            if not containers:
-                return spans
+        if ch in "{[":
+            frame = stack[-1]
+            sensitive = bool(frame[1] or frame[2])
+            frame[2] = False
+            stack.append([ch, sensitive, False])
+            i += 1
+            continue
+        if ch in "}]":
+            if len(stack) > 1:
+                stack.pop()
+            else:
+                stack[-1][2] = False
+            i += 1
+            continue
+        if ch == ",":
+            stack[-1][2] = False
+            i += 1
+            continue
+        if ch == ":" or ch.isspace():
+            i += 1
+            continue
+        stack[-1][2] = False
         i += 1
-    return spans
+
+
+def _has_raw_escaped_quotes(text: str) -> bool:
+    """Return True when escaped-quote JSON appears outside plain strings."""
+    if '\\"' not in text and "\\'" not in text:
+        return False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'") and (i == 0 or text[i - 1] != "\\"):
+            parsed = _plain_json_string_span(text, i, ch)
+            if parsed is not None:
+                i = parsed[2]
+                continue
+        if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'"):
+            return True
+        i += 1
+    return False
+
+
+def _collect_json_candidates(
+    text: str, candidates: list[tuple[int, int, int]]
+) -> None:
+    if '"' not in text and "'" not in text:
+        return
+    if _has_raw_escaped_quotes(text):
+        decoded, raw_map = _json_unescape_with_map(text)
+        _scan_json_layer(decoded, candidates, raw_map)
+    else:
+        _scan_json_layer(text, candidates)
 
 
 def _append_json_value_candidate(
-    candidates: list[tuple[int, int, int]], text: str, start: int, end: int
+    candidates: list[tuple[int, int, int]],
+    text: str,
+    start: int,
+    end: int,
+    span_map: list[int] | None,
 ) -> None:
     if end <= start:
         return
@@ -335,6 +385,11 @@ def _append_json_value_candidate(
         return
     if value.startswith(_KEYWORD_STOP_PREFIXES):
         return
+    if span_map is not None:
+        start = span_map[start]
+        end = span_map[end]
+        if end <= start:
+            return
     candidates.append((start, end, 4))
 
 _LOCKFILE_NAMES = (
@@ -509,49 +564,7 @@ class LocalTokenVault:
                 continue
             candidates.append((start, end, 2))
 
-        if '"' in cleaned or "'" in cleaned:
-            for pattern in (_PLAIN_JSON_DOUBLE_KEY_RE, _PLAIN_JSON_SINGLE_KEY_RE):
-                for match in pattern.finditer(cleaned):
-                    if not _is_sensitive_json_key(match.group("key")):
-                        continue
-                    pos = match.end()
-                    if pos >= len(cleaned):
-                        continue
-                    value_char = cleaned[pos]
-                    if value_char in ('"', "'"):
-                        parsed = _plain_json_string_span(cleaned, pos, value_char)
-                        if parsed is not None:
-                            _append_json_value_candidate(
-                                candidates, cleaned, parsed[0], parsed[1]
-                            )
-                    elif value_char == "[":
-                        for start, end in _plain_json_array_spans(cleaned, pos):
-                            _append_json_value_candidate(candidates, cleaned, start, end)
-        if '\\"' in cleaned or "\\'" in cleaned:
-            for pattern, quote in (
-                (_ESCAPED_JSON_DOUBLE_KEY_RE, '"'),
-                (_ESCAPED_JSON_SINGLE_KEY_RE, "'"),
-            ):
-                for match in pattern.finditer(cleaned):
-                    if not _is_sensitive_json_key(match.group("key")):
-                        continue
-                    run_len = len(match.group("esc"))
-                    pos = match.end()
-                    if pos >= len(cleaned):
-                        continue
-                    if cleaned[pos] == "[":
-                        for start, end in _escaped_json_array_spans(
-                            cleaned, pos, run_len, quote
-                        ):
-                            _append_json_value_candidate(candidates, cleaned, start, end)
-                    else:
-                        parsed = _escaped_json_string_span(
-                            cleaned, pos, run_len, quote
-                        )
-                        if parsed is not None:
-                            _append_json_value_candidate(
-                                candidates, cleaned, parsed[0], parsed[1]
-                            )
+        _collect_json_candidates(cleaned, candidates)
 
         for match in _HEX_CANDIDATE_RE.finditer(cleaned):
             value = match.group(0)

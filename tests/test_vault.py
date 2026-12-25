@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -228,11 +229,108 @@ def test_json_sensitive_array_values_are_redacted_and_valid() -> None:
     assert PLACEHOLDER_RE.fullmatch(parsed["items"][0]["set-cookie"][0])
 
 
-def test_json_sensitive_array_does_not_redact_nested_safe_key() -> None:
+def test_json_sensitive_array_redacts_nested_object_values_only() -> None:
     vault = make_vault()
     payload = json.dumps({"api_key": [{"key": "abcdefgh12345678"}]})
     result = vault.scrub(payload)
-    assert result.text == payload
+    assert "abcdefgh12345678" not in result.text
+    assert '"key"' in result.text
+    parsed = json.loads(result.text)
+    assert PLACEHOLDER_RE.fullmatch(parsed["api_key"][0]["key"])
+
+
+def test_json_sensitive_object_redacts_all_nested_string_values() -> None:
+    vault = make_vault()
+    payload = json.dumps(
+        {
+            "credentials": {
+                "value": "abcdefgh12345678",
+                "nested": {
+                    "label": "ijklmnop98765432",
+                    "items": ["qrstuvwx12345678", {"deep": "yzabcdef12345678"}],
+                },
+                "enabled": True,
+                "count": 2,
+            },
+            "safe": {"value": "keepme12345678"},
+        }
+    )
+    result = vault.scrub(payload)
+    for secret in (
+        "abcdefgh12345678",
+        "ijklmnop98765432",
+        "qrstuvwx12345678",
+        "yzabcdef12345678",
+    ):
+        assert secret not in result.text
+    assert "keepme12345678" in result.text
+    assert '"credentials"' in result.text
+    assert '"value"' in result.text
+    parsed = json.loads(result.text)
+    credentials = parsed["credentials"]
+    assert PLACEHOLDER_RE.fullmatch(credentials["value"])
+    assert PLACEHOLDER_RE.fullmatch(credentials["nested"]["label"])
+    assert PLACEHOLDER_RE.fullmatch(credentials["nested"]["items"][0])
+    assert PLACEHOLDER_RE.fullmatch(credentials["nested"]["items"][1]["deep"])
+    assert credentials["enabled"] is True
+    assert credentials["count"] == 2
+    assert parsed["safe"]["value"] == "keepme12345678"
+
+
+def test_json_sensitive_array_redacts_all_nested_string_values() -> None:
+    vault = make_vault()
+    payload = json.dumps(
+        {
+            "token": [
+                {"v": "abcdefgh12345678"},
+                {"nested": {"deep": ["ijklmnop98765432"]}},
+            ],
+            "safe": [{"v": "keepme12345678"}],
+        }
+    )
+    result = vault.scrub(payload)
+    assert "abcdefgh12345678" not in result.text
+    assert "ijklmnop98765432" not in result.text
+    assert "keepme12345678" in result.text
+    assert '"v"' in result.text
+    parsed = json.loads(result.text)
+    assert PLACEHOLDER_RE.fullmatch(parsed["token"][0]["v"])
+    assert PLACEHOLDER_RE.fullmatch(parsed["token"][1]["nested"]["deep"][0])
+    assert parsed["safe"][0]["v"] == "keepme12345678"
+
+
+@pytest.mark.parametrize("nesting", [1, 2])
+def test_escaped_json_sensitive_object_redacts_nested_values(nesting: int) -> None:
+    vault = make_vault()
+    secret = "abcdefgh12345678"
+    payload = json.dumps({"credentials": {"value": secret}})
+    for _ in range(nesting):
+        payload = json.dumps({"payload": payload})
+
+    result = vault.scrub(payload)
+    assert secret not in result.text
+    decoded: object = json.loads(result.text)
+    while isinstance(decoded, dict) and "payload" in decoded:
+        decoded = json.loads(decoded["payload"])
+    assert isinstance(decoded, dict)
+    assert PLACEHOLDER_RE.fullmatch(decoded["credentials"]["value"])
+
+
+@pytest.mark.parametrize("escaped", [False, True])
+def test_unclosed_json_100kb_scrubs_in_under_two_seconds(escaped: bool) -> None:
+    vault = make_vault()
+    chunk = '"token":['
+    count = 100_000 // len(chunk) + 1
+    raw = chunk * count
+    assert len(raw) >= 100_000
+    if escaped:
+        raw = json.dumps(raw)
+
+    started = time.perf_counter()
+    result = vault.scrub(raw)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 2.0, f"scrub unclosed escaped={escaped} took {elapsed:.2f}s"
+    assert result.text
 
 
 @pytest.mark.parametrize("nesting", [1, 2])
