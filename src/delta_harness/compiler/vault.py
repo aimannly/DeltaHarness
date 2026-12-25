@@ -13,6 +13,7 @@ import math
 import os
 import re
 import subprocess
+import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ _ANSI_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
 
-PLACEHOLDER_RE = re.compile(r"\[SEC_\d{2,}\]")
+PLACEHOLDER_RE = re.compile(r"\[SEC_\d+\]")
 _SEC_ID_RE = re.compile(r"\[SEC_(\d+)\]")
 
 _PROOF = object()
@@ -109,25 +110,38 @@ _CREDENTIAL_URL_RE = re.compile(
 
 _KEYWORD_ASSIGN_RE = re.compile(
     r"""(?ix)
-    (?<![A-Za-z0-9_])
-    (?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|
-       access[_-]?token|refresh[_-]?token|client[_-]?secret|
-       auth(?:orization)?|token|secret|password|passwd|pwd|key)
+    (?<![A-Za-z0-9])
+    (?P<keyword>
+       api[_-]?keys?|apikeys?|access[_-]?keys?|secret[_-]?keys?|
+       private[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|
+       client[_-]?secrets?|auth(?:orization)?s?|tokens?|secrets?|
+       passwords?|passwds?|pwds?|keys?
+    )
     (?![A-Za-z0-9_])
     \s*[:=]\s*
-    ["']?
-    (?:(?:bearer|basic|token)\s+)?
-    (?P<value>[A-Za-z0-9_\-\.~+/=]{6,})
+    (?:
+        "(?P<dquoted>[^"\r\n]{6,})"
+      | '(?P<squoted>[^'\r\n]{6,})'
+      | (?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?
+        (?P<value>[^\s"',;<>()\[\]{}]{6,})
+    )
     """
 )
 
 _KEYWORD_SPACE_RE = re.compile(
     r"""(?ix)
-    (?<![A-Za-z0-9_])
-    (?:api[_-]?key|apikey|access[_-]?token|auth(?:orization)?|token|secret|password)
+    (?<![A-Za-z0-9])
+    (?P<keyword>
+       api[_-]?keys?|apikeys?|access[_-]?tokens?|auth(?:orization)?s?|
+       tokens?|secrets?|passwords?|passwds?|pwds?|keys?
+    )
     (?![A-Za-z0-9_])
-    \s+
-    (?P<value>[A-Za-z0-9_\-\.~+/=]{16,})
+    [ \t]+
+    (?:
+        "(?P<dquoted>[^"\r\n]{6,})"
+      | '(?P<squoted>[^'\r\n]{6,})'
+      | (?P<value>[^\s"',;<>()\[\]{}]{16,})
+    )
     """
 )
 
@@ -151,7 +165,66 @@ _JSON_SECRET_SUFFIXES = (
     "credential",
     "credentials",
 )
-_JSON_KEY_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+\Z")
+_JSON_CONFUSABLES = str.maketrans(
+    {
+        "\u0430": "a",
+        "\u0432": "b",
+        "\u0435": "e",
+        "\u043a": "k",
+        "\u043c": "m",
+        "\u043d": "h",
+        "\u043e": "o",
+        "\u043f": "p",
+        "\u0440": "p",
+        "\u0441": "c",
+        "\u0442": "t",
+        "\u0443": "y",
+        "\u0445": "x",
+        "\u0455": "s",
+        "\u0456": "i",
+        "\u0458": "j",
+        "\u03b1": "a",
+        "\u03b5": "e",
+        "\u03b9": "i",
+        "\u03ba": "k",
+        "\u03bd": "v",
+        "\u03bf": "o",
+        "\u03c1": "p",
+        "\u03c4": "t",
+        "\u03c5": "u",
+        "\u03c7": "x",
+    }
+)
+_JSON_TOKEN_COUNT_PREFIXES = frozenset(
+    {
+        "max",
+        "min",
+        "prompt",
+        "completion",
+        "total",
+        "input",
+        "output",
+        "cached",
+        "cache",
+        "cachehit",
+        "cachewrite",
+        "cachereadinput",
+        "cachecreation",
+        "cachecreationinput",
+        "promptcachehit",
+        "rawinput",
+        "reasoning",
+        "budget",
+        "context",
+        "used",
+        "remaining",
+        "limit",
+        "num",
+        "count",
+        "reserved",
+        "available",
+    }
+)
 _JSON_SIMPLE_ESCAPES = {
     '"': '"',
     "'": "'",
@@ -187,11 +260,58 @@ _KEYWORD_STOPVALUES = {
 _KEYWORD_STOP_PREFIXES = ("[SEC_", "$", "{", "%", "<")
 
 
+def _normalize_json_key(key: str) -> str:
+    folded = (
+        unicodedata.normalize("NFKD", str(key))
+        .casefold()
+        .translate(_JSON_CONFUSABLES)
+    )
+    return "".join(ch for ch in folded if ch.isalnum())
+
+
+def _is_token_count_name(normalized: str) -> bool:
+    if not normalized.endswith("tokens"):
+        return False
+    return normalized[: -len("tokens")] in _JSON_TOKEN_COUNT_PREFIXES
+
+
 def _is_sensitive_json_key(key: str) -> bool:
-    normalized = key.lower().replace("_", "").replace("-", "").replace(".", "")
+    normalized = _normalize_json_key(key)
+    if not normalized:
+        return False
     if normalized == "auth":
         return True
-    return normalized.endswith(_JSON_SECRET_SUFFIXES)
+    if normalized.endswith(_JSON_SECRET_SUFFIXES):
+        return True
+    if normalized.endswith("s"):
+        singular = normalized[:-1]
+        if singular == "auth":
+            return True
+        if singular.endswith(_JSON_SECRET_SUFFIXES):
+            if normalized.endswith("tokens") and _is_token_count_name(normalized):
+                return False
+            return True
+    return False
+
+
+def _identifier_around(text: str, position: int) -> str:
+    start = position
+    while start > 0 and (
+        text[start - 1].isalnum() or text[start - 1] == "_"
+    ):
+        start -= 1
+    end = position
+    while end < len(text) and (text[end].isalnum() or text[end] == "_"):
+        end += 1
+    return text[start:end]
+
+
+def _is_safe_keyword_match(text: str, match: re.Match[str]) -> bool:
+    keyword = match.groupdict().get("keyword") or ""
+    if not keyword:
+        return False
+    identifier = _identifier_around(text, match.start())
+    return _is_token_count_name(_normalize_json_key(identifier))
 
 
 def _plain_json_string_span(
@@ -259,8 +379,6 @@ def _scan_embedded_json_string(
     raw = text[start:end]
     if ":" not in raw:
         return
-    if '\\"' not in raw and "\\'" not in raw:
-        return
     decoded, local_map = _json_unescape_with_map(raw)
     if span_map is None:
         child_map = [start + offset for offset in local_map]
@@ -298,11 +416,10 @@ def _scan_json_layer(
             frame = stack[-1]
             content = text[start:end]
             if j < n and text[j] == ":":
-                frame[2] = bool(
-                    content
-                    and _JSON_KEY_NAME_RE.fullmatch(content)
-                    and _is_sensitive_json_key(content)
-                )
+                key_text = content
+                if "\\" in content:
+                    key_text, _ = _json_unescape_with_map(content)
+                frame[2] = bool(key_text and _is_sensitive_json_key(key_text))
                 i = after
                 continue
             sensitive = bool(frame[1] or frame[2])
@@ -342,7 +459,13 @@ def _scan_json_layer(
 
 def _has_raw_escaped_quotes(text: str) -> bool:
     """Return True when escaped-quote JSON appears outside plain strings."""
-    if '\\"' not in text and "\\'" not in text:
+    lowered = text.lower()
+    if (
+        '\\"' not in text
+        and "\\'" not in text
+        and "\\u0022" not in lowered
+        and "\\u0027" not in lowered
+    ):
         return False
     n = len(text)
     i = 0
@@ -353,8 +476,16 @@ def _has_raw_escaped_quotes(text: str) -> bool:
             if parsed is not None:
                 i = parsed[2]
                 continue
-        if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "'"):
-            return True
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in ('"', "'"):
+                return True
+            if (
+                nxt in ("u", "U")
+                and i + 5 < n
+                and text[i + 2 : i + 6].lower() in ("0022", "0027")
+            ):
+                return True
         i += 1
     return False
 
@@ -362,7 +493,13 @@ def _has_raw_escaped_quotes(text: str) -> bool:
 def _collect_json_candidates(
     text: str, candidates: list[tuple[int, int, int]]
 ) -> None:
-    if '"' not in text and "'" not in text:
+    lowered = text.lower()
+    if (
+        '"' not in text
+        and "'" not in text
+        and "\\u0022" not in lowered
+        and "\\u0027" not in lowered
+    ):
         return
     if _has_raw_escaped_quotes(text):
         decoded, raw_map = _json_unescape_with_map(text)
@@ -544,9 +681,20 @@ class LocalTokenVault:
                 candidates.append((match.start(), match.end(), 3))
 
         for match in _KEYWORD_ASSIGN_RE.finditer(cleaned):
-            start, end = match.span("value")
+            if _is_safe_keyword_match(cleaned, match):
+                continue
+            if match.group("dquoted") is not None:
+                start, end = match.span("dquoted")
+                value = match.group("dquoted")
+            elif match.group("squoted") is not None:
+                start, end = match.span("squoted")
+                value = match.group("squoted")
+            else:
+                start, end = match.span("value")
+                value = match.group("value")
+                if match.group("scheme") is not None:
+                    start = match.start("scheme")
             following = cleaned[end : end + 1]
-            value = match.group("value")
             if following in {"(", "["}:
                 continue
             if value.lower() in _KEYWORD_STOPVALUES:
@@ -556,8 +704,17 @@ class LocalTokenVault:
             candidates.append((start, end, 2))
 
         for match in _KEYWORD_SPACE_RE.finditer(cleaned):
-            start, end = match.span("value")
-            value = match.group("value")
+            if _is_safe_keyword_match(cleaned, match):
+                continue
+            if match.group("dquoted") is not None:
+                start, end = match.span("dquoted")
+                value = match.group("dquoted")
+            elif match.group("squoted") is not None:
+                start, end = match.span("squoted")
+                value = match.group("squoted")
+            else:
+                start, end = match.span("value")
+                value = match.group("value")
             if value.lower() in _KEYWORD_STOPVALUES:
                 continue
             if value.startswith(_KEYWORD_STOP_PREFIXES):

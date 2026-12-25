@@ -87,11 +87,13 @@ _PTR_RE = re.compile(r"0x[0-9a-fA-F]+")
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
+_SEC_PLACEHOLDER_RE = re.compile(r"\[SEC_\d+\]", re.IGNORECASE)
 
 
 def normalize_error(error: str) -> str:
     """Normalize volatile details (timestamps, line numbers, PIDs, pointers)."""
     text = strip_ansi(str(error or ""))
+    text = _SEC_PLACEHOLDER_RE.sub("[SEC_<n>]", text)
     text = _TS_RE.sub("<ts>", text)
     text = _TIME_RE.sub("<time>", text)
     text = _LINE_WORD_RE.sub("line <n>", text)

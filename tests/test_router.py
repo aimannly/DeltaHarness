@@ -24,6 +24,7 @@ from delta_harness.router import (
     RouterError,
     RouterHTTPError,
     RouterTimeoutError,
+    RouterTransportError,
     api_key_issue,
     normalize_usage,
     resolve_model_binding,
@@ -1319,3 +1320,498 @@ def test_prompt_and_cost_never_store_idr_amount(tmp_path: Path) -> None:
     rows = usage_rows(db_path)
     assert len(rows) == 1
     assert rows[0]["cost_usd_est"] is None
+
+
+# --- HIGH#2: configured API key echoed in error bodies ----------------------
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [400, 500])
+def test_http_error_echoing_configured_api_key_redacts_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    status: int,
+) -> None:
+    api_key = "abcdefgh12345678"
+    monkeypatch.setenv(API_KEY_ENV, api_key)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        authorization = request.headers.get("authorization", "")
+        return httpx.Response(
+            status,
+            json={"error": f"upstream rejected {authorization}"},
+        )
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+    with pytest.raises(RouterHTTPError) as excinfo:
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                stream=stream,
+                request_id=f"req-key-echo-{status}-{stream}",
+                allow_fallback=False,
+            )
+        )
+    message = str(excinfo.value)
+    assert api_key not in message
+    assert "[SEC_" in message or "[REDACTED]" in message
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    failed_raw = rows[0]["failed_attempts_json"]
+    assert api_key not in failed_raw
+    failed = json.loads(failed_raw)
+    assert len(failed) == 1
+    assert failed[0]["reason"] == f"HTTP {status}"
+
+
+def test_transport_error_echoing_configured_api_key_redacts_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api_key = "abcdefgh12345678"
+    monkeypatch.setenv(API_KEY_ENV, api_key)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"could not connect with Bearer {api_key}")
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+    with pytest.raises(RouterTransportError) as excinfo:
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                request_id="req-key-transport-echo",
+                allow_fallback=False,
+            )
+        )
+    message = str(excinfo.value)
+    assert api_key not in message
+    assert "[SEC_" in message or "[REDACTED]" in message
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert api_key not in rows[0]["failed_attempts_json"]
+
+
+# --- MEDIUM: failed usage rows, telemetry scrub, streaming retry, SSE ------
+
+
+class _PartialThenErrorStream(httpx.AsyncByteStream):
+    def __init__(self, first: bytes) -> None:
+        self._first = first
+
+    async def __aiter__(self):
+        yield self._first
+        raise httpx.ReadError("stream interrupted mid-body")
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _sse_body(events: list[dict[str, Any] | str]) -> bytes:
+    chunks: list[str] = []
+    for event in events:
+        chunks.append(
+            f"data: {event if isinstance(event, str) else json.dumps(event)}\n\n"
+        )
+    return "".join(chunks).encode("utf-8")
+
+
+def test_streaming_callback_exception_records_failed_row(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return sse_response(
+            [
+                {
+                    "id": "cb-1",
+                    "choices": [{"index": 0, "delta": {"content": "hi"}}],
+                },
+                "[DONE]",
+            ]
+        )
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+
+    def bad_callback(piece: str) -> None:
+        raise RuntimeError("callback boom")
+
+    with pytest.raises(RuntimeError, match="callback boom"):
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                stream=True,
+                on_delta=bad_callback,
+                request_id="req-callback-error",
+                allow_fallback=False,
+            )
+        )
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["request_id"] == "req-callback-error"
+    assert rows[0]["usage_status"] == "failed"
+    failed = json.loads(rows[0]["failed_attempts_json"])
+    assert failed and failed[0]["reason"] == "RuntimeError"
+
+
+def test_attempt_validation_exception_records_failed_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response({"choices": []})
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+
+    async def boom(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("invalid request payload")
+
+    monkeypatch.setattr(client, "_attempt", boom)
+    with pytest.raises(ValueError, match="invalid request payload"):
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                request_id="req-validation-error",
+                allow_fallback=False,
+            )
+        )
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["request_id"] == "req-validation-error"
+    assert rows[0]["usage_status"] == "failed"
+
+
+def test_attempt_event_callback_exception_records_failed_row(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "busy"})
+
+    def bad_event(event: RouterAttemptEvent) -> None:
+        raise RuntimeError("event boom")
+
+    client, db_path = make_client(
+        tmp_path,
+        handler,
+        max_retries=2,
+        on_attempt_event=bad_event,
+    )
+    with pytest.raises(RuntimeError, match="event boom"):
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                request_id="req-event-error",
+                allow_fallback=False,
+            )
+        )
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["request_id"] == "req-event-error"
+    assert rows[0]["usage_status"] == "failed"
+    failed = json.loads(rows[0]["failed_attempts_json"])
+    assert failed and failed[0]["reason"] == "HTTP 503"
+
+
+def test_telemetry_identifiers_are_scrubbed_and_deduped(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return json_response(
+            {
+                "id": "scrub-1",
+                "model": "kenari/muse-ember-1-1",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5000, "completion_tokens": 20},
+            }
+        )
+
+    client, db_path = make_client(
+        tmp_path,
+        handler,
+        max_retries=0,
+        gateway_version=f"gw-{GHP}",
+    )
+    for _ in range(2):
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                request_id=f"req-{GHP}",
+                session_id=f"S-{GHP}",
+                project_hash=f"P-{GHP}",
+                lane=f"lane-{GHP}",
+                flush_reason=f"flush-{GHP}",
+                allow_fallback=False,
+            )
+        )
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    row = rows[0]
+    for field in (
+        "request_id",
+        "session_id",
+        "project_hash",
+        "gateway_version",
+        "lane",
+        "flush_reason",
+    ):
+        value = str(row[field])
+        assert GHP not in value, field
+        assert "[SEC_" in value, field
+
+
+def test_streaming_retry_does_not_duplicate_deltas_after_partial(
+    tmp_path: Path,
+) -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            partial = {
+                "id": "stream-partial",
+                "model": "kenari/muse-ember-1-1",
+                "choices": [
+                    {"index": 0, "delta": {"content": "partial answer"}}
+                ],
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_PartialThenErrorStream(_sse_body([partial])),
+            )
+        return sse_response(
+            [
+                {
+                    "id": "stream-final",
+                    "model": "kenari/muse-ember-1-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "final answer"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+                {
+                    "id": "stream-final",
+                    "model": "kenari/muse-ember-1-1",
+                    "choices": [],
+                    "usage": {"prompt_tokens": 5000, "completion_tokens": 20},
+                },
+                "[DONE]",
+            ]
+        )
+
+    deltas: list[str] = []
+    client, db_path = make_client(tmp_path, handler, max_retries=1)
+    result = asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "stream retry"}],
+            stream=True,
+            on_delta=deltas.append,
+            request_id="req-stream-retry-dedupe",
+            allow_fallback=False,
+        )
+    )
+    assert calls["n"] == 2
+    assert result.content == "final answer"
+    assert deltas == ["partial answer"]
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["usage_status"] == "exact"
+
+
+def test_streaming_retry_after_immediate_failure_still_streams(
+    tmp_path: Path,
+) -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(503, json={"error": "busy"})
+        return sse_response(
+            [
+                {
+                    "id": "retry-ok",
+                    "model": "kenari/muse-ember-1-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+                {
+                    "id": "retry-ok",
+                    "choices": [],
+                    "usage": {"prompt_tokens": 5000, "completion_tokens": 20},
+                },
+                "[DONE]",
+            ]
+        )
+
+    deltas: list[str] = []
+    client, _ = make_client(tmp_path, handler, max_retries=1)
+    result = asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "retry"}],
+            stream=True,
+            on_delta=deltas.append,
+            request_id="req-stream-retry-immediate",
+            allow_fallback=False,
+        )
+    )
+    assert result.content == "ok"
+    assert deltas == ["ok"]
+
+
+def test_sse_multiline_data_fields_are_accumulated(tmp_path: Path) -> None:
+    body = (
+        b": keepalive\n"
+        b"event: message\n"
+        b'data: {"id":"multi","choices":[{"index":0,\n'
+        b'data: "delta":{"content":"multi"}}]}\n\n'
+        b"data:\n\n"
+        b'data: {"id":"multi","choices":[],"usage":'
+        b'{"prompt_tokens":5000,"completion_tokens":20}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client, db_path = make_client(tmp_path, handler)
+    result = asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "multi"}],
+            stream=True,
+            request_id="req-sse-multiline",
+            allow_fallback=False,
+        )
+    )
+    assert result.content == "multi"
+    assert result.usage.usage_status == "exact"
+    assert result.usage.input_tokens == 3000
+    assert result.usage.output_tokens == 20
+    assert len(usage_rows(db_path)) == 1
+
+
+def test_sse_malformed_json_raises_scrubbed_router_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api_key = "router-dummy-key-" + "1234567890abcdef"
+    monkeypatch.setenv(API_KEY_ENV, api_key)
+    body = ('data: {"broken": "' + api_key + '"\n\n').encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+    with pytest.raises(RouterError) as excinfo:
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "malformed"}],
+                stream=True,
+                request_id="req-sse-malformed",
+                allow_fallback=False,
+            )
+        )
+    message = str(excinfo.value)
+    assert "9Router" in message
+    assert api_key not in message
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["usage_status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[1, 2, 3]",
+        '"just-a-string"',
+    ],
+)
+def test_sse_non_object_json_raises_router_error(
+    tmp_path: Path, payload: str
+) -> None:
+    body = f"data: {payload}\n\n".encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+    with pytest.raises(RouterError):
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "non-object"}],
+                stream=True,
+                request_id="req-sse-non-object",
+                allow_fallback=False,
+            )
+        )
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["usage_status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "error_value",
+    [
+        {"message": "upstream error with Bearer {api_key}"},
+        "upstream error with Bearer {api_key}",
+    ],
+)
+def test_sse_error_payload_raises_scrubbed_router_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_value: Any,
+) -> None:
+    api_key = "router-dummy-key-" + "1234567890abcdef"
+    monkeypatch.setenv(API_KEY_ENV, api_key)
+    if isinstance(error_value, dict):
+        rendered_error: Any = {
+            "message": error_value["message"].format(api_key=api_key)
+        }
+    else:
+        rendered_error = error_value.format(api_key=api_key)
+    body = _sse_body([{"error": rendered_error}])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client, db_path = make_client(tmp_path, handler, max_retries=0)
+    with pytest.raises(RouterError) as excinfo:
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "error event"}],
+                stream=True,
+                request_id="req-sse-error",
+                allow_fallback=False,
+            )
+        )
+    message = str(excinfo.value)
+    assert "9Router" in message
+    assert api_key not in message
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["usage_status"] == "failed"

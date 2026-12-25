@@ -288,6 +288,100 @@ def test_read_zoom_path_guard_denies_secret_file(
     assert excinfo.value.code == "path_denied"
 
 
+def test_read_zoom_l2_multi_symbol_records_exact_union_ranges(
+    workspace: Path, ledger: sqlite3.Connection, guard: PathGuard
+) -> None:
+    lines: list[str] = []
+    for i in range(1, 10):
+        lines.append(f"# filler {i:03d}")
+    lines.append("def func_a():")  # line 10
+    lines.append("    total = 0")  # line 11
+    for i in range(12, 20):
+        lines.append(f"    total += {i}")
+    lines.append("    return total")  # line 20
+    for i in range(21, 80):
+        lines.append(f"# spacer {i:03d}")
+    lines.append("def func_b():")  # line 80
+    lines.append("    total = 0")  # line 81
+    for i in range(82, 90):
+        lines.append(f"    total += {i}")
+    lines.append("    return total")  # line 90
+    for i in range(91, 101):
+        lines.append(f"# tail {i:03d}")
+    assert len(lines) == 100
+    source = "\n".join(lines) + "\n"
+    target = workspace / "src" / "app.py"
+    target.write_text(source, encoding="utf-8")
+    vault = make_vault()
+    config = make_config()
+
+    first = read_zoom(
+        "src/app.py",
+        "L2",
+        "func_a",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-zoom",
+        config=config,
+        workspace=workspace,
+    )
+    assert first.startswith("L2 ") and "::func_a" in first
+    row = ledger.execute(
+        "SELECT * FROM file_ledger WHERE session_id = 'S-zoom'"
+    ).fetchone()
+    assert row["visible_line_ranges"] == "L10-20"
+
+    # Adding a disjoint symbol requires all requested ranges to be covered;
+    # func_b is not visible yet, so this must render both bodies.
+    both = read_zoom(
+        "src/app.py",
+        "L2",
+        "func_a,func_b",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-zoom",
+        config=config,
+        workspace=workspace,
+    )
+    assert both.startswith("L2 ")
+    assert "::func_a" in both and "::func_b" in both
+    row = ledger.execute(
+        "SELECT * FROM file_ledger WHERE session_id = 'S-zoom'"
+    ).fetchone()
+    assert row["visible_line_ranges"] == "L10-20,L80-90"
+
+    again = read_zoom(
+        "src/app.py",
+        "L2",
+        "func_a,func_b",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-zoom",
+        config=config,
+        workspace=workspace,
+    )
+    assert again.startswith(f"[REF:{row['file_id']}#")
+    assert "unchanged]" in again
+    assert "def func_a" not in again
+
+    subset = read_zoom(
+        "src/app.py",
+        "L2",
+        "func_b",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-zoom",
+        config=config,
+        workspace=workspace,
+    )
+    assert subset.startswith(f"[REF:{row['file_id']}#")
+    assert "unchanged]" in subset
+
+
 def test_read_zoom_malformed_source_falls_back_and_records_no_raw_range(
     workspace: Path, ledger: sqlite3.Connection, guard: PathGuard
 ) -> None:

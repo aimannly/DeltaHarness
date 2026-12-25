@@ -76,6 +76,31 @@ def test_keyword_contexts_are_redacted() -> None:
 
 
 @pytest.mark.parametrize(
+    ("text", "secret", "redacted_scheme"),
+    [
+        ("OPENAI_API_KEY=abcdefgh12345678", "abcdefgh12345678", None),
+        ("_TOKEN=abcdefgh12345678", "abcdefgh12345678", None),
+        ('password="p@ss!w0rd x"', "p@ss!w0rd x", None),
+        ("api_key='p@ss!w0rd'", "p@ss!w0rd", None),
+        ("token=abc!def12345678", "abc!def12345678", None),
+        ("Authorization: Digest abcdefgh12345678", "abcdefgh12345678", "Digest"),
+        ("Authorization: ApiKey abcdefgh12345678", "abcdefgh12345678", "ApiKey"),
+        ('token "abcdefghijklmnop1234"', "abcdefghijklmnop1234", None),
+    ],
+)
+def test_keyword_contexts_redact_punctuation_quotes_env_prefix_and_unknown_schemes(
+    text: str, secret: str, redacted_scheme: str | None
+) -> None:
+    vault = make_vault()
+    result = vault.scrub(text)
+    assert secret not in result.text, text
+    assert PLACEHOLDER_RE.search(result.text), text
+    if redacted_scheme is not None:
+        assert redacted_scheme not in result.text, text
+        assert len(PLACEHOLDER_RE.findall(result.text)) == 1, result.text
+
+
+@pytest.mark.parametrize(
     "key",
     [
         "token",
@@ -371,6 +396,57 @@ def test_nested_json_password_with_escaped_quote_is_fully_redacted(
     assert PLACEHOLDER_RE.fullmatch(decoded["password"])
 
 
+def test_plain_repr_with_nested_json_string_is_redacted() -> None:
+    vault = make_vault()
+    secret = "abcdefgh12345678"
+    payload = repr({"payload": json.dumps({"token": secret})})
+
+    result = vault.scrub(payload)
+    assert secret not in result.text
+    assert PLACEHOLDER_RE.search(result.text)
+
+
+def test_unicode_escaped_json_key_is_redacted() -> None:
+    vault = make_vault()
+    secret = "abcdefgh12345678"
+    payload = '{"\\u0074oken": "' + secret + '"}'
+
+    result = vault.scrub(payload)
+    assert secret not in result.text
+    parsed = json.loads(result.text)
+    assert PLACEHOLDER_RE.fullmatch(parsed["token"])
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_unicode_escaped_json_quotes_are_redacted(embedded: bool) -> None:
+    vault = make_vault()
+    secret = "abcdefgh12345678"
+    inner = '{\\u0022token\\u0022: \\u0022' + secret + '\\u0022}'
+    payload = '{"payload": "' + inner + '"}' if embedded else inner
+
+    result = vault.scrub(payload)
+    assert secret not in result.text
+    assert PLACEHOLDER_RE.search(result.text)
+
+
+@pytest.mark.parametrize("nesting", [1, 2])
+def test_nested_unicode_escaped_key_is_redacted(nesting: int) -> None:
+    vault = make_vault()
+    secret = "abcdefgh12345678"
+    payload = '{"\\u0074oken": "' + secret + '"}'
+    for _ in range(nesting):
+        payload = json.dumps({"payload": payload})
+
+    result = vault.scrub(payload)
+    assert secret not in result.text
+    decoded: object = json.loads(result.text)
+    for _ in range(nesting):
+        assert isinstance(decoded, dict)
+        decoded = json.loads(decoded["payload"])
+    assert isinstance(decoded, dict)
+    assert PLACEHOLDER_RE.fullmatch(decoded["token"])
+
+
 def test_hex_and_base64_entropy_detection() -> None:
     vault = make_vault()
     high_hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
@@ -530,6 +606,18 @@ def test_unknown_placeholder_is_rejected_on_write_back(tmp_path: Path) -> None:
     vault = make_vault()
     with pytest.raises(WriteBackViolation):
         vault.restore_for_write("x = [SEC_99]", tmp_path / "any.py")
+
+
+def test_single_digit_placeholder_is_guarded(tmp_path: Path) -> None:
+    vault = make_vault()
+    assert PLACEHOLDER_RE.search("[SEC_1]") is not None
+    assert vault.contains_placeholders("[SEC_1]") is True
+    with pytest.raises(WriteBackViolation):
+        vault.restore_for_write("x = [SEC_1]", tmp_path / "any.py")
+    with pytest.raises(WriteBackViolation):
+        vault.restore_for_shell("echo [SEC_1]")
+    with pytest.raises(WriteBackViolation):
+        vault.restore_for_http('{"x": "[SEC_1]"}')
 
 
 def test_restore_for_shell_and_http_never_de_tokenizes(tmp_path: Path) -> None:
@@ -800,3 +888,59 @@ def test_seed_from_ledger_prevents_cross_session_collisions(tmp_path: Path) -> N
         assert "[SEC_01]" in fresh_vault.scrub(f"token {SK}").text
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "api key",
+        "api\u00a0key",
+        "api\u200b_key",
+        "ｔｏｋｅｎ",
+        "to\u0301ken",
+        "t\u043eken",
+        "tokens",
+        "secrets",
+        "passwords",
+        "passwds",
+        "passphrases",
+        "api_keys",
+        "access_keys",
+        "secret_keys",
+        "private_keys",
+        "authorizations",
+        "cookies",
+    ],
+)
+def test_json_unicode_space_and_plural_sensitive_keys_are_redacted(
+    key: str,
+) -> None:
+    vault = make_vault()
+    secret = "abcdefgh12345678"
+    payload = json.dumps({key: secret}, ensure_ascii=False)
+
+    result = vault.scrub(payload)
+    assert secret not in result.text
+    parsed = json.loads(result.text)
+    assert PLACEHOLDER_RE.fullmatch(parsed[key])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tokens=abcdefgh12345678",
+        "secrets: abcdefgh12345678",
+        "passwords=abcdefgh12345678",
+        "api_keys=abcdefgh12345678",
+        "access_tokens=abcdefgh12345678",
+        "refresh_tokens=abcdefgh12345678",
+        "authorizations: Bearer abcdefgh12345678",
+        "tokens 'abcdefghijklmnop1234'",
+    ],
+)
+def test_keyword_plural_forms_are_redacted(text: str) -> None:
+    vault = make_vault()
+    result = vault.scrub(text)
+    assert "abcdefgh12345678" not in result.text
+    assert "abcdefghijklmnop1234" not in result.text
+    assert PLACEHOLDER_RE.search(result.text)

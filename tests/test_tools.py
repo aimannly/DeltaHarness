@@ -147,6 +147,17 @@ def test_read_file_invalid_range_raises(
             workspace=workspace,
         )
     assert beyond.value.code == "invalid_range"
+    with pytest.raises(ToolError) as beyond_end:
+        read_file(
+            "src/app.py",
+            1,
+            999,
+            guard=guard,
+            vault=vault,
+            config=make_config(),
+            workspace=workspace,
+        )
+    assert beyond_end.value.code == "invalid_range"
 
 
 def test_read_file_explicit_range_on_empty_file_raises(
@@ -717,6 +728,28 @@ def test_shell_placeholder_literal_rejected(
     with pytest.raises(ToolError) as excinfo:
         shell(
             "echo [SEC_01]",
+            vault=vault,
+            conn=ledger_conn,
+            config=make_config(),
+            workspace=workspace,
+            confirm_fn=confirm,
+        )
+    assert excinfo.value.code == "placeholder_forbidden"
+    assert called == []
+
+
+def test_shell_single_digit_placeholder_literal_rejected(
+    workspace: Path, vault: LocalTokenVault, ledger_conn: sqlite3.Connection
+) -> None:
+    called: list[str] = []
+
+    def confirm(prompt: str) -> bool:
+        called.append(prompt)
+        return True
+
+    with pytest.raises(ToolError) as excinfo:
+        shell(
+            "echo [SEC_1]",
             vault=vault,
             conn=ledger_conn,
             config=make_config(),

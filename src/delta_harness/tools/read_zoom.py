@@ -63,7 +63,7 @@ def _display_path(
 
 def _symbol_range(
     source: str, target: Path, symbol: str | None
-) -> tuple[int, int] | None:
+) -> list[tuple[int, int]] | None:
     if not symbol:
         return None
     queries = [
@@ -77,8 +77,7 @@ def _symbol_range(
         symbols = extract_symbols(source, target)
     except SyntaxError:
         return None
-    starts: list[int] = []
-    ends: list[int] = []
+    ranges: list[tuple[int, int]] = []
     for query in queries:
         matches = find_symbols(symbols, query)
         if not matches:
@@ -87,11 +86,10 @@ def _symbol_range(
             matches, key=lambda item: (item.qualname.count("."), item.start_line)
         )
         chosen = matches[0]
-        starts.append(chosen.start_line)
-        ends.append(chosen.end_line)
-    if not starts:
+        ranges.append((chosen.start_line, chosen.end_line))
+    if not ranges:
         return None
-    return min(starts), max(ends)
+    return ranges
 
 
 def read_zoom(
@@ -192,7 +190,7 @@ def read_zoom(
     full_scrubbed = vault.scrub(content, origin_path=origin)
     digest = file_ledger.hash_text(content)
     if normalized == "L3":
-        line_count = max(1, len(content.splitlines()))
+        line_count = len(content.splitlines())
         result = file_ledger.register_or_check(
             conn,
             session_id,
@@ -211,9 +209,9 @@ def read_zoom(
             return rendered_scrubbed.text
         return result.output.text
 
-    visible_range: tuple[int, int] | None = None
+    visible_ranges: list[tuple[int, int]] | None = None
     if normalized == "L2" and not rendered_raw.startswith("# L3 fallback"):
-        visible_range = _symbol_range(content, target, symbol)
+        visible_ranges = _symbol_range(content, target, symbol)
     result = file_ledger.register_zoom_or_check(
         conn,
         session_id,
@@ -221,8 +219,7 @@ def read_zoom(
         full_scrubbed,
         digest,
         zoom_level=normalized,
-        visible_start=visible_range[0] if visible_range else None,
-        visible_end=visible_range[1] if visible_range else None,
+        visible_ranges=visible_ranges,
         rendered_output=rendered_scrubbed,
         lane=lane,
         epoch_number=epoch_number,

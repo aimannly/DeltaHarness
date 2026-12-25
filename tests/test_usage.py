@@ -384,3 +384,128 @@ def test_interactive_usage_slash_command_prints_report_without_llm(
     assert "Total:" in rendered
     assert "estimasi" in rendered
 
+
+def test_usage_report_source_header_and_dict(tmp_path: Path) -> None:
+    path = make_db(tmp_path)
+    conn = db.connect(path)
+    try:
+        add_event(conn, "req-delta", day=TODAY, source="delta_harness")
+        add_event(
+            conn,
+            "req-9router",
+            day=TODAY,
+            source="9router",
+            input_tokens=5000,
+            cached_tokens=0,
+            output_tokens=500,
+        )
+        conn.commit()
+        report = usage_mod.build_usage_report(
+            conn, days=1, today=TODAY, source="9router"
+        )
+    finally:
+        conn.close()
+    assert report.source == "9router"
+    assert report.to_dict()["source"] == "9router"
+    assert report.totals.requests == 1
+    assert report.totals.input_tokens == 5000
+    rendered = usage_mod.format_usage_report(report)
+    assert "sumber: 9router" in rendered
+    assert "sumber: delta_harness" not in rendered
+
+
+def test_pricing_rejects_null_and_invalid_values(tmp_path: Path) -> None:
+    config = load_config(CONFIG_PATH)
+    config["models"]["executor"]["price_hit_per_1m"] = None
+    assert (
+        usage_mod.pricing_from_config(config, "kenari/muse-ember-1-1")
+        is None
+    )
+    config["models"]["executor"]["price_hit_per_1m"] = 95
+    config["models"]["executor"]["price_out_per_1m"] = "not-a-number"
+    assert (
+        usage_mod.pricing_from_config(config, "kenari/muse-ember-1-1")
+        is None
+    )
+
+    path = make_db(tmp_path)
+    conn = db.connect(path)
+    try:
+        add_event(conn, "req-pricing", day=TODAY)
+        db.insert_model_pricing(
+            conn,
+            model_id="kenari/muse-ember-1-1",
+            provider="kenari",
+            price_miss_per_1m=1500,
+            price_hit_per_1m=50,  # type: ignore[arg-type]
+            price_write_per_1m=0,
+            price_out_per_1m="bad",  # type: ignore[arg-type]
+            effective_from="2026-01-01",
+        )
+        db.upsert_exchange_rate(
+            conn, rate_date=TODAY.isoformat(), usd_to_idr=16_000
+        )
+        conn.execute(
+            "UPDATE exchange_rates SET usd_to_idr = ? WHERE rate_date = ?",
+            ("bad", TODAY.isoformat()),
+        )
+        conn.commit()
+        report = usage_mod.build_usage_report(
+            conn, days=1, today=TODAY, config=None
+        )
+    finally:
+        conn.close()
+    assert report.totals.requests == 1
+    assert report.totals.cost_usd is None
+    assert report.totals.cost_idr is None
+    assert report.rows[0].usd_idr_rate is None
+
+
+def test_usage_report_keeps_known_cost_when_mixed_with_unknown(
+    tmp_path: Path,
+) -> None:
+    path = make_db(tmp_path)
+    conn = db.connect(path)
+    try:
+        add_event(conn, "req-known", day=TODAY, cost_usd_est=0.01)
+        add_event(conn, "req-unknown", day=TODAY, cost_usd_est=None)
+        db.upsert_exchange_rate(
+            conn, rate_date=TODAY.isoformat(), usd_to_idr=16_000
+        )
+        conn.commit()
+        report = usage_mod.build_usage_report(
+            conn, days=1, today=TODAY, config=None
+        )
+    finally:
+        conn.close()
+    assert len(report.rows) == 1
+    assert report.rows[0].requests == 2
+    assert report.rows[0].cost_usd == pytest.approx(0.01)
+    assert report.rows[0].cost_idr == pytest.approx(160.0)
+    assert report.totals.cost_usd == pytest.approx(0.01)
+    assert report.totals.cost_idr == pytest.approx(160.0)
+
+
+def test_usage_formatters_redact_without_explicit_vault(tmp_path: Path) -> None:
+    path = make_db(tmp_path)
+    conn = db.connect(path)
+    try:
+        add_event(conn, "req-secret", day=TODAY, model=f"model-{GHP}")
+        db.upsert_exchange_rate(
+            conn, rate_date=TODAY.isoformat(), usd_to_idr=16_000
+        )
+        conn.commit()
+        report = usage_mod.build_usage_report(conn, days=1, today=TODAY)
+    finally:
+        conn.close()
+
+    rendered = usage_mod.format_usage_report(report)
+    csv_text = usage_mod.format_usage_csv(report)
+    assert GHP not in rendered
+    assert GHP not in csv_text
+    assert "[SEC_" in rendered
+    assert "[SEC_" in csv_text
+    reader = csv.DictReader(io.StringIO(csv_text))
+    assert reader.fieldnames == CSV_COLUMNS
+    assert len(list(reader)) == 1
+

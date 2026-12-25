@@ -544,6 +544,10 @@ class NineRouterClient:
             raise RouterError(f"{API_KEY_ENV} {issue}.")
         return value
 
+    async def aclose(self) -> None:
+        """Release any persistent resources held by the client."""
+        return None
+
     # --- Transport --------------------------------------------------------
 
     @asynccontextmanager
@@ -649,6 +653,55 @@ class NineRouterClient:
             if inspect.isawaitable(outcome):
                 await outcome
 
+        data_lines: list[str] = []
+
+        async def handle_event_payload() -> bool:
+            nonlocal response_id, model_name, usage, finish_reason
+            if not data_lines:
+                return False
+            payload = "\n".join(data_lines)
+            data_lines.clear()
+            chunk = self._parse_sse_payload(payload)
+            if chunk is None:
+                return False
+            if "error" in chunk and chunk.get("error") not in (None, "", False):
+                error_value = chunk.get("error")
+                if isinstance(error_value, Mapping):
+                    message: Any = error_value.get("message") or error_value.get("error")
+                    if message is None:
+                        message = json.dumps(
+                            dict(error_value), ensure_ascii=False, sort_keys=True
+                        )
+                else:
+                    message = error_value
+                raise RouterError(
+                    self._safe_error(f"9Router stream error: {message}")[:500]
+                )
+            if chunk.get("_done"):
+                return True
+            if chunk.get("id") and response_id is None:
+                response_id = str(chunk["id"])
+            if chunk.get("model"):
+                model_name = str(chunk["model"])
+            if isinstance(chunk.get("usage"), Mapping):
+                usage = chunk["usage"]
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices:
+                return False
+            choice = choices[0] if isinstance(choices[0], Mapping) else {}
+            if choice.get("finish_reason") is not None:
+                finish_reason = str(choice["finish_reason"])
+            delta = choice.get("delta")
+            if not isinstance(delta, Mapping):
+                return False
+            piece = delta.get("content")
+            if isinstance(piece, str):
+                content_parts.append(piece)
+                if piece:
+                    await emit(piece)
+            self._accumulate_tool_calls(tool_calls, delta.get("tool_calls"))
+            return False
+
         try:
             async with self._http() as client:
                 async with client.stream(
@@ -716,33 +769,21 @@ class NineRouterClient:
                             model_name,
                             response_id,
                         )
-                    async for line in response.aiter_lines():
-                        chunk = self._parse_sse_line(line)
-                        if chunk is None:
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.rstrip("\r")
+                        if line == "":
+                            if await handle_event_payload():
+                                break
                             continue
-                        if chunk.get("_done"):
-                            break
-                        if chunk.get("id") and response_id is None:
-                            response_id = str(chunk["id"])
-                        if chunk.get("model"):
-                            model_name = str(chunk["model"])
-                        if isinstance(chunk.get("usage"), Mapping):
-                            usage = chunk["usage"]
-                        choices = chunk.get("choices")
-                        if not isinstance(choices, list) or not choices:
+                        if line.startswith(":"):
                             continue
-                        choice = choices[0] if isinstance(choices[0], Mapping) else {}
-                        if choice.get("finish_reason") is not None:
-                            finish_reason = str(choice["finish_reason"])
-                        delta = choice.get("delta")
-                        if not isinstance(delta, Mapping):
-                            continue
-                        piece = delta.get("content")
-                        if isinstance(piece, str):
-                            content_parts.append(piece)
-                            if piece:
-                                await emit(piece)
-                        self._accumulate_tool_calls(tool_calls, delta.get("tool_calls"))
+                        if line.startswith("data:"):
+                            value = line[5:]
+                            if value.startswith(" "):
+                                value = value[1:]
+                            data_lines.append(value)
+                    if data_lines:
+                        await handle_event_payload()
         except RouterError:
             raise
         except httpx.HTTPError as exc:
@@ -759,21 +800,33 @@ class NineRouterClient:
             response_id,
         )
 
-    @staticmethod
-    def _parse_sse_line(line: str) -> dict[str, Any] | None:
-        stripped = line.strip()
-        if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
-            return None
-        data = stripped[5:].strip()
+    def _parse_sse_payload(self, payload: str) -> dict[str, Any] | None:
+        data = payload.strip()
         if not data:
             return None
         if data == "[DONE]":
             return {"_done": True}
         try:
-            parsed = __import__("json").loads(data)
-        except ValueError:
+            parsed = json.loads(data)
+        except ValueError as exc:
+            raise RouterError(
+                self._safe_error(
+                    f"9Router returned malformed SSE JSON: {data[:200]}"
+                )
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise RouterError(
+                self._safe_error(
+                    f"9Router returned an unexpected SSE payload: {data[:200]}"
+                )
+            )
+        return parsed
+
+    def _parse_sse_line(self, line: str) -> dict[str, Any] | None:
+        stripped = line.strip()
+        if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
             return None
-        return parsed if isinstance(parsed, dict) else None
+        return self._parse_sse_payload(stripped[5:])
 
     @staticmethod
     def _accumulate_tool_calls(
@@ -813,7 +866,15 @@ class NineRouterClient:
         return type(exc).__name__
 
     def _safe_error(self, message: str) -> str:
-        return self.vault.scrub(str(message)).text
+        text = str(message)
+        raw_key = os.environ.get(API_KEY_ENV)
+        if raw_key:
+            key = raw_key.strip()
+            if raw_key != key:
+                text = text.replace(raw_key, "[REDACTED]")
+            if key:
+                text = text.replace(key, "[REDACTED]")
+        return self.vault.scrub(text).text
 
     # --- Telemetry --------------------------------------------------------
 
@@ -860,6 +921,19 @@ class NineRouterClient:
             return
         self._ensure_usage_db()
         conn = db.connect(self.usage_db_path)
+
+        def scrub_plain(value: Any) -> str | None:
+            if value is None:
+                return None
+            return self.vault.scrub(str(value)).text
+
+        request_id = str(scrub_plain(request_id))
+        project_hash = str(scrub_plain(project_hash))
+        session_id = str(scrub_plain(session_id))
+        execution_mode = str(scrub_plain(execution_mode))
+        gateway_version = scrub_plain(usage.gateway_version)
+        lane_value = scrub_plain(lane)
+        flush_reason_value = scrub_plain(flush_reason)
         try:
             exists = conn.execute(
                 "SELECT 1 FROM llm_usage_events WHERE source = ? AND request_id = ?",
@@ -880,13 +954,13 @@ class NineRouterClient:
                 project_hash=project_hash,
                 session_id=session_id,
                 execution_mode=execution_mode,
-                agent_tier=binding.agent_tier,
-                provider=binding.provider,
-                model_id=binding.model_id,
+                agent_tier=str(scrub_plain(binding.agent_tier)),
+                provider=str(scrub_plain(binding.provider)),
+                model_id=str(scrub_plain(binding.model_id)),
                 source="delta_harness",
                 raw_input_tokens=usage.raw_input_tokens,
                 gateway_buffer_applied=usage.gateway_buffer_applied,
-                gateway_version=usage.gateway_version,
+                gateway_version=gateway_version,
                 input_tokens=usage.input_tokens,
                 cached_tokens=usage.cached_tokens,
                 cache_write_tokens=usage.cache_write_tokens,
@@ -904,9 +978,9 @@ class NineRouterClient:
                 run_id=self._scrub_optional_text(run_id, self.vault),
                 scenario=self._scrub_optional_text(scenario, self.vault),
                 variant=self._scrub_optional_text(variant, self.vault),
-                lane=lane,
+                lane=lane_value,
                 epoch_number=epoch_number,
-                flush_reason=flush_reason,
+                flush_reason=flush_reason_value,
             )
             conn.commit()
         finally:
@@ -955,20 +1029,6 @@ class NineRouterClient:
         if execution_mode not in ("coding", "workflow", "multi-agent"):
             execution_mode = "coding"
 
-        binding = resolve_model_binding(self.config, role, model_override=model)
-        candidates: list[tuple[ModelBinding, bool]] = [(binding, False)]
-        fallback_binding: ModelBinding | None = None
-        if allow_fallback and binding.fallback_model and role.lower() not in (
-            "fallback",
-            "worker_free",
-        ):
-            fallback_binding = resolve_model_binding(
-                self.config, "fallback", model_override=binding.fallback_model
-            )
-            if fallback_binding.model_id != binding.model_id:
-                candidates.append((fallback_binding, True))
-
-        scrubbed_messages = _scrub_messages(messages, self.vault)
         started = time.perf_counter()
         deadline = (
             time.monotonic() + self.request_timeout_sec
@@ -976,11 +1036,19 @@ class NineRouterClient:
             else None
         )
         attempts = 0
-        last_binding = binding
         last_error: RouterError | None = None
         fallback_used = False
         timed_out = False
+        suppress_streaming = False
+        terminal_recorded = False
         failed_attempts: list[dict[str, Any]] = []
+        synthetic_model = str(model or "unknown")
+        last_binding = ModelBinding(
+            role=str(role or "executor"),
+            agent_tier=str(role or "unknown"),
+            model_id=synthetic_model,
+            provider=_provider_for(synthetic_model),
+        )
 
         def timeout_exc() -> RouterTimeoutError:
             return RouterTimeoutError(
@@ -1006,172 +1074,271 @@ class NineRouterClient:
             if inspect.isawaitable(outcome):
                 await outcome
 
-        for candidate_index, (candidate, is_fallback) in enumerate(candidates):
-            for retry in range(self.max_retries + 1):
-                if deadline_expired():
-                    last_error = timeout_exc()
-                    timed_out = True
-                    break
-                last_binding = candidate
-                attempts += 1
-                try:
-                    attempt_coro = self._attempt(
-                        candidate,
-                        scrubbed_messages,
-                        stream=stream,
-                        on_delta=on_delta,
-                        request_id=request_id,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                        reasoning_effort=reasoning_effort,
-                        extra_body=extra_body,
-                    )
-                    if deadline is None:
-                        result = await attempt_coro
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            attempt_coro.close()
-                            raise timeout_exc()
-                        try:
-                            result = await asyncio.wait_for(
-                                attempt_coro, timeout=remaining
-                            )
-                        except TimeoutError as exc:
-                            raise timeout_exc() from exc
-                except RouterError as exc:
-                    last_error = exc
-                    reason = self._error_reason(exc)
-                    if isinstance(exc, RouterTimeoutError):
-                        retryable = False
-                        timed_out = True
-                    elif isinstance(exc, RouterHTTPError):
-                        retryable = exc.status_code in _RETRYABLE_STATUS
-                    elif isinstance(exc, RouterTransportError):
-                        retryable = True
-                    else:
-                        retryable = False
+        try:
+            binding = resolve_model_binding(
+                self.config, role, model_override=model
+            )
+            last_binding = binding
+            candidates: list[tuple[ModelBinding, bool]] = [(binding, False)]
+            if allow_fallback and binding.fallback_model and role.lower() not in (
+                "fallback",
+                "worker_free",
+            ):
+                fallback_binding = resolve_model_binding(
+                    self.config, "fallback", model_override=binding.fallback_model
+                )
+                if fallback_binding.model_id != binding.model_id:
+                    candidates.append((fallback_binding, True))
+
+            scrubbed_messages = _scrub_messages(messages, self.vault)
+
+            for candidate_index, (candidate, is_fallback) in enumerate(candidates):
+                for retry in range(self.max_retries + 1):
                     if deadline_expired():
-                        retryable = False
-                    has_next_candidate = candidate_index < len(candidates) - 1
-                    next_action: str | None = None
-                    if retryable and retry < self.max_retries:
-                        next_action = "retry"
-                    elif (
-                        has_next_candidate
-                        and not deadline_expired()
-                        and not isinstance(exc, RouterTimeoutError)
-                    ):
-                        next_action = "fallback"
-                    failed_attempts.append(
-                        {
-                            "attempt": attempts,
-                            "model": candidate.model_id,
-                            "reason": reason,
-                        }
-                    )
-                    if next_action == "retry":
-                        delay = (
-                            self.retry_backoff_sec * (retry + 1)
-                            if self.retry_backoff_sec
-                            else 0.0
+                        last_error = timeout_exc()
+                        timed_out = True
+                        break
+                    last_binding = candidate
+                    attempts += 1
+                    attempt_delta_emitted = False
+                    attempt_callback_failed = False
+
+                    async def attempt_on_delta(piece: str) -> None:
+                        nonlocal attempt_delta_emitted, attempt_callback_failed
+                        if suppress_streaming:
+                            return None
+                        attempt_delta_emitted = True
+                        if on_delta is None:
+                            return None
+                        try:
+                            outcome = on_delta(piece)
+                            if inspect.isawaitable(outcome):
+                                await outcome
+                        except BaseException:
+                            attempt_callback_failed = True
+                            raise
+                        return None
+
+                    try:
+                        attempt_coro = self._attempt(
+                            candidate,
+                            scrubbed_messages,
+                            stream=stream,
+                            on_delta=(
+                                attempt_on_delta
+                                if on_delta is not None
+                                else None
+                            ),
+                            request_id=request_id,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                            tools=tools,
+                            tool_choice=tool_choice,
+                            reasoning_effort=reasoning_effort,
+                            extra_body=extra_body,
                         )
-                        if delay > 0:
-                            if deadline is not None:
-                                remaining = deadline - time.monotonic()
-                                if remaining <= 0:
+                        if deadline is None:
+                            result = await attempt_coro
+                        else:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                attempt_coro.close()
+                                raise timeout_exc()
+                            try:
+                                result = await asyncio.wait_for(
+                                    attempt_coro, timeout=remaining
+                                )
+                            except TimeoutError as exc:
+                                raise timeout_exc() from exc
+                    except RouterError as exc:
+                        if attempt_callback_failed:
+                            failed_attempts.append(
+                                {
+                                    "attempt": attempts,
+                                    "model": candidate.model_id,
+                                    "reason": type(exc).__name__,
+                                }
+                            )
+                            raise
+                        if attempt_delta_emitted:
+                            suppress_streaming = True
+                        last_error = exc
+                        reason = self._error_reason(exc)
+                        if isinstance(exc, RouterTimeoutError):
+                            retryable = False
+                            timed_out = True
+                        elif isinstance(exc, RouterHTTPError):
+                            retryable = exc.status_code in _RETRYABLE_STATUS
+                        elif isinstance(exc, RouterTransportError):
+                            retryable = True
+                        else:
+                            retryable = False
+                        if deadline_expired():
+                            retryable = False
+                        has_next_candidate = candidate_index < len(candidates) - 1
+                        next_action: str | None = None
+                        if retryable and retry < self.max_retries:
+                            next_action = "retry"
+                        elif (
+                            has_next_candidate
+                            and not deadline_expired()
+                            and not isinstance(exc, RouterTimeoutError)
+                        ):
+                            next_action = "fallback"
+                        failed_attempts.append(
+                            {
+                                "attempt": attempts,
+                                "model": candidate.model_id,
+                                "reason": reason,
+                            }
+                        )
+                        if next_action == "retry":
+                            delay = (
+                                self.retry_backoff_sec * (retry + 1)
+                                if self.retry_backoff_sec
+                                else 0.0
+                            )
+                            if delay > 0:
+                                if deadline is not None:
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        last_error = timeout_exc()
+                                        timed_out = True
+                                        break
+                                    delay = min(delay, remaining)
+                                await asyncio.sleep(delay)
+                                if deadline_expired():
                                     last_error = timeout_exc()
                                     timed_out = True
                                     break
-                                delay = min(delay, remaining)
-                            await asyncio.sleep(delay)
-                            if deadline_expired():
-                                last_error = timeout_exc()
-                                timed_out = True
-                                break
-                        await emit_attempt_event(
-                            RouterAttemptEvent(
-                                kind="retry",
-                                attempt=attempts + 1,
-                                model_id=candidate.model_id,
-                                reason=reason,
-                                failed_attempt=attempts,
-                                failed_model_id=candidate.model_id,
+                            await emit_attempt_event(
+                                RouterAttemptEvent(
+                                    kind="retry",
+                                    attempt=attempts + 1,
+                                    model_id=candidate.model_id,
+                                    reason=reason,
+                                    failed_attempt=attempts,
+                                    failed_model_id=candidate.model_id,
+                                )
                             )
-                        )
-                        continue
-                    if next_action == "fallback":
-                        next_candidate = candidates[candidate_index + 1][0]
-                        await emit_attempt_event(
-                            RouterAttemptEvent(
-                                kind="fallback",
-                                attempt=attempts + 1,
-                                model_id=next_candidate.model_id,
-                                reason=reason,
-                                failed_attempt=attempts,
-                                failed_model_id=candidate.model_id,
+                            continue
+                        if next_action == "fallback":
+                            next_candidate = candidates[candidate_index + 1][0]
+                            await emit_attempt_event(
+                                RouterAttemptEvent(
+                                    kind="fallback",
+                                    attempt=attempts + 1,
+                                    model_id=next_candidate.model_id,
+                                    reason=reason,
+                                    failed_attempt=attempts,
+                                    failed_model_id=candidate.model_id,
+                                )
                             )
+                        break
+                    except Exception as exc:
+                        failed_attempts.append(
+                            {
+                                "attempt": attempts,
+                                "model": candidate.model_id,
+                                "reason": type(exc).__name__,
+                            }
                         )
+                        raise
+                    latency_ms = max(
+                        0, int(round((time.perf_counter() - started) * 1000))
+                    )
+                    fallback_used = is_fallback
+                    result.latency_ms = latency_ms
+                    result.attempts = attempts
+                    result.fallback_used = fallback_used
+                    self._record(
+                        request_id=request_id,
+                        binding=candidate,
+                        usage=result.usage,
+                        latency_ms=latency_ms,
+                        session_id=session_id,
+                        project_hash=project_hash,
+                        execution_mode=execution_mode,
+                        task_id=task_id,
+                        run_id=run_id,
+                        scenario=scenario,
+                        variant=variant,
+                        lane=lane,
+                        epoch_number=epoch_number,
+                        flush_reason=flush_reason,
+                        tier0_saved_tokens_est=tier0_saved_tokens_est,
+                        esgl_saved_tokens_est=esgl_saved_tokens_est,
+                        rehydration_count=rehydration_count,
+                        attempts=attempts,
+                        failed_attempts=failed_attempts,
+                    )
+                    terminal_recorded = True
+                    return result
+                if timed_out:
                     break
-                latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
-                fallback_used = is_fallback
-                result.latency_ms = latency_ms
-                result.attempts = attempts
-                result.fallback_used = fallback_used
-                self._record(
-                    request_id=request_id,
-                    binding=candidate,
-                    usage=result.usage,
-                    latency_ms=latency_ms,
-                    session_id=session_id,
-                    project_hash=project_hash,
-                    execution_mode=execution_mode,
-                    task_id=task_id,
-                    run_id=run_id,
-                    scenario=scenario,
-                    variant=variant,
-                    lane=lane,
-                    epoch_number=epoch_number,
-                    flush_reason=flush_reason,
-                    tier0_saved_tokens_est=tier0_saved_tokens_est,
-                    esgl_saved_tokens_est=esgl_saved_tokens_est,
-                    rehydration_count=rehydration_count,
-                    attempts=attempts,
-                    failed_attempts=failed_attempts,
-                )
-                return result
-            if timed_out:
-                break
-            if candidate_index == len(candidates) - 1:
-                break
+                if candidate_index == len(candidates) - 1:
+                    break
 
-        latency_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
-        self._record(
-            request_id=request_id,
-            binding=last_binding,
-            usage=UsageMetrics(usage_status="failed", cost_usd_est=None),
-            latency_ms=latency_ms,
-            session_id=session_id,
-            project_hash=project_hash,
-            execution_mode=execution_mode,
-            task_id=task_id,
-            run_id=run_id,
-            scenario=scenario,
-            variant=variant,
-            lane=lane,
-            epoch_number=epoch_number,
-            flush_reason=flush_reason,
-            tier0_saved_tokens_est=tier0_saved_tokens_est,
-            esgl_saved_tokens_est=esgl_saved_tokens_est,
-            rehydration_count=rehydration_count,
-            attempts=attempts,
-            failed_attempts=failed_attempts,
-        )
-        if last_error is not None:
-            raise last_error
-        raise RouterError("9Router request failed without an error")
+            latency_ms = max(
+                0, int(round((time.perf_counter() - started) * 1000))
+            )
+            self._record(
+                request_id=request_id,
+                binding=last_binding,
+                usage=UsageMetrics(usage_status="failed", cost_usd_est=None),
+                latency_ms=latency_ms,
+                session_id=session_id,
+                project_hash=project_hash,
+                execution_mode=execution_mode,
+                task_id=task_id,
+                run_id=run_id,
+                scenario=scenario,
+                variant=variant,
+                lane=lane,
+                epoch_number=epoch_number,
+                flush_reason=flush_reason,
+                tier0_saved_tokens_est=tier0_saved_tokens_est,
+                esgl_saved_tokens_est=esgl_saved_tokens_est,
+                rehydration_count=rehydration_count,
+                attempts=attempts,
+                failed_attempts=failed_attempts,
+            )
+            terminal_recorded = True
+            if last_error is not None:
+                raise last_error
+            raise RouterError("9Router request failed without an error")
+        except BaseException:
+            if not terminal_recorded:
+                try:
+                    latency_ms = max(
+                        0, int(round((time.perf_counter() - started) * 1000))
+                    )
+                    self._record(
+                        request_id=request_id,
+                        binding=last_binding,
+                        usage=UsageMetrics(
+                            usage_status="failed", cost_usd_est=None
+                        ),
+                        latency_ms=latency_ms,
+                        session_id=session_id,
+                        project_hash=project_hash,
+                        execution_mode=execution_mode,
+                        task_id=task_id,
+                        run_id=run_id,
+                        scenario=scenario,
+                        variant=variant,
+                        lane=lane,
+                        epoch_number=epoch_number,
+                        flush_reason=flush_reason,
+                        tier0_saved_tokens_est=tier0_saved_tokens_est,
+                        esgl_saved_tokens_est=esgl_saved_tokens_est,
+                        rehydration_count=rehydration_count,
+                        attempts=attempts,
+                        failed_attempts=failed_attempts,
+                    )
+                except Exception:
+                    pass
+            raise
 
     async def _attempt(
         self,

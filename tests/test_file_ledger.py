@@ -344,6 +344,45 @@ def test_small_diff_below_50_percent_returns_unified_diff(ledger, vault, tmp_pat
     assert _register(ledger, vault, path, new_content).decision == "ref"
 
 
+def test_diff_visible_ranges_match_new_side_hunks_only(
+    ledger, vault, tmp_path: Path
+) -> None:
+    path = tmp_path / "src" / "app.py"
+    old_content = _lines(200)
+    _register(ledger, vault, path, old_content)
+
+    lines = old_content.splitlines()
+    lines[14] = "line 015 payload-edited-one"
+    lines[149] = "line 150 payload-edited-two"
+    new_content = "\n".join(lines) + "\n"
+
+    diff = _register(
+        ledger, vault, path, new_content, start_line=30, end_line=42
+    )
+    assert diff.decision == "diff"
+    assert diff.visible_line_ranges == "L12-18,L147-153"
+    row = ledger.execute(
+        "SELECT visible_line_ranges FROM file_ledger WHERE session_id = 'S-1'"
+    ).fetchone()
+    assert row["visible_line_ranges"] == "L12-18,L147-153"
+
+    first_hunk = _register(
+        ledger, vault, path, new_content, start_line=12, end_line=18
+    )
+    assert first_hunk.decision == "ref"
+    second_hunk = _register(
+        ledger, vault, path, new_content, start_line=147, end_line=153
+    )
+    assert second_hunk.decision == "ref"
+
+    outside = _register(
+        ledger, vault, path, new_content, start_line=30, end_line=42
+    )
+    assert outside.decision == "full"
+    assert "line 030" in outside.output.text
+    assert "line 042" in outside.output.text
+
+
 def test_large_diff_at_or_above_50_percent_resends_full(ledger, vault, tmp_path: Path) -> None:
     path = tmp_path / "src" / "app.py"
     old_content = _lines(20, prefix="old")
@@ -658,3 +697,34 @@ def test_sync_after_write_rejects_non_scrubbed_and_invalid_lane(
         sync_after_write(ledger, "S-1", path, vault.scrub(content), "bad")
     assert file_ledger.DEFAULT_AUTO_PROMOTE_AFTER_REHYDRATES == 2
     assert hashlib.sha256(b"abc").hexdigest() == hash_text("abc")
+
+
+@pytest.mark.parametrize("start,end", [(6, 6), (1, 6), (6, 10)])
+def test_range_validation_rejects_start_or_end_beyond_file(
+    ledger, vault, tmp_path: Path, start: int, end: int
+) -> None:
+    path = tmp_path / "src" / "app.py"
+    content = _lines(5)
+    with pytest.raises(ValueError):
+        _register(
+            ledger, vault, path, content, start_line=start, end_line=end
+        )
+
+
+@pytest.mark.parametrize("start,end", [(1, 1), (2, 1), (1, 3)])
+def test_range_validation_rejects_invalid_ranges_on_empty_file(
+    ledger, vault, tmp_path: Path, start: int, end: int
+) -> None:
+    path = tmp_path / "src" / "empty.py"
+    with pytest.raises(ValueError):
+        _register(ledger, vault, path, "", start_line=start, end_line=end)
+
+
+def test_range_validation_keeps_whole_empty_file_read(
+    ledger, vault, tmp_path: Path
+) -> None:
+    path = tmp_path / "src" / "empty.py"
+    result = _register(ledger, vault, path, "", start_line=1, end_line=0)
+    assert result.decision == "full"
+    assert result.output.text == ""
+    assert result.visible_line_ranges == ""

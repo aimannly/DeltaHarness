@@ -128,7 +128,7 @@ def read_file(
                 f"invalid line range: start_line={start_line}, end_line={end_line}",
                 code="invalid_range",
             )
-        if not lines or start > len(lines):
+        if not lines or start > len(lines) or end > len(lines):
             raise ToolError(
                 f"invalid line range: start_line={start_line}, end_line={end_line} "
                 f"(file has {len(lines)} lines)",

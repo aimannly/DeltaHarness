@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 from io import StringIO
@@ -53,6 +54,7 @@ class FakeClient:
     def __init__(self, responses: list[Any]) -> None:
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
+        self.close_calls = 0
 
     async def chat(self, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
@@ -62,6 +64,9 @@ class FakeClient:
         if isinstance(item, BaseException):
             raise item
         return item
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
 
 
 def make_result(
@@ -576,6 +581,243 @@ def test_run_session_interactive_prints_router_error_once(
 
 
 # --- HarnessSession core -----------------------------------------------------
+
+
+def test_session_resumes_existing_transcript_and_tool_pairs(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "note.txt").write_text("resume body\n", encoding="utf-8")
+    tool_call = make_tool_call(
+        "call-resume-1", "read_file", {"path": "note.txt"}
+    )
+    client1 = FakeClient(
+        [
+            make_result(tool_calls=[tool_call]),
+            make_result("first answer"),
+        ]
+    )
+    session1, _, _ = make_session(
+        tmp_path, client1, workspace=ws, session_id="S-resume"
+    )
+    try:
+        assert session1.process_message("first question") == "first answer"
+    finally:
+        session1.close()
+    before_rows = transcript_rows(tmp_path / "ledger.db", "S-resume")
+    before_count = len(before_rows)
+    assert before_count >= 4
+
+    client2 = FakeClient([make_result("second answer")])
+    session2, _, _ = make_session(
+        tmp_path, client2, workspace=ws, session_id="S-resume"
+    )
+    try:
+        roles = [m.get("role") for m in session2.messages]
+        assert roles[0] == "system"
+        assert "user" in roles
+        assert "assistant" in roles
+        assert "tool" in roles
+        assistant_calls = [
+            m
+            for m in session2.messages
+            if m.get("role") == "assistant" and m.get("tool_calls")
+        ]
+        assert assistant_calls
+        assert assistant_calls[0]["tool_calls"][0]["id"] == "call-resume-1"
+        assert any(
+            m.get("role") == "tool" and m.get("tool_call_id") == "call-resume-1"
+            for m in session2.messages
+        )
+        contents = "\n".join(
+            str(m.get("content") or "") for m in session2.messages
+        )
+        assert "first question" in contents
+        assert "first answer" in contents
+
+        assert session2.process_message("second question") == "second answer"
+        sent = client2.calls[0]["messages"]
+        sent_assistant_calls = [
+            m
+            for m in sent
+            if m.get("role") == "assistant" and m.get("tool_calls")
+        ]
+        assert any(
+            call.get("id") == "call-resume-1"
+            for message in sent_assistant_calls
+            for call in message["tool_calls"]
+        )
+        assert any(
+            m.get("role") == "tool" and m.get("tool_call_id") == "call-resume-1"
+            for m in sent
+        )
+        assert any(m.get("content") == "first answer" for m in sent)
+    finally:
+        session2.close()
+
+    rows_after = transcript_rows(tmp_path / "ledger.db", "S-resume")
+    assert len(rows_after) > before_count
+    conn = db.connect(tmp_path / "ledger.db")
+    try:
+        session_count = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE session_id = ?", ("S-resume",)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert session_count == 1
+
+
+def test_session_constructor_closes_connection_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_connect = db.connect
+    opened: list[sqlite3.Connection] = []
+
+    def tracking_connect(path: Any) -> sqlite3.Connection:
+        conn = real_connect(path)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr("delta_harness.cli.db.connect", tracking_connect)
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("insert session failed")
+
+    monkeypatch.setattr("delta_harness.cli.db.insert_session", boom)
+    with pytest.raises(RuntimeError, match="insert session failed"):
+        make_session(tmp_path, FakeClient([]), session_id="S-fail")
+    assert opened
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+
+def test_session_resume_rejects_pinned_prefix_mismatch(tmp_path: Path) -> None:
+    session1, _, _ = make_session(tmp_path, FakeClient([]), session_id="S-pin")
+    try:
+        assert session1.pinned_prefix_hash
+    finally:
+        session1.close()
+
+    with pytest.raises(RuntimeError, match="pinned prefix"):
+        make_session(
+            tmp_path,
+            FakeClient([]),
+            session_id="S-pin",
+            model_override="custom/other-model",
+        )
+
+
+def test_session_close_acloses_owned_client_once_and_not_external(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owned = FakeClient([])
+    factory_calls: list[int] = []
+
+    def fake_factory(*args: Any, **kwargs: Any) -> FakeClient:
+        factory_calls.append(1)
+        return owned
+
+    monkeypatch.setattr("delta_harness.cli.NineRouterClient", fake_factory)
+    session, _, _ = make_session(
+        tmp_path,
+        None,
+        session_id="S-owned",
+        ledger_path=tmp_path / "owned.db",
+    )
+    assert factory_calls
+    assert session.client is owned
+    session.close()
+    session.close()
+    assert owned.close_calls == 1
+
+    external = FakeClient([])
+    session_ext, _, _ = make_session(
+        tmp_path,
+        external,
+        session_id="S-external",
+        ledger_path=tmp_path / "ext.db",
+    )
+    session_ext.close()
+    assert external.close_calls == 0
+
+
+def test_root_command_forwards_session_option(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_run_session(**kwargs: Any) -> tuple[int, str]:
+        captured.update(kwargs)
+        return 0, "ok"
+
+    monkeypatch.setattr("delta_harness.cli.run_session", fake_run_session)
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "-p",
+            "hello",
+            "--non-interactive",
+            "--session",
+            "S-existing",
+        ],
+    )
+    assert result.exit_code == 0
+    assert captured["session_id"] == "S-existing"
+
+
+def test_run_session_resumes_session_and_reports_prefix_mismatch_cleanly(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    first_fake = FakeClient([make_result("first")])
+    console, _ = make_console()
+    code, output = run_session(
+        prompt="hello",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=first_fake,
+        console=console,
+        session_id="S-run-resume",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 0
+    assert output == "first"
+
+    second_fake = FakeClient([make_result("second")])
+    console2, _ = make_console()
+    code2, output2 = run_session(
+        prompt="continue",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=second_fake,
+        console=console2,
+        session_id="S-run-resume",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code2 == 0
+    assert output2 == "second"
+    sent_messages = second_fake.calls[0]["messages"]
+    assert any(m.get("content") == "first" for m in sent_messages)
+
+    console3, stream3 = make_console()
+    code3, output3 = run_session(
+        prompt="mismatch",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=FakeClient([]),
+        console=console3,
+        model_override="custom/other-model",
+        session_id="S-run-resume",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code3 == 1
+    assert output3 == ""
+    assert "pinned prefix" in stream3.getvalue()
 
 
 def test_session_defaults_locked_tools_and_close(tmp_path: Path) -> None:
@@ -2211,3 +2453,87 @@ def test_cli_streaming_partial_then_fallback_marks_cancelled_and_prints_once(
     assert rendered.index("partial answer") < rendered.index("dibatalkan")
     assert rendered.index("dibatalkan") < rendered.index("Router fallback")
     assert "partial answerRouter fallback" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("price_miss_per_1m", "not-a-number"),
+        ("price_hit_per_1m", None),
+        ("price_out_per_1m", {}),
+    ],
+)
+def test_meter_estimate_cost_handles_null_or_invalid_pricing(
+    field: str, value: Any
+) -> None:
+    config = copy.deepcopy(load_config(CONFIG_PATH))
+    config["models"]["executor"][field] = value
+    guard = __import__("delta_harness.guard", fromlist=["BudgetGuard"]).BudgetGuard(
+        config, usage_db_path=None
+    )
+    meter = MeterState(
+        config=config,
+        guard=guard,
+        active_model_id="kenari/muse-ember-1-1",
+        context_limit=120_000,
+        output_limit=16_000,
+    )
+    assert meter.estimate_cost_idr(EXACT_USAGE) is None
+    meter.update(SimpleNamespace(usage=EXACT_USAGE))
+    assert meter.cost_unknown is True
+    assert "Biaya sesi (estimasi): tidak diketahui" in meter.lines()
+
+
+def test_streaming_split_secret_across_chunks_is_scrubbed(
+    tmp_path: Path,
+) -> None:
+    content = f"before {GHP} after"
+
+    class SplitSecretClient(FakeClient):
+        async def chat(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            if not self._responses:
+                raise AssertionError("unexpected extra chat call")
+            item = self._responses.pop(0)
+            callback = kwargs.get("on_delta")
+            if callback is not None and content:
+                for start, end in ((0, 15), (15, 30), (30, 42), (42, len(content))):
+                    callback(content[start:end])
+            return item
+
+    fake = SplitSecretClient([make_result(content)])
+    console, stream = make_console()
+    code, output = run_session(
+        prompt="stream split secret",
+        config_path=CONFIG_PATH,
+        workspace=tmp_path / "ws",
+        client=fake,
+        console=console,
+        session_id="S-stream-split-secret",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 0
+    rendered = stream.getvalue()
+    assert GHP not in output
+    assert GHP not in rendered
+    assert "before" in output
+    assert "after" in output
+    assert "[SEC_" in output
+    assert "[SEC_" in rendered
+
+
+@pytest.mark.parametrize(
+    "error",
+    [KeyboardInterrupt("stop"), __import__("asyncio").CancelledError()],
+)
+def test_base_exception_cancels_task_and_propagates(
+    tmp_path: Path, error: BaseException
+) -> None:
+    fake = FakeClient([error])
+    session, _, _ = make_session(tmp_path, fake)
+    with pytest.raises(type(error)):
+        session.process_message("interrupt me")
+    task = task_row(tmp_path / "ledger.db", session.task_id or "")
+    assert task["status"] == "cancelled"
+    session.close()

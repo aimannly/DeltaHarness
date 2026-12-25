@@ -439,3 +439,18 @@ def test_before_request_checks_turn_budget_first() -> None:
     guard.turns_used = 30
     with pytest.raises(TurnLimitExceeded):
         guard.before_request(estimated_tokens=1)
+
+
+def test_normalize_error_normalizes_secret_placeholder_ids() -> None:
+    first = normalize_error("tool failed with token [SEC_1] missing")
+    second = normalize_error("tool failed with token [SEC_42] missing")
+    third = normalize_error("tool failed with token [SEC_999] missing")
+    assert first == second == third
+    assert "[sec_1]" not in first
+    assert "[sec_42]" not in second
+
+    guard = LoopGuard(max_same_error=3)
+    assert guard.check("error referencing [SEC_1]") == 1
+    assert guard.check("error referencing [SEC_2]") == 2
+    with pytest.raises(RepeatedErrorLoop):
+        guard.check("error referencing [SEC_123]")

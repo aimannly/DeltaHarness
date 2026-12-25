@@ -20,7 +20,7 @@ import hashlib
 import os
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -174,15 +174,23 @@ def _normalise_range(
 ) -> tuple[int, int]:
     start = int(start_line)
     end = int(end_line)
+    total = int(total_lines)
     if start < 1:
         raise ValueError("start_line must be >= 1")
-    if total_lines <= 0:
-        if end < start - 1:
-            raise ValueError("end_line must be >= start_line - 1 for empty files")
-        return 1, 0
+    if total <= 0:
+        # ``read_file`` represents a whole empty file as (1, 0).
+        if start == 1 and end == 0:
+            return 1, 0
+        raise ValueError(
+            f"line range {start}-{end} is out of bounds for an empty file"
+        )
     if end < start:
         raise ValueError("end_line must be >= start_line")
-    return start, min(end, total_lines)
+    if start > total:
+        raise ValueError(f"start_line {start} exceeds file length {total}")
+    if end > total:
+        raise ValueError(f"end_line {end} exceeds file length {total}")
+    return start, end
 
 
 def _parse_ranges(value: str) -> list[tuple[int, int]]:
@@ -224,6 +232,17 @@ def _range_covered(
     if end_line < start_line:
         return bool(ranges)
     return any(r_start <= start_line and end_line <= r_end for r_start, r_end in ranges)
+
+
+def _ranges_covered(
+    ranges: list[tuple[int, int]], requested: Sequence[tuple[int, int]]
+) -> bool:
+    if not requested:
+        return False
+    return all(
+        _range_covered(ranges, int(start), int(end))
+        for start, end in requested
+    )
 
 
 def _parse_line_range(
@@ -288,6 +307,26 @@ def _unified_diff(
         lineterm="",
     )
     return "\n".join(lines)
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _diff_new_side_ranges(diff_text: str) -> list[tuple[int, int]]:
+    """Return merged new-side line ranges covered by unified-diff hunks."""
+    ranges: list[tuple[int, int]] = []
+    for line in diff_text.splitlines():
+        if not line.startswith("@@"):
+            continue
+        match = _HUNK_HEADER_RE.match(line)
+        if match is None:
+            continue
+        start = int(match.group(1))
+        count = int(match.group(2)) if match.group(2) is not None else 1
+        if count <= 0:
+            continue
+        ranges.append((start, start + count - 1))
+    return _merge_ranges(ranges)
 
 
 def _next_file_id(conn: sqlite3.Connection, session_id: str) -> str:
@@ -496,7 +535,11 @@ def _register_or_check(
         content_scrubbed=scrubbed_content,
     )
     if decision == "diff":
-        new_ranges = _format_ranges(old_ranges + [(start, end)])
+        if start == 1 and end == total_lines:
+            # Preserve legacy full-read visibility for a full-file diff request.
+            new_ranges = _format_ranges(old_ranges + [(start, end)])
+        else:
+            new_ranges = _format_ranges(_diff_new_side_ranges(diff_text))
         output = _scrub_output(diff_text, scrub_vault)
     else:
         new_ranges = _format_ranges([(start, end)]) if end >= start else ""
@@ -577,6 +620,7 @@ def _register_zoom_or_check(
     zoom_level: str = "L0",
     visible_start: int | None = None,
     visible_end: int | None = None,
+    visible_ranges: Sequence[tuple[int, int]] | None = None,
     rendered_output: ScrubbedText | None = None,
     lane: str = "executor",
     epoch_number: int = 1,
@@ -586,10 +630,10 @@ def _register_zoom_or_check(
     """Register a partial/zoomed read while keeping visible ranges accurate.
 
     ``scrubbed_content`` is always the full scrubbed file snapshot.  For
-    L0/L1 map views no raw body lines are exposed, so callers pass
-    ``visible_start=None``; this prevents a later raw/L2 read from being
-    incorrectly answered with a ``[REF:]`` pointer.  L2 passes the symbol's
-    line range and its rendered body as ``rendered_output``.
+    L0/L1 map views no raw body lines are exposed, so callers pass no visible
+    ranges; this prevents a later raw/L2 read from being incorrectly answered
+    with a ``[REF:]`` pointer.  L2 passes the exact symbol line ranges (one or
+    more) and its rendered body as ``rendered_output``.
     """
     _require_scrubbed(scrubbed_content)
     digest = _normalise_sha256(raw_sha256)
@@ -598,6 +642,12 @@ def _register_zoom_or_check(
     normalized_zoom = str(zoom_level).upper()
     if normalized_zoom not in _VALID_ZOOM_LEVELS:
         raise ValueError(f"invalid zoom_level: {zoom_level!r}")
+    if visible_ranges is not None and (
+        visible_start is not None or visible_end is not None
+    ):
+        raise ValueError(
+            "provide either visible_ranges or visible_start/visible_end, not both"
+        )
     if (visible_start is None) != (visible_end is None):
         raise ValueError("visible_start and visible_end must be provided together")
     if rendered_output is not None:
@@ -606,11 +656,17 @@ def _register_zoom_or_check(
     scrub_vault = _scrub_vault(vault)
     content_text = scrubbed_content.text
     total_lines = _line_count(content_text)
-    requested_range: tuple[int, int] | None = None
-    if visible_start is not None and visible_end is not None:
-        requested_range = _normalise_range(
-            int(visible_start), int(visible_end), total_lines
-        )
+    requested_ranges: list[tuple[int, int]] = []
+    if visible_ranges is not None:
+        for range_start, range_end in visible_ranges:
+            requested_ranges.append(
+                _normalise_range(int(range_start), int(range_end), total_lines)
+            )
+        requested_ranges = _merge_ranges(requested_ranges)
+    elif visible_start is not None and visible_end is not None:
+        requested_ranges = [
+            _normalise_range(int(visible_start), int(visible_end), total_lines)
+        ]
 
     file_id, _canonical = _get_or_create_file_id(
         conn, scrub_vault, session_id=session_id, path=path
@@ -624,19 +680,23 @@ def _register_zoom_or_check(
     def output_for_range() -> ScrubbedText:
         if rendered_output is not None:
             return rendered_output
-        if requested_range is not None:
-            selected = _select_range(
-                content_text, requested_range[0], requested_range[1]
-            )
+        if requested_ranges:
+            if len(requested_ranges) == 1:
+                selected = _select_range(
+                    content_text, requested_ranges[0][0], requested_ranges[0][1]
+                )
+            else:
+                selected = "\n".join(
+                    _select_range(content_text, range_start, range_end)
+                    for range_start, range_end in requested_ranges
+                )
             if selected == content_text:
                 return scrubbed_content
             return _scrub_output(selected, scrub_vault)
         return scrubbed_content
 
-    def range_text(rng: tuple[int, int] | None) -> str:
-        if rng is None:
-            return ""
-        return _format_ranges([rng])
+    def range_text(ranges: list[tuple[int, int]]) -> str:
+        return _format_ranges(ranges) if ranges else ""
 
     if existing is None:
         db.insert_file_blob(
@@ -645,7 +705,7 @@ def _register_zoom_or_check(
             content_sha256=digest,
             content_scrubbed=scrubbed_content,
         )
-        visible = range_text(requested_range)
+        visible = range_text(requested_ranges)
         db.insert_file_ledger(
             conn,
             session_id=session_id,
@@ -676,9 +736,9 @@ def _register_zoom_or_check(
 
     if old_digest == digest:
         if (
-            requested_range is not None
+            requested_ranges
             and old_active
-            and _range_covered(old_ranges, requested_range[0], requested_range[1])
+            and _ranges_covered(old_ranges, requested_ranges)
         ):
             conn.execute(
                 "UPDATE file_ledger SET zoom_level = ?, last_seen_epoch = ?, "
@@ -687,7 +747,7 @@ def _register_zoom_or_check(
                 (normalized_zoom, new_epoch, session_id, lane, file_id),
             )
             ref = (
-                f"[REF:{file_id}#L{requested_range[0]}-{requested_range[1]}"
+                f"[REF:{file_id}#{_format_ranges(requested_ranges)}"
                 " | unchanged]"
             )
             return FileLedgerResult(
@@ -702,7 +762,7 @@ def _register_zoom_or_check(
             )
 
         base = old_ranges if old_active else []
-        merged = base + ([requested_range] if requested_range is not None else [])
+        merged = base + requested_ranges
         new_ranges = _format_ranges(merged)
         conn.execute(
             "UPDATE file_ledger SET in_active_context = 1, visible_line_ranges = ?, "
@@ -730,7 +790,7 @@ def _register_zoom_or_check(
         content_sha256=digest,
         content_scrubbed=scrubbed_content,
     )
-    visible = range_text(requested_range)
+    visible = range_text(requested_ranges)
     db.upsert_file_ledger(
         conn,
         session_id=session_id,
@@ -765,6 +825,7 @@ def register_zoom_or_check(
     zoom_level: str = "L0",
     visible_start: int | None = None,
     visible_end: int | None = None,
+    visible_ranges: Sequence[tuple[int, int]] | None = None,
     rendered_output: ScrubbedText | None = None,
     lane: str = "executor",
     epoch_number: int = 1,
@@ -781,6 +842,7 @@ def register_zoom_or_check(
         zoom_level=zoom_level,
         visible_start=visible_start,
         visible_end=visible_end,
+        visible_ranges=visible_ranges,
         rendered_output=rendered_output,
         lane=lane,
         epoch_number=epoch_number,

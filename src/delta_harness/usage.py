@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -97,12 +98,14 @@ class UsageReport:
     end_date: str
     rows: tuple[UsageRow, ...]
     totals: UsageTotals
+    source: str = "delta_harness"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "days": self.days,
             "start_date": self.start_date,
             "end_date": self.end_date,
+            "source": self.source,
             "totals": {
                 "requests": self.totals.requests,
                 "input_tokens": self.totals.input_tokens,
@@ -141,8 +144,8 @@ class _Accumulator:
     output_tokens: int = 0
     cost_usd: float = 0.0
     cost_idr: float = 0.0
-    usd_known: bool = True
-    idr_known: bool = True
+    usd_seen: bool = False
+    idr_seen: bool = False
     usd_idr_rate: float | None = None
     rate_date: str | None = None
     usage_status: str = "unknown"
@@ -153,13 +156,11 @@ class _Accumulator:
         self.output_tokens += _as_int(event.get("output_tokens")) or 0
 
     def add_cost(self, usd: float | None, idr: float | None) -> None:
-        if usd is None:
-            self.usd_known = False
-        else:
+        if usd is not None:
+            self.usd_seen = True
             self.cost_usd += float(usd)
-        if idr is None:
-            self.idr_known = False
-        else:
+        if idr is not None:
+            self.idr_seen = True
             self.cost_idr += float(idr)
 
 
@@ -176,9 +177,10 @@ def _as_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return result if math.isfinite(result) else None
 
 
 def pricing_from_config(
@@ -196,12 +198,23 @@ def pricing_from_config(
             continue
         if role_cfg.get("price_miss_per_1m") is None:
             continue
+        price_miss = _as_float(role_cfg.get("price_miss_per_1m"))
+        price_hit = _as_float(role_cfg.get("price_hit_per_1m", 0))
+        price_write = _as_float(role_cfg.get("price_write_per_1m", 0))
+        price_out = _as_float(role_cfg.get("price_out_per_1m", 0))
+        if (
+            price_miss is None
+            or price_hit is None
+            or price_write is None
+            or price_out is None
+        ):
+            continue
         return ModelPricing(
             currency=str(role_cfg.get("currency", "IDR") or "IDR"),
-            price_miss_per_1m=float(role_cfg.get("price_miss_per_1m", 0)),
-            price_hit_per_1m=float(role_cfg.get("price_hit_per_1m", 0)),
-            price_write_per_1m=float(role_cfg.get("price_write_per_1m", 0)),
-            price_out_per_1m=float(role_cfg.get("price_out_per_1m", 0)),
+            price_miss_per_1m=price_miss,
+            price_hit_per_1m=price_hit,
+            price_write_per_1m=price_write,
+            price_out_per_1m=price_out,
         )
     return None
 
@@ -222,12 +235,23 @@ def _pricing_from_history(
     ).fetchone()
     if row is None:
         return None
+    price_miss = _as_float(row["price_miss_per_1m"])
+    price_hit = _as_float(row["price_hit_per_1m"])
+    price_write = _as_float(row["price_write_per_1m"])
+    price_out = _as_float(row["price_out_per_1m"])
+    if (
+        price_miss is None
+        or price_hit is None
+        or price_write is None
+        or price_out is None
+    ):
+        return None
     return ModelPricing(
         currency=str(row["currency"] or "IDR"),
-        price_miss_per_1m=float(row["price_miss_per_1m"]),
-        price_hit_per_1m=float(row["price_hit_per_1m"]),
-        price_write_per_1m=float(row["price_write_per_1m"]),
-        price_out_per_1m=float(row["price_out_per_1m"]),
+        price_miss_per_1m=price_miss,
+        price_hit_per_1m=price_hit,
+        price_write_per_1m=price_write,
+        price_out_per_1m=price_out,
     )
 
 
@@ -303,14 +327,16 @@ def build_usage_report(
         event_date = str(event.get("recorded_date") or "")
         if event_date not in rate_cache:
             stored = db.get_exchange_rate(conn, event_date)
-            rate_cache[event_date] = (
-                (
-                    float(stored["usd_to_idr"]),
+            parsed_rate = (
+                _as_float(stored["usd_to_idr"]) if stored is not None else None
+            )
+            if stored is not None and parsed_rate is not None and parsed_rate > 0:
+                rate_cache[event_date] = (
+                    parsed_rate,
                     str(stored["rate_date"]),
                 )
-                if stored is not None
-                else (None, None)
-            )
+            else:
+                rate_cache[event_date] = (None, None)
         rate, rate_date = rate_cache[event_date]
 
         provider = str(event.get("provider") or "unknown")
@@ -359,8 +385,8 @@ def build_usage_report(
             input_tokens=acc.input_tokens,
             cached_tokens=acc.cached_tokens,
             output_tokens=acc.output_tokens,
-            cost_usd=acc.cost_usd if acc.usd_known else None,
-            cost_idr=acc.cost_idr if acc.idr_known else None,
+            cost_usd=acc.cost_usd if acc.usd_seen else None,
+            cost_idr=acc.cost_idr if acc.idr_seen else None,
             usd_idr_rate=acc.usd_idr_rate,
             rate_date=acc.rate_date,
             usage_status=acc.usage_status,
@@ -377,9 +403,10 @@ def build_usage_report(
             input_tokens=totals.input_tokens,
             cached_tokens=totals.cached_tokens,
             output_tokens=totals.output_tokens,
-            cost_usd=totals.cost_usd if totals.usd_known else None,
-            cost_idr=totals.cost_idr if totals.idr_known else None,
+            cost_usd=totals.cost_usd if totals.usd_seen else None,
+            cost_idr=totals.cost_idr if totals.idr_seen else None,
         ),
+        source=source,
     )
 
 
@@ -392,7 +419,8 @@ def _format_rate(value: float | None) -> str:
 
 
 def _scrub(text: str, vault: LocalTokenVault | None) -> str:
-    return vault.scrub(text).text if vault is not None else text
+    scrubber = vault if vault is not None else LocalTokenVault()
+    return scrubber.scrub(text).text
 
 
 def format_usage_report(
@@ -402,7 +430,7 @@ def format_usage_report(
     totals = report.totals
     lines = [
         f"Usage {report.days} hari ({report.start_date} s/d {report.end_date}) "
-        "- sumber: delta_harness",
+        f"- sumber: {report.source}",
         f"Total: {totals.requests} request | input {totals.input_tokens} | "
         f"cached {totals.cached_tokens} | output {totals.output_tokens} | "
         f"biaya USD {_format_cost(totals.cost_usd)} | "

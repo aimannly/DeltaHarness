@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -104,6 +105,47 @@ def build_system_prompt(visible_tool_names: Sequence[str]) -> str:
 
 SYSTEM_PROMPT = build_system_prompt(LOCKED_TOOL_NAMES)
 
+_STREAM_SENSITIVE_KEY = (
+    r"api[_-]?keys?|apikeys?|access[_-]?keys?|secret[_-]?keys?|"
+    r"private[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|"
+    r"client[_-]?secrets?|auth(?:orization)?s?|tokens?|secrets?|"
+    r"passwords?|passwds?|pwds?|keys?|cookies?|credentials?"
+)
+_STREAM_OPEN_CONTEXT_RE = re.compile(
+    rf"""(?ix)
+    (?<![A-Za-z0-9])
+    \\?["']?
+    (?:{_STREAM_SENSITIVE_KEY})
+    \\?["']?
+    \s*
+    (?:[:=]\s*)?
+    \\?["']?
+    $
+    """
+)
+
+
+def _close_async_resource(resource: Any) -> None:
+    """Best-effort synchronous close for an async ``aclose()`` resource."""
+    aclose = getattr(resource, "aclose", None)
+    if not callable(aclose):
+        return
+    try:
+        result = aclose()
+    except Exception:
+        return
+    if not inspect.isawaitable(result):
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            asyncio.run(result)
+        except Exception:
+            pass
+    else:
+        asyncio.ensure_future(result)
+
 
 @dataclass
 class MeterState:
@@ -143,10 +185,17 @@ class MeterState:
         cached = int(getattr(usage, "cached_tokens", 0) or 0)
         cache_write = int(getattr(usage, "cache_write_tokens", 0) or 0)
         t_miss = max(0, int(input_tokens) - cached - cache_write)
-        price_miss = float(pricing.get("price_miss_per_1m", 0))
-        price_hit = float(pricing.get("price_hit_per_1m", 0))
-        price_write = float(pricing.get("price_write_per_1m", 0))
-        price_out = float(pricing.get("price_out_per_1m", 0))
+        price_miss = usage_mod._as_float(pricing.get("price_miss_per_1m", 0))
+        price_hit = usage_mod._as_float(pricing.get("price_hit_per_1m", 0))
+        price_write = usage_mod._as_float(pricing.get("price_write_per_1m", 0))
+        price_out = usage_mod._as_float(pricing.get("price_out_per_1m", 0))
+        if (
+            price_miss is None
+            or price_hit is None
+            or price_write is None
+            or price_out is None
+        ):
+            return None
         return (
             t_miss * price_miss
             + cached * price_hit
@@ -554,6 +603,7 @@ class HarnessSession:
         self.stream_prefix = ""
         self.last_response_streamed = False
         self._streamed_parts: list[str] = []
+        self._stream_pending = ""
         self._stream_prefix_printed = False
         self.console = console or Console()
         if confirm_fn is not None:
@@ -608,126 +658,267 @@ class HarnessSession:
 
         db.init_ledger_db(self.ledger_path)
         self.conn = db.connect(self.ledger_path)
-        if self.usage_db_path is not None:
-            db.init_global_usage_db(self.usage_db_path)
-
-        all_schemas = tool_schemas()
-        locked = set(LOCKED_TOOL_NAMES)
-        locked_schemas = [
-            schema
-            for schema in all_schemas
-            if schema.get("function", {}).get("name") in locked
-        ]
-        names = tuple(
-            str(schema["function"]["name"]) for schema in locked_schemas
-        )
-        if names != LOCKED_TOOL_NAMES:
-            raise RuntimeError("locked toolset mismatch")
-        self.locked_tool_names = names
-        denied = denied_tool_names(self.config)
-        self.tool_schemas = [
-            schema
-            for schema in locked_schemas
-            if str(schema["function"]["name"]) not in denied
-        ]
-        visible_names = tuple(
-            str(schema["function"]["name"]) for schema in self.tool_schemas
-        )
-        self.system_prompt = build_system_prompt(visible_names)
-        self.toolset_digest = self.vault.internal_hash(
-            json.dumps(list(visible_names), sort_keys=True)
-        )
-        self.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
-            __version__,
-            self.active_model_id,
-            self.system_prompt,
-            self.toolset_digest,
-        )
-        db.insert_session(
-            self.conn,
-            session_id=self.session_id,
-            pinned_prefix_hash=self.pinned_prefix_hash,
-            active_mode="coding",
-            status="active",
-        )
-        self.conn.commit()
-        # Never reuse a [SEC_XX] placeholder that already exists anywhere in
-        # the ledger SQLite (including other sessions in the same DB).
-        self.vault.seed_from_ledger(self.conn)
-
-        self.path_guard = PathGuard(self.workspace, config=self.config)
-        self.jit_store = jit_rules.JitRuleStore.from_workspace(
-            self.workspace, self.config
-        )
-        self.repo_map_l0 = repo_map.build_repo_map_l0(
-            self.workspace, config=self.config, vault=self.vault
-        )
-        checkpoint_segment = jit_rules.load_checkpoint_segment(
-            self.workspace, self.config
-        )
-        rendered_checkpoint = checkpoint_segment.render()
-        checkpoint_handoff: ScrubbedText | None = None
-        if rendered_checkpoint.strip():
-            checkpoint_origin = self.workspace / checkpoint_segment.source
-            checkpoint_handoff = self.vault.scrub(
-                jit_rules.CHECKPOINT_SNAPSHOT_MARKER + rendered_checkpoint,
-                origin_path=checkpoint_origin,
-            )
-        if self.repo_map_l0.strip() or checkpoint_handoff is not None:
-            db.insert_epoch_snapshot(
-                self.conn,
-                session_id=self.session_id,
-                lane=self.lane,
-                epoch_number=1,
-                mode_at_epoch="coding",
-                pinned_prefix_hash=self.pinned_prefix_hash,
-                repo_map_l0=(
-                    self.vault.scrub(self.repo_map_l0)
-                    if self.repo_map_l0.strip()
-                    else None
-                ),
-                handoff_summary=checkpoint_handoff,
-                flush_reason="init",
-            )
-            self.conn.commit()
-        self.guard = BudgetGuard(self.config, usage_db_path=self.usage_db_path)
-        self.meter = MeterState(
-            config=self.config,
-            guard=self.guard,
-            active_model_id=self.active_model_id,
-            context_limit=self.binding.context_limit,
-            output_limit=self.binding.output_limit,
-        )
-        self._owns_client = client is None
-        self.client: Any = (
-            client
-            if client is not None
-            else NineRouterClient(
-                self.config,
-                usage_db_path=self.usage_db_path,
-                vault=self.vault,
-                session_id=self.session_id,
-                project_hash=self.project_hash,
-            )
-        )
-        if hasattr(self.client, "on_attempt_event"):
-            self.client.on_attempt_event = self._on_router_attempt
-        self.messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.vault.scrub(self.system_prompt).text}
-        ]
-        self.task_id: str | None = None
-        self._turn_counter = 0
-        self.total_turns = 0
-        self._tool_categories: dict[str, str] = {}
-        self.pre_send_estimator = awareness.PreSendEstimator()
-        self.cache_alarm = awareness.CacheBreakAlarm()
-        self.task_summary = awareness.TaskTokenSummary()
-        self._pending_tier0_saved_tokens_est = 0
-        self._pending_rehydration_count = 0
+        self._owns_client = False
+        self.client: Any = None
         self._closed = False
+        try:
+            if self.usage_db_path is not None:
+                db.init_global_usage_db(self.usage_db_path)
+
+            all_schemas = tool_schemas()
+            locked = set(LOCKED_TOOL_NAMES)
+            locked_schemas = [
+                schema
+                for schema in all_schemas
+                if schema.get("function", {}).get("name") in locked
+            ]
+            names = tuple(
+                str(schema["function"]["name"]) for schema in locked_schemas
+            )
+            if names != LOCKED_TOOL_NAMES:
+                raise RuntimeError("locked toolset mismatch")
+            self.locked_tool_names = names
+            denied = denied_tool_names(self.config)
+            self.tool_schemas = [
+                schema
+                for schema in locked_schemas
+                if str(schema["function"]["name"]) not in denied
+            ]
+            visible_names = tuple(
+                str(schema["function"]["name"]) for schema in self.tool_schemas
+            )
+            self.system_prompt = build_system_prompt(visible_names)
+            self.toolset_digest = self.vault.internal_hash(
+                json.dumps(list(visible_names), sort_keys=True)
+            )
+            self.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
+                __version__,
+                self.active_model_id,
+                self.system_prompt,
+                self.toolset_digest,
+            )
+            resumed = db.resume_session(self.conn, self.session_id)
+            if resumed is not None:
+                stored_hash = str(
+                    resumed.session.get("pinned_prefix_hash") or ""
+                )
+                if stored_hash != self.pinned_prefix_hash:
+                    raise RuntimeError(
+                        f"pinned prefix mismatch for session {self.session_id}: "
+                        "model, system prompt, toolset, or version changed"
+                    )
+                self.conn.execute(
+                    "UPDATE sessions SET status = 'active', "
+                    "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE session_id = ?",
+                    (self.session_id,),
+                )
+                self.conn.commit()
+            else:
+                db.insert_session(
+                    self.conn,
+                    session_id=self.session_id,
+                    pinned_prefix_hash=self.pinned_prefix_hash,
+                    active_mode="coding",
+                    status="active",
+                )
+                self.conn.commit()
+            # Never reuse a [SEC_XX] placeholder that already exists anywhere in
+            # the ledger SQLite (including other sessions in the same DB).
+            self.vault.seed_from_ledger(self.conn)
+
+            self.path_guard = PathGuard(self.workspace, config=self.config)
+            self.jit_store = jit_rules.JitRuleStore.from_workspace(
+                self.workspace, self.config
+            )
+            self.repo_map_l0 = repo_map.build_repo_map_l0(
+                self.workspace, config=self.config, vault=self.vault
+            )
+            checkpoint_segment = jit_rules.load_checkpoint_segment(
+                self.workspace, self.config
+            )
+            rendered_checkpoint = checkpoint_segment.render()
+            checkpoint_handoff: ScrubbedText | None = None
+            if rendered_checkpoint.strip():
+                checkpoint_origin = self.workspace / checkpoint_segment.source
+                checkpoint_handoff = self.vault.scrub(
+                    jit_rules.CHECKPOINT_SNAPSHOT_MARKER + rendered_checkpoint,
+                    origin_path=checkpoint_origin,
+                )
+            has_init_snapshot = (
+                self.conn.execute(
+                    "SELECT 1 FROM epoch_snapshots "
+                    "WHERE session_id = ? AND lane = ? AND epoch_number = 1",
+                    (self.session_id, self.lane),
+                ).fetchone()
+                is not None
+            )
+            if (
+                self.repo_map_l0.strip() or checkpoint_handoff is not None
+            ) and not has_init_snapshot:
+                db.insert_epoch_snapshot(
+                    self.conn,
+                    session_id=self.session_id,
+                    lane=self.lane,
+                    epoch_number=1,
+                    mode_at_epoch="coding",
+                    pinned_prefix_hash=self.pinned_prefix_hash,
+                    repo_map_l0=(
+                        self.vault.scrub(self.repo_map_l0)
+                        if self.repo_map_l0.strip()
+                        else None
+                    ),
+                    handoff_summary=checkpoint_handoff,
+                    flush_reason="init",
+                )
+                self.conn.commit()
+            self.guard = BudgetGuard(
+                self.config, usage_db_path=self.usage_db_path
+            )
+            self.meter = MeterState(
+                config=self.config,
+                guard=self.guard,
+                active_model_id=self.active_model_id,
+                context_limit=self.binding.context_limit,
+                output_limit=self.binding.output_limit,
+            )
+            self._owns_client = client is None
+            self.client = (
+                client
+                if client is not None
+                else NineRouterClient(
+                    self.config,
+                    usage_db_path=self.usage_db_path,
+                    vault=self.vault,
+                    session_id=self.session_id,
+                    project_hash=self.project_hash,
+                )
+            )
+            if hasattr(self.client, "on_attempt_event"):
+                self.client.on_attempt_event = self._on_router_attempt
+            if resumed is not None:
+                restored = capsule.reconstruct_capsule_on_restart(
+                    self.conn,
+                    self.session_id,
+                    self.lane,
+                    self.vault,
+                    __version__,
+                    self.active_model_id,
+                    self.system_prompt,
+                    self.toolset_digest,
+                    context_limit=self.binding.context_limit,
+                    output_limit=self.binding.output_limit,
+                    safety_margin_tokens=self.safety_margin_tokens,
+                )
+                self.messages = restored.to_messages()
+                self._turn_counter = max(
+                    (
+                        int(row.get("turn_index") or 0)
+                        for row in resumed.transcript
+                    ),
+                    default=0,
+                )
+                self.total_turns = int(
+                    resumed.session.get("total_turns") or 0
+                )
+            else:
+                self.messages = [
+                    {
+                        "role": "system",
+                        "content": self.vault.scrub(self.system_prompt).text,
+                    }
+                ]
+                self._turn_counter = 0
+                self.total_turns = 0
+            self.task_id: str | None = None
+            self._tool_categories: dict[str, str] = {}
+            self.pre_send_estimator = awareness.PreSendEstimator()
+            self.cache_alarm = awareness.CacheBreakAlarm()
+            self.task_summary = awareness.TaskTokenSummary()
+            self._pending_tier0_saved_tokens_est = 0
+            self._pending_rehydration_count = 0
+        except BaseException:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            if self._owns_client and self.client is not None:
+                _close_async_resource(self.client)
+            raise
+
+    @staticmethod
+    def _stream_safe_cut(text: str) -> int:
+        candidate = 0
+        quote: str | None = None
+        escaped = False
+        for index, ch in enumerate(text):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if quote is not None:
+                if ch == quote:
+                    quote = None
+                continue
+            if ch in "\"'" and (index == 0 or not text[index - 1].isalnum()):
+                quote = ch
+                continue
+            if ch.isspace():
+                candidate = index + 1
+        if candidate <= 0:
+            return 0
+        prefix = text[:candidate]
+        match = _STREAM_OPEN_CONTEXT_RE.search(prefix)
+        if match is not None:
+            candidate = match.start()
+        return candidate
+
+    def _emit_stream_text(self, text: str) -> None:
+        scrubbed = self.vault.scrub(text).text
+        if not scrubbed:
+            return
+        if self.stream_prefix and not self._stream_prefix_printed:
+            self.console.print(
+                self.stream_prefix,
+                end="",
+                markup=False,
+                highlight=False,
+                soft_wrap=True,
+            )
+            self._stream_prefix_printed = True
+        self._streamed_parts.append(scrubbed)
+        self.console.print(
+            scrubbed,
+            end="",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        try:
+            stream_file = getattr(self.console, "file", None)
+            if stream_file is not None and hasattr(stream_file, "flush"):
+                stream_file.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _drain_stream_pending(self, *, force: bool = False) -> None:
+        if not self._stream_pending:
+            return
+        if force:
+            cut = len(self._stream_pending)
+        else:
+            cut = self._stream_safe_cut(self._stream_pending)
+        if cut <= 0:
+            return
+        chunk = self._stream_pending[:cut]
+        self._stream_pending = self._stream_pending[cut:]
+        self._emit_stream_text(chunk)
 
     def _on_router_attempt(self, event: Any) -> None:
         """Print one line for every retry/fallback attempt decision."""
+        self._drain_stream_pending(force=True)
         had_partial = bool(self._streamed_parts)
         if had_partial:
             self.console.print(
@@ -739,6 +930,7 @@ class HarnessSession:
             )
             self.console.print("", markup=False, highlight=False)
         self._streamed_parts.clear()
+        self._stream_pending = ""
         self._stream_prefix_printed = False
         kind = str(getattr(event, "kind", "retry") or "retry").lower()
         label = "fallback" if kind == "fallback" else "retry"
@@ -1213,38 +1405,15 @@ class HarnessSession:
             if self.model_override:
                 chat_kwargs["model"] = self.model_override
             self._streamed_parts = []
+            self._stream_pending = ""
             self._stream_prefix_printed = False
 
             def on_delta(piece: str) -> None:
                 text = str(piece or "")
                 if not text:
                     return
-                scrubbed = self.vault.scrub(text).text
-                if not scrubbed:
-                    return
-                if self.stream_prefix and not self._stream_prefix_printed:
-                    self.console.print(
-                        self.stream_prefix,
-                        end="",
-                        markup=False,
-                        highlight=False,
-                        soft_wrap=True,
-                    )
-                    self._stream_prefix_printed = True
-                self._streamed_parts.append(scrubbed)
-                self.console.print(
-                    scrubbed,
-                    end="",
-                    markup=False,
-                    highlight=False,
-                    soft_wrap=True,
-                )
-                try:
-                    stream_file = getattr(self.console, "file", None)
-                    if stream_file is not None and hasattr(stream_file, "flush"):
-                        stream_file.flush()
-                except (OSError, ValueError):
-                    pass
+                self._stream_pending += text
+                self._drain_stream_pending()
 
             if self.stream:
                 chat_kwargs["stream"] = True
@@ -1256,8 +1425,10 @@ class HarnessSession:
             try:
                 result = await self.client.chat(**chat_kwargs)
             except RouterError as exc:
+                self._drain_stream_pending(force=True)
                 self.guard.check_error(f"9router transport error: {exc}")
                 raise
+            self._drain_stream_pending(force=True)
             if self._streamed_parts:
                 self.console.print("", markup=False, highlight=False)
             try:
@@ -1364,6 +1535,9 @@ class HarnessSession:
         except Exception as exc:
             self._finish_task("cancelled")
             return f"session error: {exc}"
+        except BaseException:
+            self._finish_task("cancelled")
+            raise
         self._finish_task("completed")
         self.print_task_summary()
         return response if isinstance(response, str) else str(response)
@@ -1389,7 +1563,12 @@ class HarnessSession:
         except sqlite3.Error:
             pass
         finally:
-            self.conn.close()
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+        if self._owns_client and self.client is not None:
+            _close_async_resource(self.client)
 
 
 # --- CLI ---------------------------------------------------------------------
@@ -1694,20 +1873,29 @@ def run_session(
         return 1, ""
     ws = Path(workspace).resolve() if workspace is not None else path.parent
     interactive = (not non_interactive) and prompt is None
-    session = HarnessSession(
-        stream=True,
-        config=cfg,
-        config_path=path,
-        workspace=ws,
-        model_override=model_override,
-        client=client,
-        console=console,
-        confirm_fn=confirm_fn,
-        interactive=interactive,
-        session_id=session_id,
-        ledger_path=ledger_path,
-        usage_db_path=usage_db_path,
-    )
+    try:
+        session = HarnessSession(
+            stream=True,
+            config=cfg,
+            config_path=path,
+            workspace=ws,
+            model_override=model_override,
+            client=client,
+            console=console,
+            confirm_fn=confirm_fn,
+            interactive=interactive,
+            session_id=session_id,
+            ledger_path=ledger_path,
+            usage_db_path=usage_db_path,
+        )
+    except Exception as exc:
+        console.print(
+            f"Session error: {exc}",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        return 1, ""
     if interactive:
         session.stream_prefix = "Assistant> "
     outputs: list[str] = []
@@ -1796,6 +1984,9 @@ def _root(
         "--non-interactive",
         help="Disable confirmations; shell and protected paths are denied.",
     ),
+    session: Optional[str] = typer.Option(
+        None, "--session", "-s", help="Resume or set the session id."
+    ),
 ) -> None:
     """Start the single-lane DeltaHarness session."""
     if ctx.invoked_subcommand is not None:
@@ -1805,6 +1996,7 @@ def _root(
         config_path=config,
         model_override=model,
         non_interactive=non_interactive,
+        session_id=session,
     )
     if code != 0:
         raise typer.Exit(code=code)
