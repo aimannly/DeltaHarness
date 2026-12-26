@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import os
 import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -275,3 +277,123 @@ def test_ripgrep_large_output_becomes_scrubbed_receipt(
     )
     assert "row 011: MATCH token=[SEC_" in inspected.text
     assert GHP not in inspected.text
+
+
+def test_ripgrep_denies_paths_outside_the_workspace(
+    workspace: Path,
+    guard: PathGuard,
+    vault: LocalTokenVault,
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    victim = outside_dir / "secret.py"
+    original = "OUTSIDE_NEEDLE = 'must not appear'\n"
+    victim.write_text(original, encoding="utf-8")
+
+    for path in (
+        str(victim),
+        str(outside_dir),
+        os.path.join("..", "outside", "secret.py"),
+        os.path.join("..", "outside"),
+    ):
+        with pytest.raises(ToolDenied) as excinfo:
+            ripgrep(
+                "OUTSIDE_NEEDLE",
+                path,
+                guard=guard,
+                vault=vault,
+                config=make_config(),
+                workspace=workspace,
+            )
+        assert excinfo.value.code == "path_denied", path
+        assert victim.read_text(encoding="utf-8") == original
+
+
+def _make_dir_link(target: Path, link: Path) -> bool:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return completed.returncode == 0
+        return False
+
+
+def _remove_link(link: Path) -> None:
+    try:
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            os.rmdir(link)
+    except OSError:
+        pass
+
+
+def test_ripgrep_does_not_follow_symlink_or_junction_outside_workspace(
+    workspace: Path,
+    guard: PathGuard,
+    vault: LocalTokenVault,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ripgrep_module.shutil, "which", lambda _name: None)
+    outside_dir = tmp_path / "outside_rg"
+    outside_dir.mkdir()
+    victim = outside_dir / "hidden.py"
+    victim.write_text(
+        "OUTSIDE_NEEDLE = 'must not appear'\n", encoding="utf-8"
+    )
+    links: list[tuple[str, Path]] = []
+    cleanup: list[Path] = []
+
+    file_link = workspace / "linked_hidden.py"
+    try:
+        os.symlink(victim, file_link)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        links.append(("file_symlink", file_link))
+        cleanup.append(file_link)
+
+    dir_link = workspace / "linked_outside"
+    if _make_dir_link(outside_dir, dir_link):
+        links.append(("dir_link", dir_link))
+        cleanup.append(dir_link)
+
+    if not links:
+        pytest.skip("cannot create symlink or junction on this system")
+    if os.name == "nt" and not any(label == "dir_link" for label, _ in links):
+        pytest.skip("cannot create Windows directory junction on this system")
+
+    try:
+        for label, link in links:
+            with pytest.raises(ToolDenied) as excinfo:
+                ripgrep(
+                    "OUTSIDE_NEEDLE",
+                    str(link),
+                    guard=guard,
+                    vault=vault,
+                    config=make_config(),
+                    workspace=workspace,
+                )
+            assert excinfo.value.code == "path_denied", label
+
+        result = ripgrep(
+            "OUTSIDE_NEEDLE",
+            guard=guard,
+            vault=vault,
+            config=make_config(),
+            workspace=workspace,
+        )
+        assert result == ""
+        assert "must not appear" not in result
+    finally:
+        for link in cleanup:
+            _remove_link(link)

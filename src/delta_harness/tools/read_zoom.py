@@ -20,6 +20,7 @@ from delta_harness.ledger import file_ledger
 from delta_harness.tools import receipts
 from delta_harness.tools.ast_zoom import (
     SymbolNotFound,
+    _strip_bom,
     extract_symbols,
     find_symbols,
     normalize_level,
@@ -136,12 +137,14 @@ def read_zoom(
     _check_read(target, guard)
     try:
         with open_verified(target, "r", guard=guard, operation="read") as handle:
-            content = handle.read()
+            raw_content = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
     except OSError as exc:
         raise ToolError(f"cannot read {target}: {exc}", code="read_error") from exc
 
+    has_bom = raw_content.startswith("\ufeff")
+    content = _strip_bom(raw_content)
     try:
         display_path = _display_path(target, path, workspace)
         rendered_raw = zoom_source(content, display_path, normalized, symbol)
@@ -187,10 +190,13 @@ def read_zoom(
     if conn is None:
         return rendered_scrubbed.text
 
-    full_scrubbed = vault.scrub(content, origin_path=origin)
-    digest = file_ledger.hash_text(content)
+    # Keep the ledger snapshot/hash consistent with the raw bytes on disk
+    # (including an optional UTF-8 BOM), while parsing/rendering used the BOM-
+    # stripped text above.
+    full_scrubbed = vault.scrub(raw_content, origin_path=origin)
+    digest = file_ledger.hash_text(raw_content)
     if normalized == "L3":
-        line_count = len(content.splitlines())
+        line_count = len(raw_content.splitlines())
         result = file_ledger.register_or_check(
             conn,
             session_id,
@@ -205,7 +211,9 @@ def read_zoom(
             vault=vault,
             config=cfg,
         )
-        if not content:
+        if not raw_content:
+            return rendered_scrubbed.text
+        if has_bom and result.decision == "full":
             return rendered_scrubbed.text
         return result.output.text
 

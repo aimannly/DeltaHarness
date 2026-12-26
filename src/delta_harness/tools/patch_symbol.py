@@ -24,6 +24,7 @@ from delta_harness.compiler.vault import LocalTokenVault, WriteBackViolation
 from delta_harness.ledger import file_ledger
 from delta_harness.tools.ast_zoom import (
     Symbol,
+    _strip_bom,
     detect_language,
     extract_symbols,
     find_symbols,
@@ -511,12 +512,14 @@ def patch_symbol(
     _check_read(target, guard)
     try:
         with open_verified(target, "r", guard=guard, operation="read") as handle:
-            original = handle.read()
+            raw_original = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
     except OSError as exc:
         raise ToolError(f"cannot read {target}: {exc}", code="read_error") from exc
 
+    has_bom = raw_original.startswith("\ufeff")
+    original = _strip_bom(raw_original)
     restored_input = _restore_or_error(vault, new_code_or_diff, target)
     language = detect_language(target)
     if language in {"javascript", "typescript"}:
@@ -616,11 +619,12 @@ def patch_symbol(
             f"syntax error after patch: {syntax_error}",
             code="syntax_error",
         )
+    written = ("\ufeff" if has_bom else "") + updated
     try:
         with open_verified(
             target, "w", guard=guard, operation="write", confirmed=confirmed
         ) as handle:
-            handle.write(updated)
+            handle.write(written)
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
     except PathConfirmationRequired as exc:
@@ -635,8 +639,8 @@ def patch_symbol(
             conn,
             session_id,
             target,
-            vault.scrub(updated, origin_path=target),
-            file_ledger.hash_text(updated),
+            vault.scrub(written, origin_path=target),
+            file_ledger.hash_text(written),
             lane=lane,
             epoch_number=epoch_number,
             zoom_level="L2",

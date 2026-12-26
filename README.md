@@ -48,7 +48,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**625 passed**.
+**641 passed, 1 skipped**.
 
 ## Menjalankan CLI/TUI
 
@@ -185,6 +185,41 @@ uv run delta-harness usage --days 1 --today 2026-12-24 --rate 16000
   membandingkan `pinned_prefix_hash` untuk mendeteksi perubahan prefix.
 - `TaskTokenSummary` mencetak total token task beserta 3 sumber terbesar saat task
   selesai.
+
+## Belum diimplementasikan pada `v0.4`
+
+Beberapa FR berprioritas `P2` untuk Fase 4 **belum** diimplementasikan penuh di
+`v0.4.0`. Bagian ini mencatat batas kemampuan sebenarnya agar tidak disalahartikan
+sebagai fitur yang sudah aktif:
+
+- **FR-10 — Worker Handoff Automation (`/handoff`)**: belum ada. Perintah
+  `/handoff` tidak dikenali; `worker_free` hanya tersedia sebagai
+  binding model di router/config dan tidak dipanggil CLI untuk menulis ulang
+  ringkasan ke `AGENTS_CHECKPOINT.md`.
+- **FR-13 — Subagent Eksplorasi**: belum ada. Semua tool berjalan di sesi
+  single-lane utama; tidak ada subagent eksplorasi yang hanya mengembalikan
+  ringkasan ke konteks utama.
+- **FR-26 — Auto-Checkpoint (`AGENTS_CHECKPOINT.md`)**: parsial. Pembacaan
+  *read-once* di Turn 1 sesi baru (Blok 2, dibatasi ~600 token/~60 baris, dilepas
+  setelah Epoch Flush pertama) sudah berjalan, tetapi overwrite otomatis di batas
+  fase via `worker_free` belum ada; harness tidak pernah menulis file checkpoint.
+- **FR-27 — Auto-Learnings (`AGENT_LEARNINGS.md`)**: belum ada. Skema SQLite
+  (`agent_learnings`), helper insert, dan ekspornya sudah tersedia sebagai
+  placeholder, dan `AGENT_LEARNINGS.md` yang dibuat manual dapat dibaca JIT Rule
+  Injector; namun penyimpanan dingin, promotion gate + persetujuan pengguna, hard
+  cap 30 rule, auto-eviction, dan graduasi Tier 0 belum diimplementasikan.
+- **FR-28 — Swappable Planner & Executor Model Binding**: belum ada. Perintah
+  `/planner`, `/executor`, dan `/swap` tidak tersedia; sesi tetap single-lane
+  (`lane = executor`) dengan model dipilih saat sesi dibuat (`--model` atau
+  `models.default_single_lane_role`). Kunci config `models.planner` dan
+  `planner_executor` ada, tetapi tidak ada pergantian model per peran saat sesi
+  berjalan maupun jaminan prefix cache per lane.
+- **FR-29 — Dual-Lane Context & Plan Approval Gate**: belum ada. Planner
+  *read-only* yang menghasilkan `PLAN-XX`, gerbang persetujuan
+  `require_plan_approval`, dan auto-eskalasi anti ping-pong belum berjalan;
+  tabel `plan_artifacts` hanya tersedia untuk skema/ekspor.
+- **FR-25 — License Gate & BYOK Isolation**: berstatus **Ditunda** di PRD dan
+  memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
 
 ## Benchmark A/B/C
 

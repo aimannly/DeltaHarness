@@ -59,6 +59,19 @@ def _relative_display(path: Path, base_root: Path) -> str:
         return path.as_posix()
 
 
+def _is_link_like(path: Path) -> bool:
+    """Treat both symlinks and Windows directory junctions as non-traversable."""
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except OSError:
+        return True
+
+
 def _matches_glob(relative: str, glob_pattern: str | None) -> bool:
     if not glob_pattern:
         return True
@@ -100,7 +113,7 @@ def _discover_files(
     if not target.exists():
         raise ToolError(f"search path does not exist: {target}", code="path_not_found")
     if target.is_file():
-        if target.is_symlink():
+        if _is_link_like(target):
             return []
         if _allowed_file(
             target,
@@ -116,7 +129,7 @@ def _discover_files(
             f"search path is not a file or directory: {target}",
             code="invalid_arguments",
         )
-    if target.is_symlink():
+    if _is_link_like(target):
         return []
     if is_watched_ignored(
         _relative_display(target, base_root), ignore_patterns
@@ -129,7 +142,7 @@ def _discover_files(
         kept_dirs: list[str] = []
         for name in sorted(dirs):
             child = current_path / name
-            if child.is_symlink():
+            if _is_link_like(child):
                 continue
             rel = _relative_display(child, base_root)
             if is_watched_ignored(rel, ignore_patterns):
@@ -140,7 +153,7 @@ def _discover_files(
         dirs[:] = kept_dirs
         for name in sorted(names):
             child = current_path / name
-            if child.is_symlink() or not child.is_file():
+            if _is_link_like(child) or not child.is_file():
                 continue
             if _allowed_file(
                 child,

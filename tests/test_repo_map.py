@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import copy
+import os
+import subprocess
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from delta_harness.compiler.repo_map import (
     build_repo_map_l0,
@@ -204,3 +208,75 @@ def test_is_watched_ignored_globs() -> None:
     assert is_watched_ignored("src/pkg/app.py", patterns)
     assert not is_watched_ignored("src/app.js", patterns)
     assert not is_watched_ignored("README.md", patterns)
+
+
+def _make_dir_link(target: Path, link: Path) -> bool:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return completed.returncode == 0
+        return False
+
+
+def _remove_link(link: Path) -> None:
+    try:
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            os.rmdir(link)
+    except OSError:
+        pass
+
+
+def test_repo_map_does_not_follow_symlink_or_junction_outside_workspace(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "app.py").write_text(
+        "def keep_visible():\n    return 1\n", encoding="utf-8"
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    leak = outside / "leak.py"
+    leak.write_text("def outside_secret():\n    return 2\n", encoding="utf-8")
+
+    cleanup: list[Path] = []
+    links: list[str] = []
+    file_link = ws / "file_link.py"
+    try:
+        os.symlink(leak, file_link)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        cleanup.append(file_link)
+        links.append("file_link")
+
+    dir_link = ws / "dir_link"
+    if _make_dir_link(outside, dir_link):
+        cleanup.append(dir_link)
+        links.append("dir_link")
+
+    if not links:
+        pytest.skip("cannot create symlink or junction on this system")
+    if os.name == "nt" and "dir_link" not in links:
+        pytest.skip("cannot create Windows directory junction on this system")
+
+    try:
+        result = build_repo_map_l0(ws, config=make_config())
+        assert any(line.startswith("src/app.py: ") for line in result.splitlines())
+        assert "keep_visible" in result
+        assert "outside_secret" not in result
+        assert "dir_link" not in result
+        assert "file_link" not in result
+    finally:
+        for link in cleanup:
+            _remove_link(link)

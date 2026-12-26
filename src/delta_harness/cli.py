@@ -602,6 +602,7 @@ class HarnessSession:
         self.stream = bool(stream)
         self.stream_prefix = ""
         self.last_response_streamed = False
+        self.last_turn_failed = False
         self._streamed_parts: list[str] = []
         self._stream_pending = ""
         self._stream_prefix_printed = False
@@ -1509,20 +1510,24 @@ class HarnessSession:
             raise RuntimeError("session is closed")
         if not str(user_message or "").strip():
             return ""
+        self.last_turn_failed = False
         self.last_response_streamed = False
         self._create_task(user_message)
         try:
             response = await self._task_loop()
         except RepeatedErrorLoop as exc:
+            self.last_turn_failed = True
             self._finish_task("paused")
             return (
                 f"Loop Guard: {exc}. Berhenti dan menunggu pengguna; "
                 "kirim pesan baru untuk memulai tugas baru."
             )
         except GuardViolation as exc:
+            self.last_turn_failed = True
             self._finish_task("cancelled")
             return f"Guard: {exc}. Permintaan dihentikan."
         except RouterError as exc:
+            self.last_turn_failed = True
             self._finish_task("paused")
             message = f"9Router error: {exc}"
             if isinstance(exc, RouterHTTPError) and exc.status_code == 401:
@@ -1533,6 +1538,7 @@ class HarnessSession:
                 )
             return message
         except Exception as exc:
+            self.last_turn_failed = True
             self._finish_task("cancelled")
             return f"session error: {exc}"
         except BaseException:
@@ -1903,6 +1909,8 @@ def run_session(
     try:
         if prompt is not None:
             response = session.process_message(prompt)
+            if session.last_turn_failed:
+                exit_code = 1
             if not session.last_response_streamed:
                 console.print(response)
             outputs.append(response)
@@ -1915,6 +1923,8 @@ def run_session(
                 data = ""
             if data.strip():
                 response = session.process_message(data)
+                if session.last_turn_failed:
+                    exit_code = 1
                 if not session.last_response_streamed:
                     console.print(response)
                 outputs.append(response)
@@ -1959,6 +1969,8 @@ def run_session(
                     session.print_usage(usage_days)
                     continue
                 response = session.process_message(user_input)
+                if session.last_turn_failed:
+                    exit_code = 1
                 if not session.last_response_streamed:
                     console.print(f"Assistant> {response}")
                 outputs.append(response)

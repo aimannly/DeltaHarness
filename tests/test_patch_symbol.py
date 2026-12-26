@@ -689,3 +689,104 @@ def test_patch_symbol_syncs_file_ledger_and_invalidates_visibility(
     )
     assert "return 99" in again
     assert "[REF:" not in again
+
+
+def test_patch_symbol_preserves_utf8_bom_for_python_full_body_and_diff(
+    workspace: Path, guard: PathGuard, ledger: sqlite3.Connection
+) -> None:
+    target = workspace / "src" / "bom_add.py"
+    original = "\ufeffdef add(a, b):\n    return a + b\n"
+    target.write_bytes(original.encode("utf-8"))
+
+    _patch(
+        workspace,
+        guard,
+        "src/bom_add.py",
+        "add",
+        "def add(a, b):\n    return a - b\n",
+        conn=ledger,
+        session_id="S-patch",
+        epoch_number=1,
+    )
+    raw = target.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    assert text.count("\ufeff") == 1
+    assert "return a - b" in text
+    row = ledger.execute(
+        "SELECT * FROM file_ledger WHERE session_id = 'S-patch'"
+    ).fetchone()
+    assert row["content_sha256"] == file_ledger.hash_text(text)
+    assert row["visible_line_ranges"] == ""
+
+    _patch(
+        workspace,
+        guard,
+        "src/bom_add.py",
+        "add",
+        "    return a * b\n",
+        conn=ledger,
+        session_id="S-patch",
+        epoch_number=1,
+    )
+    raw = target.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    assert text.count("\ufeff") == 1
+    assert "return a * b" in text
+
+    diff = (
+        "@@ -1,2 +1,2 @@\n"
+        " def add(a, b):\n"
+        "-    return a * b\n"
+        "+    return a + b\n"
+    )
+    _patch(
+        workspace,
+        guard,
+        "src/bom_add.py",
+        "add",
+        diff,
+        conn=ledger,
+        session_id="S-patch",
+        epoch_number=1,
+    )
+    raw = target.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    assert text.count("\ufeff") == 1
+    assert text == "\ufeffdef add(a, b):\n    return a + b\n"
+    row = ledger.execute(
+        "SELECT * FROM file_ledger WHERE session_id = 'S-patch'"
+    ).fetchone()
+    assert row["content_sha256"] == file_ledger.hash_text(text)
+
+
+def test_patch_symbol_preserves_utf8_bom_for_javascript(
+    workspace: Path, guard: PathGuard, ledger: sqlite3.Connection
+) -> None:
+    target = workspace / "src" / "bom_ping.js"
+    original = '\ufeffexport function ping() {\n  return "pong";\n}\n'
+    target.write_bytes(original.encode("utf-8"))
+
+    result = _patch(
+        workspace,
+        guard,
+        "src/bom_ping.js",
+        "ping",
+        'return "pong2";',
+        conn=ledger,
+        session_id="S-patch",
+        epoch_number=1,
+    )
+    assert "patched src/bom_ping.js::ping" in result
+    raw = target.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8")
+    assert text.count("\ufeff") == 1
+    assert 'return "pong2";' in text
+    assert 'return "pong";' not in text
+    row = ledger.execute(
+        "SELECT * FROM file_ledger WHERE session_id = 'S-patch'"
+    ).fetchone()
+    assert row["content_sha256"] == file_ledger.hash_text(text)

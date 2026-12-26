@@ -12,7 +12,7 @@ import pytest
 
 from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.config import load_config
-from delta_harness.ledger import db
+from delta_harness.ledger import db, file_ledger
 from delta_harness.tools import ToolDenied, ToolError
 from delta_harness.tools.path_guard import PathGuard
 from delta_harness.tools.read_zoom import read_zoom
@@ -497,3 +497,139 @@ def test_read_zoom_large_output_becomes_receipt_pointer(
     ).fetchone()
     assert receipt is not None
     assert receipt["tool_name"] == "read_zoom"
+
+
+def test_read_zoom_handles_utf8_bom_and_ledger_hash_uses_raw_bytes(
+    workspace: Path, ledger: sqlite3.Connection, guard: PathGuard
+) -> None:
+    target = workspace / "src" / "bom.py"
+    source = (
+        "def greet(name):\n"
+        '    return "hi " + name\n'
+        "\n"
+        "# trailing comment outside the symbol\n"
+    )
+    raw_text = "\ufeff" + source
+    target.write_bytes(raw_text.encode("utf-8"))
+    vault = make_vault()
+    config = make_config()
+
+    l0 = read_zoom(
+        "src/bom.py",
+        "L0",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-zoom",
+        config=config,
+        workspace=workspace,
+    )
+    assert l0.startswith("L0 ")
+    assert "def greet" in l0
+    assert "# L3 fallback" not in l0
+    assert "\ufeff" not in l0
+
+    l1 = read_zoom(
+        "src/bom.py",
+        "L1",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-zoom",
+        config=config,
+        workspace=workspace,
+    )
+    assert l1.startswith("L1 ")
+    assert "greet" in l1
+    assert "# L3 fallback" not in l1
+    assert "\ufeff" not in l1
+
+    l2 = read_zoom(
+        "src/bom.py",
+        "L2",
+        "greet",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-zoom",
+        config=config,
+        workspace=workspace,
+    )
+    assert l2.startswith("L2 ") and "::greet" in l2
+    assert 'return "hi " + name' in l2
+    assert "# L3 fallback" not in l2
+    assert "\ufeff" not in l2
+    row = ledger.execute(
+        "SELECT * FROM file_ledger WHERE session_id = 'S-zoom'"
+    ).fetchone()
+    assert row["visible_line_ranges"] == "L1-2"
+    assert row["content_sha256"] == file_ledger.hash_text(raw_text)
+
+    l3 = read_zoom(
+        "src/bom.py",
+        "L3",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-zoom",
+        config=config,
+        workspace=workspace,
+    )
+    assert "\ufeff" not in l3
+    assert l3.replace("\r\n", "\n") == source
+    row = ledger.execute(
+        "SELECT * FROM file_ledger WHERE session_id = 'S-zoom'"
+    ).fetchone()
+    assert row["content_sha256"] == file_ledger.hash_text(raw_text)
+    blob = ledger.execute(
+        "SELECT content_scrubbed FROM file_blobs "
+        "WHERE session_id = 'S-zoom' AND content_sha256 = ?",
+        (file_ledger.hash_text(raw_text),),
+    ).fetchone()
+    assert blob is not None
+
+
+def test_read_zoom_handles_utf8_bom_javascript_first_line_symbol(
+    workspace: Path, ledger: sqlite3.Connection, guard: PathGuard
+) -> None:
+    target = workspace / "src" / "bom.js"
+    source = 'export function ping() {\n  return "pong";\n}\n'
+    raw_text = "\ufeff" + source
+    target.write_bytes(raw_text.encode("utf-8"))
+    vault = make_vault()
+    config = make_config()
+
+    l0 = read_zoom(
+        "src/bom.js",
+        "L0",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-vis",
+        config=config,
+        workspace=workspace,
+    )
+    assert l0.startswith("L0 ")
+    assert "ping" in l0
+    assert "# L3 fallback" not in l0
+    assert "\ufeff" not in l0
+
+    l2 = read_zoom(
+        "src/bom.js",
+        "L2",
+        "ping",
+        guard=guard,
+        vault=vault,
+        conn=ledger,
+        session_id="S-vis",
+        config=config,
+        workspace=workspace,
+    )
+    assert l2.startswith("L2 ") and "::ping" in l2
+    assert 'return "pong"' in l2
+    assert "# L3 fallback" not in l2
+    assert "\ufeff" not in l2
+    row = ledger.execute(
+        "SELECT * FROM file_ledger WHERE session_id = 'S-vis'"
+    ).fetchone()
+    assert row["content_sha256"] == file_ledger.hash_text(raw_text)

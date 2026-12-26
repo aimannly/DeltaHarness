@@ -547,7 +547,7 @@ def test_run_session_prompt_prints_router_error_once(tmp_path: Path) -> None:
         ledger_path=tmp_path / "ledger.db",
         usage_db_path=tmp_path / "usage.db",
     )
-    assert code == 0
+    assert code == 1
     assert output.startswith("9Router error:")
     rendered = stream.getvalue()
     assert rendered.count("9Router error:") == 1
@@ -572,12 +572,98 @@ def test_run_session_interactive_prints_router_error_once(
         ledger_path=tmp_path / "ledger.db",
         usage_db_path=tmp_path / "usage.db",
     )
-    assert code == 0
+    assert code == 1
     assert output.startswith("9Router error:")
     rendered = stream.getvalue()
     assert rendered.count("9Router error:") == 1
     assert rendered.count("gateway down") == 1
     assert "Assistant> 9Router error:" in rendered
+
+
+def test_run_session_prompt_returns_nonzero_on_request_exception(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    fake = FakeClient([RuntimeError("unexpected gateway crash")])
+    console, _ = make_console()
+    code, output = run_session(
+        prompt="hi",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=fake,
+        console=console,
+        session_id="S-run-exc",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 1
+    assert output.startswith("session error:")
+    assert "unexpected gateway crash" in output
+    conn = db.connect(tmp_path / "ledger.db")
+    try:
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE session_id = ?", ("S-run-exc",)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["status"] == "cancelled"
+
+
+def test_run_session_prompt_returns_nonzero_on_guard_stop(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    fake = FakeClient([])
+    console, _ = make_console()
+    code, output = run_session(
+        prompt="x" * 500_000,
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=fake,
+        console=console,
+        session_id="S-run-guard",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 1
+    assert output.startswith("Guard:")
+    assert "context fence" in output
+    assert fake.calls == []
+    conn = db.connect(tmp_path / "ledger.db")
+    try:
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE session_id = ?", ("S-run-guard",)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["status"] == "cancelled"
+
+
+def test_run_session_prompt_returns_nonzero_on_loop_guard_stop(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    bad_call = [make_tool_call("bad-1", "read_file", "{not json")]
+    fake = FakeClient([make_result(tool_calls=bad_call) for _ in range(3)])
+    console, _ = make_console()
+    code, output = run_session(
+        prompt="break tools",
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=fake,
+        console=console,
+        session_id="S-run-loop",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 1
+    assert output.startswith("Loop Guard:")
+    assert len(fake.calls) == 3
+    conn = db.connect(tmp_path / "ledger.db")
+    try:
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE session_id = ?", ("S-run-loop",)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["status"] == "paused"
 
 
 # --- HarnessSession core -----------------------------------------------------

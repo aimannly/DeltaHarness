@@ -49,6 +49,19 @@ def _resolve_config(
     return {}
 
 
+def _is_link_like(path: Path) -> bool:
+    """Treat both symlinks and Windows directory junctions as non-traversable."""
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except OSError:
+        return True
+
+
 def _ignore_patterns(config: Mapping[str, Any]) -> tuple[str, ...]:
     return watcher_ignore_patterns(dict(config) if config else {})
 
@@ -151,7 +164,7 @@ def build_repo_map_l0(
         kept_dirs: list[str] = []
         for name in sorted(dirs):
             child = current_path / name
-            if child.is_symlink():
+            if _is_link_like(child):
                 continue
             rel_child = rel_prefix + name
             if is_watched_ignored(rel_child, patterns):
@@ -160,7 +173,7 @@ def build_repo_map_l0(
         dirs[:] = kept_dirs
         for name in sorted(files):
             child = current_path / name
-            if child.is_symlink() or not child.is_file():
+            if _is_link_like(child) or not child.is_file():
                 continue
             rel_file = rel_prefix + name
             if is_watched_ignored(rel_file, patterns):

@@ -287,3 +287,153 @@ def test_require_rejects_unknown_operation(guard: PathGuard) -> None:
 def test_path_like_objects_are_accepted(guard: PathGuard, workspace: Path) -> None:
     assert guard.check_read(workspace / "src" / "app.py").allowed
     assert guard.check_read(Path(".env")).denied
+
+
+# --- Workspace-root containment ---------------------------------------------
+
+
+def test_rejects_outside_absolute_traversal_and_sibling_paths(
+    guard: PathGuard, workspace: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside" / "secret.txt"
+    outside.parent.mkdir()
+    outside.write_text("outside data\n", encoding="utf-8")
+    sibling = tmp_path / "workspace-evil" / "prefix.txt"
+    sibling.parent.mkdir()
+    sibling.write_text("sibling data\n", encoding="utf-8")
+
+    candidates = [
+        outside,
+        str(outside),
+        workspace / ".." / "outside" / "secret.txt",
+        str(workspace / ".." / "outside" / "secret.txt"),
+        sibling,
+    ]
+    for candidate in candidates:
+        for operation in ("read", "write"):
+            result = guard.check(candidate, operation=operation)
+            assert result.denied, (candidate, operation)
+            assert result.reason == "outside_workspace", (candidate, operation)
+
+    # The canonical root itself and descendants remain readable.
+    assert guard.check_read(workspace).allowed
+    assert guard.check_read(workspace / "src" / "app.py").allowed
+
+
+def _make_dir_link(target: Path, link: Path) -> bool:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return completed.returncode == 0
+        return False
+
+
+def _remove_link(link: Path) -> None:
+    try:
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            os.rmdir(link)
+    except OSError:
+        pass
+
+
+def test_symlink_to_outside_file_is_denied_and_not_modified(
+    guard: PathGuard, workspace: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside" / "victim.txt"
+    outside.parent.mkdir()
+    outside.write_text("outside original\n", encoding="utf-8")
+    link = workspace / "symlink.txt"
+    try:
+        os.symlink(outside, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create symlink on this system")
+
+    try:
+        for operation in ("read", "write"):
+            result = guard.check(link, operation=operation)
+            assert result.denied
+            assert result.reason == "outside_workspace"
+        with pytest.raises(PathDenied):
+            with open_verified(link, "r", guard=guard):
+                pass
+        with pytest.raises(PathDenied):
+            with open_verified(link, "w", guard=guard):
+                pass
+        assert outside.read_text(encoding="utf-8") == "outside original\n"
+    finally:
+        link.unlink(missing_ok=True)
+
+
+def test_directory_junction_or_symlink_to_outside_is_denied_and_preserved(
+    guard: PathGuard, workspace: Path, tmp_path: Path
+) -> None:
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    victim = outside_dir / "victim.txt"
+    victim.write_text("outside directory file\n", encoding="utf-8")
+    link = workspace / "linked_outside"
+    if not _make_dir_link(outside_dir, link):
+        pytest.skip("cannot create symlink or junction on this system")
+
+    try:
+        target = link / "victim.txt"
+        for operation in ("read", "write"):
+            result = guard.check(target, operation=operation)
+            assert result.denied
+            assert result.reason == "outside_workspace"
+        with pytest.raises(PathDenied):
+            with open_verified(target, "r", guard=guard):
+                pass
+        with pytest.raises(PathDenied):
+            with open_verified(target, "w", guard=guard):
+                pass
+        assert victim.read_text(encoding="utf-8") == "outside directory file\n"
+    finally:
+        _remove_link(link)
+
+
+def test_open_verified_handle_recheck_denies_outside_without_truncating(
+    guard: PathGuard, workspace: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = workspace / "src" / "victim.py"
+    target.write_text("keep inside content\n", encoding="utf-8")
+    outside = tmp_path / "outside" / "victim.py"
+    outside.parent.mkdir()
+    outside.write_text("keep outside content\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "delta_harness.tools.path_guard._fd_canonical",
+        lambda _fd: canonicalize(outside),
+    )
+    with pytest.raises(PathDenied) as excinfo:
+        with open_verified(target, "w", guard=guard) as handle:
+            handle.write("destroyed")
+    assert excinfo.value.result.reason == "outside_workspace"
+    assert target.read_text(encoding="utf-8") == "keep inside content\n"
+    assert outside.read_text(encoding="utf-8") == "keep outside content\n"
+
+
+def test_open_verified_fails_closed_when_handle_path_is_unverifiable(
+    guard: PathGuard, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = workspace / "src" / "victim2.py"
+    target.write_text("keep me\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "delta_harness.tools.path_guard._fd_canonical", lambda _fd: None
+    )
+    with pytest.raises(PathDenied) as excinfo:
+        with open_verified(target, "w", guard=guard) as handle:
+            handle.write("destroyed")
+    assert excinfo.value.result.reason == "unverified_handle"
+    assert target.read_text(encoding="utf-8") == "keep me\n"

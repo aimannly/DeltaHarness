@@ -187,6 +187,16 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out), re.IGNORECASE)
 
 
+def _is_within_root(canonical: str, root_canonical: str) -> bool:
+    """Return True only when *canonical* is the root or beneath it."""
+    try:
+        common = os.path.commonpath((canonical, root_canonical))
+    except ValueError:
+        # Different drives / path flavours can never share a workspace root.
+        return False
+    return common == root_canonical
+
+
 def _match_paths(canonical: str, root_canonical: str) -> tuple[str, ...]:
     abs_posix = canonical.replace("\\", "/")
     paths = [abs_posix]
@@ -311,6 +321,14 @@ class PathGuard:
         return self._check_canonical(canonical, op)
 
     def _check_canonical(self, canonical: str, operation: str) -> PathCheckResult:
+        if not _is_within_root(canonical, self._root_canonical):
+            return PathCheckResult(
+                canonical_path=canonical,
+                operation=operation,
+                decision="deny",
+                reason="outside_workspace",
+            )
+
         matched = _match_patterns(
             self._deny_patterns, canonical, self._root_canonical
         )
@@ -438,7 +456,9 @@ def open_verified(
     else:
         flags |= os.O_RDONLY
     if "w" in mode:
-        flags |= os.O_CREAT | os.O_TRUNC
+        # Truncation is deferred until after the opened handle is verified so
+        # a symlink/junction swap cannot destroy an outside file.
+        flags |= os.O_CREAT
     if "a" in mode:
         flags |= os.O_CREAT | os.O_APPEND
     if "x" in mode:
@@ -450,19 +470,31 @@ def open_verified(
     fd = os.open(raw, flags, 0o666)
     try:
         actual = _fd_canonical(fd)
-        if actual is not None:
-            handle_result = guard._check_canonical(actual, operation)
-            if handle_result.denied:
-                raise PathDenied(
-                    f"handle re-check denied ({handle_result.reason}): {path}",
-                    handle_result,
-                )
-            if handle_result.requires_confirmation and not confirmed:
-                raise PathConfirmationRequired(
-                    "handle re-check requires confirmation for protected path: "
-                    f"{path}",
-                    handle_result,
-                )
+        if actual is None:
+            raise PathDenied(
+                f"handle re-check could not verify the opened path: {path}",
+                PathCheckResult(
+                    canonical_path="",
+                    operation=operation,
+                    decision="deny",
+                    reason="unverified_handle",
+                ),
+            )
+        handle_result = guard._check_canonical(actual, operation)
+        if handle_result.denied:
+            raise PathDenied(
+                f"handle re-check denied ({handle_result.reason}): {path}",
+                handle_result,
+            )
+        if handle_result.requires_confirmation and not confirmed:
+            raise PathConfirmationRequired(
+                "handle re-check requires confirmation for protected path: "
+                f"{path}",
+                handle_result,
+            )
+        if "w" in mode:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
         if "b" in mode:
             stream = os.fdopen(fd, mode)
         else:

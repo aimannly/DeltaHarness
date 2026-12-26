@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,9 @@ from delta_harness.tools import (
     ToolDenied,
     ToolError,
     inspect_receipt,
+    patch_symbol,
     read_file,
+    read_zoom,
     rehydrate_ref_schema,
     replace_text,
     shell,
@@ -920,3 +923,196 @@ def test_rehydrate_ref_schema_is_harness_bound() -> None:
     assert "lane" not in params["properties"]
     assert params["additionalProperties"] is False
     json.dumps(schema)
+
+
+# --- Workspace-root containment for every path-taking file tool ------------
+
+
+def _run_path_tool(
+    tool_name: str,
+    path: str | os.PathLike[str],
+    *,
+    workspace: Path,
+    guard: PathGuard,
+    vault: LocalTokenVault,
+) -> str:
+    config = make_config()
+    if tool_name == "read_file":
+        return read_file(
+            path, guard=guard, vault=vault, config=config, workspace=workspace
+        )
+    if tool_name == "write_file":
+        return write_file(
+            path,
+            "OVERWRITTEN_BY_OUTSIDE_TEST\n",
+            guard=guard,
+            vault=vault,
+            config=config,
+            workspace=workspace,
+            confirm_fn=always_yes,
+        )
+    if tool_name == "replace_text":
+        return replace_text(
+            path,
+            "outside-only",
+            "HACKED",
+            guard=guard,
+            vault=vault,
+            config=config,
+            workspace=workspace,
+            confirm_fn=always_yes,
+        )
+    if tool_name == "read_zoom":
+        return read_zoom(
+            path,
+            "L3",
+            guard=guard,
+            vault=vault,
+            config=config,
+            workspace=workspace,
+        )
+    if tool_name == "patch_symbol":
+        return patch_symbol(
+            path,
+            "keep",
+            'def keep():\n    return "hijacked"\n',
+            guard=guard,
+            vault=vault,
+            config=config,
+            workspace=workspace,
+            confirm_fn=always_yes,
+        )
+    raise AssertionError(f"unknown test tool: {tool_name}")
+
+
+PATH_TOOLS = (
+    "read_file",
+    "write_file",
+    "replace_text",
+    "read_zoom",
+    "patch_symbol",
+)
+
+
+def _make_dir_link(target: Path, link: Path) -> bool:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return completed.returncode == 0
+        return False
+
+
+def _remove_link(link: Path) -> None:
+    try:
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            os.rmdir(link)
+    except OSError:
+        pass
+
+
+def _prepare_outside_file(tmp_path: Path) -> tuple[Path, str]:
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    victim = outside_dir / "victim.py"
+    original = (
+        'OUTSIDE_SENTINEL = "outside-only"\n\n\n'
+        "def keep():\n"
+        '    return "outside-original"\n'
+    )
+    victim.write_text(original, encoding="utf-8")
+    return victim, original
+
+
+def test_all_path_tools_deny_traversal_and_absolute_outside_paths(
+    workspace: Path,
+    guard: PathGuard,
+    vault: LocalTokenVault,
+    tmp_path: Path,
+) -> None:
+    victim, original = _prepare_outside_file(tmp_path)
+    outside_dir = victim.parent
+    variants: list[tuple[str, str | os.PathLike[str]]] = [
+        ("traversal", os.path.join("..", "outside", "victim.py")),
+        ("absolute", str(victim)),
+    ]
+    for tool_name in PATH_TOOLS:
+        for label, path in variants:
+            with pytest.raises(ToolDenied) as excinfo:
+                _run_path_tool(
+                    tool_name,
+                    path,
+                    workspace=workspace,
+                    guard=guard,
+                    vault=vault,
+                )
+            assert excinfo.value.code == "path_denied", (tool_name, label)
+            assert victim.read_text(encoding="utf-8") == original, (tool_name, label)
+            assert sorted(p.name for p in outside_dir.iterdir()) == ["victim.py"], (
+                tool_name,
+                label,
+            )
+
+
+def test_all_path_tools_deny_symlink_and_junction_outside_targets(
+    workspace: Path,
+    guard: PathGuard,
+    vault: LocalTokenVault,
+    tmp_path: Path,
+) -> None:
+    victim, original = _prepare_outside_file(tmp_path)
+    outside_dir = victim.parent
+    variants: list[tuple[str, os.PathLike[str]]] = []
+    cleanup: list[Path] = []
+
+    file_link = workspace / "symlinked_victim.py"
+    try:
+        os.symlink(victim, file_link)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        variants.append(("symlink", file_link))
+        cleanup.append(file_link)
+
+    dir_link = workspace / "linked_outside"
+    if _make_dir_link(outside_dir, dir_link):
+        variants.append(("junction_or_dir_symlink", dir_link / "victim.py"))
+        cleanup.append(dir_link)
+
+    if not variants:
+        pytest.skip("cannot create symlink or junction on this system")
+    if os.name == "nt" and not any(label == "junction_or_dir_symlink" for label, _ in variants):
+        pytest.skip("cannot create Windows directory junction on this system")
+
+    try:
+        for tool_name in PATH_TOOLS:
+            for label, path in variants:
+                with pytest.raises(ToolDenied) as excinfo:
+                    _run_path_tool(
+                        tool_name,
+                        path,
+                        workspace=workspace,
+                        guard=guard,
+                        vault=vault,
+                    )
+                assert excinfo.value.code == "path_denied", (tool_name, label)
+                assert victim.read_text(encoding="utf-8") == original, (
+                    tool_name,
+                    label,
+                )
+                assert sorted(p.name for p in outside_dir.iterdir()) == ["victim.py"], (
+                    tool_name,
+                    label,
+                )
+    finally:
+        for link in cleanup:
+            _remove_link(link)

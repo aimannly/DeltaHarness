@@ -110,6 +110,11 @@ def _doc_first_line(doc: str | None) -> str:
     return ""
 
 
+def _strip_bom(source: str) -> str:
+    """Remove a leading UTF-8 BOM character before parsing/rendering."""
+    return source[1:] if source.startswith("\ufeff") else source
+
+
 def _line_count(source: str) -> int:
     return len(source.splitlines())
 
@@ -194,6 +199,7 @@ def _python_start_line(node: ast.AST) -> int:
 
 
 def _python_symbols(source: str, path: str | Path | None = None) -> list[Symbol]:
+    source = _strip_bom(source)
     tree = ast.parse(source, filename=str(path or "<memory>"))
     exported_names: set[str] | None = None
     for stmt in tree.body:
@@ -295,6 +301,7 @@ def _python_symbols(source: str, path: str | Path | None = None) -> list[Symbol]
 
 
 def _python_imports(source: str) -> list[tuple[int, str]]:
+    source = _strip_bom(source)
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -587,6 +594,7 @@ _JS_IMPORT_RE = re.compile(
 
 
 def _js_symbols(source: str, language: str) -> list[Symbol]:
+    source = _strip_bom(source)
     masked, _ = _mask_non_code(source)
     symbols: list[Symbol] = []
     occupied: set[tuple[int, int]] = set()
@@ -804,6 +812,7 @@ _GENERIC_DEF_RE = re.compile(
 
 
 def _generic_symbols(source: str, language: str) -> list[Symbol]:
+    source = _strip_bom(source)
     symbols: list[Symbol] = []
     lines = source.splitlines()
     for match in _GENERIC_DEF_RE.finditer(source):
@@ -835,6 +844,7 @@ def _generic_symbols(source: str, language: str) -> list[Symbol]:
 
 
 def _markdown_symbols(source: str) -> list[Symbol]:
+    source = _strip_bom(source)
     symbols: list[Symbol] = []
     lines = source.splitlines()
     for index, line in enumerate(lines, start=1):
@@ -857,6 +867,7 @@ def _markdown_symbols(source: str) -> list[Symbol]:
 
 
 def _json_symbols(source: str) -> list[Symbol]:
+    source = _strip_bom(source)
     try:
         data = json.loads(source)
     except Exception:
@@ -886,6 +897,7 @@ def extract_symbols(source: str, path: str | Path | None = None) -> list[Symbol]
     Raises ``SyntaxError`` for malformed Python (callers implement graceful L3
     fallback).  JS/TS parsing uses a lightweight scanner and never throws.
     """
+    source = _strip_bom(source)
     language = detect_language(path)
     if language == "python":
         return _python_symbols(source, path)
@@ -899,6 +911,7 @@ def extract_symbols(source: str, path: str | Path | None = None) -> list[Symbol]
 
 
 def _symbols_python_lenient(source: str, path: str | Path | None) -> list[Symbol]:
+    source = _strip_bom(source)
     try:
         return _python_symbols(source, path)
     except SyntaxError:
@@ -965,6 +978,7 @@ def find_symbol(symbols: Sequence[Symbol], query: str) -> Symbol:
 
 def validate_syntax(source: str, path: str | Path | None = None) -> str | None:
     """Return a human-readable syntax error or ``None`` when valid."""
+    source = _strip_bom(source)
     language = detect_language(path)
     if language == "python":
         try:
@@ -1040,6 +1054,7 @@ def render_l0(
 
 
 def _imports_for(source: str, path: str | Path | None) -> list[tuple[int, str]]:
+    source = _strip_bom(source)
     language = detect_language(path)
     if language == "python":
         return _python_imports(source)
@@ -1140,6 +1155,7 @@ def syntax_error_fallback(
     source: str,
     error: str | Exception,
 ) -> str:
+    source = _strip_bom(source)
     label = _path_label(path)
     message = str(error)
     match = re.search(r"line\s+(\d+)", message, flags=re.IGNORECASE)
@@ -1173,6 +1189,7 @@ def zoom_source(
     around the parse error instead of raising.
     """
     normalized = normalize_level(level)
+    source = _strip_bom(source)
     if normalized == "L3":
         return source
     try:
