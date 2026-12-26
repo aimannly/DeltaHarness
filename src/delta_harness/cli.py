@@ -64,6 +64,11 @@ from delta_harness.tools.path_guard import PathGuard
 from delta_harness.tools.receipts import ReceiptNotFound
 from delta_harness.tui import adapter as tui_adapter, events as tui_events
 
+try:
+    from delta_harness.tui import app as tui_app_mod
+except Exception:  # pragma: no cover - only without optional tui extra
+    tui_app_mod = None
+
 app = typer.Typer(
     name="delta-harness",
     help=f"DeltaHarness v{__version__} - token-saving single-lane coding harness.",
@@ -3832,6 +3837,41 @@ def usage_command(
         typer.echo(text, nl=False)
     else:
         console.print(text, markup=False, highlight=False, soft_wrap=True)
+
+
+@app.command("tui")
+def tui_command(
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json."
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Override the active model id."
+    ),
+    session: Optional[str] = typer.Option(
+        None, "--session", "-s", help="Resume or set the session id."
+    ),
+) -> None:
+    """Launch the read-only Delta Cockpit TUI (requires the optional tui extra)."""
+    if tui_app_mod is None:
+        Console().print(
+            "Delta Cockpit TUI tidak tersedia. Pasang extra opsional: "
+            "`uv sync --extra tui`.",
+            markup=False,
+            highlight=False,
+        )
+        raise typer.Exit(code=1)
+    try:
+        tui_app_mod.run_tui(
+            config_path=config,
+            model_override=model,
+            session_id=session,
+        )
+    except tui_app_mod.TuiUnavailableError as exc:
+        Console().print(str(exc), markup=False, highlight=False)
+        raise typer.Exit(code=1)
+    except (FileNotFoundError, ValueError) as exc:
+        Console().print(f"Config error: {exc}", markup=False, highlight=False)
+        raise typer.Exit(code=1)
 
 
 def run_session(

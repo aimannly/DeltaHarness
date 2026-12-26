@@ -11,7 +11,8 @@ multi-simbol, `patch_symbol`, `ripgrep`, repo map L0, JIT Rule Injector, laporan
 usage `/usage` (FR-14), kesadaran token/budget (FR-16..20), dual-lane
 Planner–Executor dengan plan approval dan eskalasi (FR-28/29), subagent eksplorasi
 `/explore` (FR-13), handoff/checkpoint via `worker_free` (FR-10/26), serta
-auto-learnings dengan promotion gate (FR-27).
+auto-learnings dengan promotion gate (FR-27), dan Delta Cockpit TUI read-only
+opsional (FR-32 Tahap 1–2, extra `tui`).
 
 ## Prasyarat
 
@@ -28,6 +29,12 @@ uv sync
 
 `uv sync` membuat `.venv` di folder proyek dan memasang entry point
 `delta-harness`.
+
+Untuk Delta Cockpit TUI (opsional; membutuhkan Textual):
+
+```powershell
+uv sync --extra tui
+```
 
 ## Konfigurasi API key
 
@@ -50,7 +57,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**673 passed, 4 skipped**.
+**710 passed, 4 skipped**.
 
 ## Menjalankan CLI/TUI
 
@@ -61,6 +68,7 @@ uv run delta-harness info
 uv run delta-harness --session S-123
 uv run delta-harness --prompt "jelaskan struktur proyek" --non-interactive
 uv run delta-harness export --output audit.json
+uv run delta-harness tui --session S-123
 uv run delta-harness --help
 ```
 
@@ -236,12 +244,45 @@ uv run delta-harness usage --days 1 --today 2026-12-24 --rate 16000
   `LocalTokenVault` sebagai kandidat redaksi dengan perlindungan write-back
   origin-aware; file hilang atau regex/TOML invalid diabaikan.
 
+## Delta Cockpit TUI (FR-32, Tahap 1–2)
+
+Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif.
+`delta-harness tui` menjalankan shell Textual read-only di `src/delta_harness/tui/`:
+
+- **Event adapter + reducer headless** (`tui/events.py`, `tui/adapter.py`,
+  `tui/state.py`): event hanya membawa `ScrubbedText`; reducer menolak string
+  mentah, membatasi panjang transcript/rail, dan bisa diuji tanpa Textual.
+- **Hook di `HarnessSession`**: `event_hook`/`set_event_hook` memancarkan event
+  streaming (setelah drain/scrub yang sama), tool call/result, receipt, usage,
+  peringatan (pre-send, budget, cache, eskalasi), retry/fallback, epoch flush
+  (`context_limit`/`model_swap`), busy, dan hasil turn. Tanpa hook, perilaku
+  CLI tidak berubah; error pada hook diabaikan agar tidak memengaruhi agent.
+- **Worker thread khusus**: `HarnessSession` (termasuk SQLite) dibuat, dipakai,
+  dan ditutup di satu thread; UI menerima event lewat queue thread-safe dan
+  memompa maksimal 200 event per tick agar tetap responsif saat streaming.
+- **Layout**: lebar ≥120 kolom menampilkan Delta Rail + Transcript + Delta
+  Inspector berdampingan; 80–119 kolom menyembunyikan Inspector dan menampilkan
+  Rail sebagai strip ringkas; <80 kolom hanya Transcript + Composer.
+- **Top Bar, Delta Rail, Transcript, Delta Inspector read-only** menampilkan
+  sesi, model/lane, konteks `input/limit`, cache hit, estimasi biaya, status
+  usage/koneksi, kapsul 3-layer, budget, File Ledger, JIT rules, receipt,
+  ringkasan `/context` dan `/usage`.
+- **Composer satu baris** mengirim prompt, `/context`, `/usage [1|7|14|30]`, dan
+  `/exit`; slash command lain yang dikenal tetap diteruskan ke sesi.
+- **Keamanan**: semua teks dinamis di-escape (Textual `Text`, `markup=False`),
+  streaming melewati scrub/drain yang mencegah secret terpotong antar-chunk,
+  dan konfirmasi shell/path terproteksi selalu **ditolak** di tahap ini.
+- **Belum ada (Tahap 3–5)**: composer multiline + history + palette, modal
+  konfirmasi/approve, cancel kerja, pencarian transcript, tema, dan deep
+  inspector interaktif.
+
 ## Belum diimplementasikan / batasan
 
 - **FR-25 — License Gate & BYOK Isolation**: berstatus **Ditunda** di PRD dan
   memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
 - Fitur `v0.5` (`/mode`, Workflow Runner) dan `v0.6` (multi-agent blackboard,
-  file mutex lock) belum ada; **Delta Cockpit TUI** hanya rencana pasca-`v0.4`.
+  file mutex lock) belum ada; **Delta Cockpit TUI** baru Tahap 1–2 (lihat
+  bagian di atas), Tahap 3–5 belum diimplementasikan.
 - Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
   versi dependency belum diotomatiskan.
 - Gate benchmark live `v0.1`–`v0.4` belum tercatat lolos; benchmark mock selalu
