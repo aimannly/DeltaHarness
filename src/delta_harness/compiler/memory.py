@@ -110,26 +110,37 @@ def _safe_memory_path(workspace: Path, filename: str) -> Path:
     return workspace / candidate
 
 
-def _atomic_overwrite(path: Path, text: str) -> None:
-    """Overwrite *path* (scrubbed text only) through verified handle checks."""
+def _atomic_overwrite(
+    path: Path, text: str, *, guard: PathGuard | None = None
+) -> None:
+    """Overwrite *path* only after PathGuard check and verified handle open.
+
+    ``open_verified`` opens without ``O_TRUNC``, re-verifies the opened file
+    handle, and truncates only after every containment/protection check has
+    passed.  A symlink/junction escaping the workspace is therefore denied
+    without touching the target file.
+    """
+    effective_guard = guard if guard is not None else PathGuard(path.parent)
+    parent_check = effective_guard.check(path.parent, operation="write")
+    if parent_check.denied:
+        raise PermissionError(
+            f"cannot create memory directory {path.parent}: "
+            f"{parent_check.reason or 'denied'}"
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    fd = os.open(path, flags, 0o666)
     try:
-        actual = os.path.realpath(os.path.abspath(path))
-        if os.path.normcase(actual) != os.path.normcase(os.path.abspath(path)):
-            raise PermissionError(f"memory path escaped workspace: {path}")
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            fd = -1
+        with open_verified(
+            path,
+            "w",
+            guard=effective_guard,
+            operation="write",
+            confirmed=True,
+        ) as handle:
             handle.write(text)
-    finally:
-        if fd != -1:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    except PermissionError:
+        raise
+    except Exception as exc:
+        raise PermissionError(f"cannot write memory file {path}: {exc}") from exc
 
 
 def render_checkpoint_blocks(
@@ -343,6 +354,10 @@ class MemoryStore:
         self.config = config or {}
         self.vault = vault
         self.conn = conn
+        self.guard = PathGuard(
+            self.workspace,
+            config=self.config if isinstance(self.config, Mapping) else None,
+        )
         memory = self.config.get("memory", {}) if isinstance(self.config, Mapping) else {}
         memory = memory if isinstance(memory, Mapping) else {}
         self.learnings_file = str(memory.get("learnings_file", "AGENT_LEARNINGS.md"))
@@ -672,7 +687,7 @@ class MemoryStore:
     def write_hot_view(self) -> Path:
         path = _safe_memory_path(self.workspace, self.learnings_file)
         content = self.render_hot_view()
-        _atomic_overwrite(path, content.text)
+        _atomic_overwrite(path, content.text, guard=self.guard)
         return path
 
     def write_hot_view_if_exists(self) -> Path | None:

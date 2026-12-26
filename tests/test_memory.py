@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,14 +30,24 @@ def make_vault() -> LocalTokenVault:
     return LocalTokenVault(include_repo_git_shas=False, include_lockfile_hashes=False)
 
 
-def make_store(tmp_path: Path, config=None) -> MemoryStore:
+def make_store(tmp_path: Path, config=None, workspace: Path | None = None) -> MemoryStore:
     cfg = config if config is not None else load_config(CONFIG_PATH)
     ledger_path = tmp_path / "ledger.db"
     db.init_ledger_db(ledger_path)
     conn = db.connect(ledger_path)
     db.insert_session(conn, session_id="S-mem", pinned_prefix_hash="h")
     conn.commit()
-    return MemoryStore(tmp_path / "ws", cfg, make_vault(), conn)
+    return MemoryStore(workspace or (tmp_path / "ws"), cfg, make_vault(), conn)
+
+
+def _make_symlink_or_skip(target: Path, link: Path) -> None:
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip(
+            "cannot create symlink on this system (Windows requires developer/"
+            "administrator privilege for file symlinks)"
+        )
 
 
 def test_checkpoint_blocks_have_five_bounded_sections() -> None:
@@ -84,6 +95,131 @@ def test_write_checkpoint_file_overwrites_and_scrubs(tmp_path: Path) -> None:
     assert GHP not in stored
     assert "[SEC_01]" in stored
     assert "## Goal Aktif" in stored
+
+
+def test_checkpoint_symlink_outside_workspace_preserves_target(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_checkpoint_target.txt"
+    outside.write_text("OUTSIDE_CHECKPOINT_SENTINEL\n", encoding="utf-8")
+    link = ws / "AGENTS_CHECKPOINT.md"
+    _make_symlink_or_skip(outside, link)
+    try:
+        with pytest.raises(PermissionError):
+            write_checkpoint_file(
+                ws,
+                render_checkpoint_blocks(
+                    goal="harus ditolak",
+                    done=["x"],
+                    blockers=[],
+                    files=[],
+                    next_step="y",
+                ),
+                config=load_config(CONFIG_PATH),
+                vault=make_vault(),
+            )
+        assert outside.read_text(encoding="utf-8") == "OUTSIDE_CHECKPOINT_SENTINEL\n"
+    finally:
+        if link.is_symlink() or link.exists():
+            link.unlink()
+
+
+def test_learnings_symlink_outside_workspace_preserves_target(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_learnings_target.txt"
+    outside.write_text("OUTSIDE_LEARNINGS_SENTINEL\n", encoding="utf-8")
+    link = ws / "AGENT_LEARNINGS.md"
+    _make_symlink_or_skip(outside, link)
+    store = make_store(tmp_path, workspace=ws)
+    try:
+        with pytest.raises(PermissionError):
+            store.write_hot_view()
+        assert outside.read_text(encoding="utf-8") == "OUTSIDE_LEARNINGS_SENTINEL\n"
+    finally:
+        if link.is_symlink() or link.exists():
+            link.unlink()
+
+
+def test_record_hit_automatic_write_symlink_outside_preserves_target(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_learnings_auto.txt"
+    outside.write_text("AUTO_RECORD_HIT_SENTINEL\n", encoding="utf-8")
+    link = ws / "AGENT_LEARNINGS.md"
+    _make_symlink_or_skip(outside, link)
+    store = make_store(tmp_path, workspace=ws)
+    try:
+        first = store.record_hit("AssertionError: automatic symlink write path")
+        assert first["tier_status"] == "cold"
+        assert outside.read_text(encoding="utf-8") == "AUTO_RECORD_HIT_SENTINEL\n"
+        with pytest.raises(PermissionError):
+            store.record_hit("AssertionError: automatic symlink write path")
+        assert outside.read_text(encoding="utf-8") == "AUTO_RECORD_HIT_SENTINEL\n"
+    finally:
+        if link.is_symlink() or link.exists():
+            link.unlink()
+
+
+def test_learnings_write_denies_escaped_canonical_path_before_truncate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "AGENT_LEARNINGS.md"
+    target.write_text("INSIDE_LEARNINGS_KEEP\n", encoding="utf-8")
+    outside = tmp_path / "outside_escape.txt"
+    outside.write_text("OUTSIDE_ESCAPE_KEEP\n", encoding="utf-8")
+
+    import delta_harness.tools.path_guard as path_guard
+
+    real_canonicalize = path_guard.canonicalize
+    target_norm = os.path.normcase(os.path.abspath(str(target)))
+    outside_canonical = real_canonicalize(outside)
+
+    def fake_canonicalize(path):
+        if os.path.normcase(os.path.abspath(os.fspath(path))) == target_norm:
+            return outside_canonical
+        return real_canonicalize(path)
+
+    monkeypatch.setattr(path_guard, "canonicalize", fake_canonicalize)
+    store = make_store(tmp_path, workspace=ws)
+    with pytest.raises(PermissionError):
+        store.write_hot_view()
+    assert target.read_text(encoding="utf-8") == "INSIDE_LEARNINGS_KEEP\n"
+    assert outside.read_text(encoding="utf-8") == "OUTSIDE_ESCAPE_KEEP\n"
+
+
+def test_record_hit_automatic_write_denies_escaped_path_before_truncate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target = ws / "AGENT_LEARNINGS.md"
+    target.write_text("INSIDE_AUTO_KEEP\n", encoding="utf-8")
+    outside = tmp_path / "outside_auto_escape.txt"
+    outside.write_text("OUTSIDE_AUTO_KEEP\n", encoding="utf-8")
+
+    import delta_harness.tools.path_guard as path_guard
+
+    real_canonicalize = path_guard.canonicalize
+    target_norm = os.path.normcase(os.path.abspath(str(target)))
+    outside_canonical = real_canonicalize(outside)
+
+    def fake_canonicalize(path):
+        if os.path.normcase(os.path.abspath(os.fspath(path))) == target_norm:
+            return outside_canonical
+        return real_canonicalize(path)
+
+    monkeypatch.setattr(path_guard, "canonicalize", fake_canonicalize)
+    store = make_store(tmp_path, workspace=ws)
+    assert store.record_hit("AssertionError: auto escape")["tier_status"] == "cold"
+    with pytest.raises(PermissionError):
+        store.record_hit("AssertionError: auto escape")
+    assert target.read_text(encoding="utf-8") == "INSIDE_AUTO_KEEP\n"
+    assert outside.read_text(encoding="utf-8") == "OUTSIDE_AUTO_KEEP\n"
 
 
 def test_classify_learning_categories() -> None:
