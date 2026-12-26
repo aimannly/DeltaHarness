@@ -16,6 +16,44 @@ LOCKED_TOOL_NAMES: tuple[str, ...] = (
     "ripgrep",
 )
 
+# Strictly read-only exploration toolset exposed to the Planner lane.  The
+# locked order from ``LOCKED_TOOL_NAMES`` is preserved.
+PLANNER_TOOL_NAMES: tuple[str, ...] = (
+    "inspect_receipt",
+    "rehydrate_ref",
+    "read_zoom",
+    "ripgrep",
+)
+
+PLANNER_ALLOWED_LEVELS: tuple[str, ...] = ("L0", "L1", "L2")
+
+
+def planner_tool_schemas() -> list[dict[str, Any]]:
+    """Return the filtered read-only tool schemas sent to the Planner model."""
+    schemas: list[dict[str, Any]] = []
+    for schema in tool_schemas():
+        function = schema.get("function", {})
+        name = str(function.get("name") or "")
+        if name not in PLANNER_TOOL_NAMES:
+            continue
+        if name == "read_zoom":
+            parameters = function.setdefault("parameters", {})
+            properties = parameters.setdefault("properties", {})
+            level = properties.get("level")
+            if isinstance(level, dict):
+                level["enum"] = list(PLANNER_ALLOWED_LEVELS)
+                level["description"] = (
+                    "Planner zoom depth: L0 map, L1 interface, or L2 targeted "
+                    "symbol body (L3 raw content is not available to Planner)."
+                )
+            function["description"] = (
+                "Read-only AST Zoom Lens for planning: L0 map of exports and "
+                "signatures, L1 interface with docstrings, or L2 targeted "
+                "symbol body. L3 raw full-file reads are disabled for Planner."
+            )
+        schemas.append(schema)
+    return schemas
+
 
 def inspect_receipt_schema() -> dict[str, Any]:
     """Compact schema for inspect_receipt (one required argument)."""

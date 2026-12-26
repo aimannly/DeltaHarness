@@ -16,6 +16,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS lane_bindings (
+    session_id TEXT NOT NULL,
+    lane TEXT NOT NULL CHECK (lane IN ('planner', 'executor', 'worker')),
+    role TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    pinned_prefix_hash TEXT NOT NULL,
+    context_limit INTEGER NOT NULL DEFAULT 120000,
+    output_limit INTEGER NOT NULL DEFAULT 16000,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (session_id, lane),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -186,6 +199,7 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
 );
 
 CREATE INDEX IF NOT EXISTS idx_transcript_session_lane_window ON execution_transcript(session_id, lane, included_in_window, turn_id);
+CREATE INDEX IF NOT EXISTS idx_lane_bindings_session ON lane_bindings(session_id);
 CREATE INDEX IF NOT EXISTS idx_plans_session_status ON plan_artifacts(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_learnings_status_hits ON agent_learnings(tier_status, hits DESC);
 CREATE INDEX IF NOT EXISTS idx_file_ledger_session ON file_ledger(session_id, in_active_context);

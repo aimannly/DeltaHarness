@@ -32,6 +32,7 @@ EXPECTED_LEDGER_TABLES = {
     "agent_tasks",
     "file_mutex_locks",
     "workflow_steps",
+    "lane_bindings",
 }
 
 EXPECTED_GLOBAL_TABLES = {
@@ -131,6 +132,7 @@ def test_ledger_schema_can_be_created_twice(tmp_path) -> None:
             "idx_file_ledger_session",
             "idx_receipts_session",
             "idx_agent_tasks_status",
+            "idx_lane_bindings_session",
         } <= indexes
     finally:
         conn.close()
@@ -277,6 +279,37 @@ def test_ledger_migration_adds_file_ledger_promotion_columns(tmp_path) -> None:
         assert columns["promote_ranges"]["type"] == "TEXT"
         assert columns["promote_ranges"]["notnull"] == 1
         assert columns["promote_ranges"]["dflt_value"] == "''"
+    finally:
+        conn.close()
+
+
+def test_lane_bindings_table_is_created_and_cascades(tmp_path) -> None:
+    db_path = tmp_path / "ledger.db"
+    init_ledger_db(db_path)
+    conn = connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO sessions (session_id, active_mode, pinned_prefix_hash) "
+            "VALUES ('S-lane', 'coding', 'hash')"
+        )
+        conn.execute(
+            "INSERT INTO lane_bindings "
+            "(session_id, lane, role, model_id, pinned_prefix_hash) "
+            "VALUES ('S-lane', 'planner', 'planner', 'p/m', 'h')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO lane_bindings "
+                "(session_id, lane, role, model_id, pinned_prefix_hash) "
+                "VALUES ('missing', 'executor', 'executor', 'p/m', 'h')"
+            )
+        conn.execute("DELETE FROM sessions WHERE session_id = 'S-lane'")
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM lane_bindings WHERE session_id = 'S-lane'"
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         conn.close()
 

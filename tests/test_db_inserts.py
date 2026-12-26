@@ -373,6 +373,74 @@ def test_usage_event_records_attempts_and_failed_attempt_reasons(
     assert row["failed_attempts_json"] == failures.text
 
 
+def test_lane_binding_and_plan_task_update_helpers(
+    ledger, vault: LocalTokenVault
+) -> None:
+    db.upsert_lane_binding(
+        ledger,
+        session_id="S-1",
+        lane="planner",
+        role="planner",
+        model_id="kenari/deepseek-v4-1-flash-1214",
+        pinned_prefix_hash="h1",
+        context_limit=120_000,
+        output_limit=16_000,
+    )
+    db.upsert_lane_binding(
+        ledger,
+        session_id="S-1",
+        lane="planner",
+        role="planner",
+        model_id="custom/planner",
+        pinned_prefix_hash="h2",
+    )
+    bindings = db.get_lane_bindings(ledger, "S-1")
+    assert bindings["planner"]["model_id"] == "custom/planner"
+    assert bindings["planner"]["pinned_prefix_hash"] == "h2"
+    resumed = db.resume_session(ledger, "S-1")
+    assert resumed is not None
+    assert resumed.lane_bindings[0]["lane"] == "planner"
+
+    db.update_task(ledger, "T-1", escalation_count=2, budget_used=123)
+    row = ledger.execute(
+        "SELECT escalation_count, budget_used FROM tasks WHERE task_id = 'T-1'"
+    ).fetchone()
+    assert row["escalation_count"] == 2
+    assert row["budget_used"] == 123
+
+    db.insert_plan_artifact(
+        ledger,
+        session_id="S-1",
+        plan_id="PLAN-01",
+        planner_model="p",
+        target_files_json=vault.scrub("[]"),
+        plan_markdown_scrubbed=vault.scrub("plan"),
+    )
+    db.update_plan_artifact_status(
+        ledger, session_id="S-1", plan_id="PLAN-01", version=1, status="approved"
+    )
+    with pytest.raises(TypeError, match="user_feedback_scrubbed"):
+        db.update_plan_artifact_feedback(
+            ledger,
+            session_id="S-1",
+            plan_id="PLAN-01",
+            version=1,
+            user_feedback_scrubbed="raw",
+        )
+    db.update_plan_artifact_feedback(
+        ledger,
+        session_id="S-1",
+        plan_id="PLAN-01",
+        version=1,
+        user_feedback_scrubbed=vault.scrub("feedback"),
+    )
+    latest = db.latest_plan_artifact(ledger, "S-1")
+    assert latest is not None
+    assert latest["status"] == "approved"
+    assert str(latest["user_feedback_scrubbed"]) == "feedback"
+    assert db.next_plan_id(ledger, "S-1") == "PLAN-02"
+
+
 def test_immediate_transaction_commits_and_rolls_back(tmp_path) -> None:
     path = tmp_path / "ledger.db"
     db.init_ledger_db(path)

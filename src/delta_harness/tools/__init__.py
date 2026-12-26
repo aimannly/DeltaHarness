@@ -27,7 +27,10 @@ from delta_harness.tools.receipts import (
 from delta_harness.tools.ripgrep import ripgrep
 from delta_harness.tools.schemas import (
     LOCKED_TOOL_NAMES,
+    PLANNER_ALLOWED_LEVELS,
+    PLANNER_TOOL_NAMES,
     patch_symbol_schema,
+    planner_tool_schemas,
     read_zoom_schema,
     rehydrate_ref_schema,
     ripgrep_schema,
@@ -38,6 +41,8 @@ from delta_harness.tools.shell import shell
 __all__ = [
     "ConfirmFn",
     "LOCKED_TOOL_NAMES",
+    "PLANNER_ALLOWED_LEVELS",
+    "PLANNER_TOOL_NAMES",
     "PathConfirmationRequired",
     "PathDenied",
     "FileRefNotFound",
@@ -53,6 +58,7 @@ __all__ = [
     "open_verified",
     "patch_symbol",
     "patch_symbol_schema",
+    "planner_tool_schemas",
     "read_file",
     "read_zoom",
     "read_zoom_schema",

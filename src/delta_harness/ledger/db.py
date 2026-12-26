@@ -16,7 +16,7 @@ import re
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -213,6 +213,210 @@ def insert_session(
         "VALUES (?, ?, ?, ?)",
         (session_id, active_mode, status, pinned_prefix_hash),
     )
+
+
+def upsert_lane_binding(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    lane: str,
+    role: str,
+    model_id: str,
+    pinned_prefix_hash: str,
+    context_limit: int = 120_000,
+    output_limit: int = 16_000,
+) -> None:
+    conn.execute(
+        "INSERT INTO lane_bindings "
+        "(session_id, lane, role, model_id, pinned_prefix_hash, "
+        "context_limit, output_limit) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(session_id, lane) DO UPDATE SET "
+        "role = excluded.role, "
+        "model_id = excluded.model_id, "
+        "pinned_prefix_hash = excluded.pinned_prefix_hash, "
+        "context_limit = excluded.context_limit, "
+        "output_limit = excluded.output_limit, "
+        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        (
+            session_id,
+            lane,
+            role,
+            model_id,
+            pinned_prefix_hash,
+            int(context_limit),
+            int(output_limit),
+        ),
+    )
+
+
+def get_lane_bindings(
+    conn: sqlite3.Connection, session_id: str
+) -> dict[str, dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM lane_bindings WHERE session_id = ? ORDER BY lane ASC",
+        (session_id,),
+    ).fetchall()
+    return {str(row["lane"]): dict(row) for row in rows}
+
+
+def update_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    status: str | None = None,
+    budget_used: int | None = None,
+    escalation_count: int | None = None,
+) -> None:
+    parts: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        parts.append("status = ?")
+        params.append(status)
+    if budget_used is not None:
+        parts.append("budget_used = ?")
+        params.append(int(budget_used))
+    if escalation_count is not None:
+        parts.append("escalation_count = ?")
+        params.append(int(escalation_count))
+    if not parts:
+        return
+    params.append(task_id)
+    conn.execute(f"UPDATE tasks SET {', '.join(parts)} WHERE task_id = ?", params)
+
+
+def update_plan_artifact_status(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    plan_id: str,
+    version: int,
+    status: str,
+) -> None:
+    conn.execute(
+        "UPDATE plan_artifacts SET status = ?, "
+        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+        "WHERE session_id = ? AND plan_id = ? AND version = ?",
+        (status, session_id, plan_id, int(version)),
+    )
+
+
+def update_plan_artifact_feedback(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    plan_id: str,
+    version: int,
+    user_feedback_scrubbed: ScrubbedText,
+) -> None:
+    conn.execute(
+        "UPDATE plan_artifacts SET user_feedback_scrubbed = ?, "
+        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+        "WHERE session_id = ? AND plan_id = ? AND version = ?",
+        (
+            _scrubbed(user_feedback_scrubbed, "user_feedback_scrubbed"),
+            session_id,
+            plan_id,
+            int(version),
+        ),
+    )
+
+
+def latest_plan_artifact(
+    conn: sqlite3.Connection, session_id: str
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM plan_artifacts WHERE session_id = ? "
+        "ORDER BY updated_at DESC, created_at DESC, version DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return wrap_scrubbed_row(row, _PLAN_SCRUBBED_FIELDS)
+
+
+def update_agent_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    status: str | None = None,
+    output_payload_json: ScrubbedText | None = None,
+    error_message: ScrubbedText | None = None,
+    completed: bool = False,
+) -> None:
+    parts: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        parts.append("status = ?")
+        params.append(status)
+    if output_payload_json is not None:
+        parts.append("output_payload_json = ?")
+        params.append(_scrubbed(output_payload_json, "output_payload_json"))
+    if error_message is not None:
+        parts.append("error_message = ?")
+        params.append(_scrubbed(error_message, "error_message"))
+    if completed:
+        parts.append("completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+    if not parts:
+        return
+    params.append(task_id)
+    conn.execute(
+        f"UPDATE agent_tasks SET {', '.join(parts)} WHERE task_id = ?", params
+    )
+
+
+def update_agent_learning(
+    conn: sqlite3.Connection,
+    learning_id: str,
+    *,
+    hits: int | None = None,
+    tier_status: str | None = None,
+    rule_line_scrubbed: ScrubbedText | None = None,
+    scope_tags: ScrubbedText | None = None,
+    dep_constraint: str | None = None,
+    last_hit_at: str | None = None,
+) -> None:
+    parts: list[str] = []
+    params: list[Any] = []
+    if hits is not None:
+        parts.append("hits = ?")
+        params.append(int(hits))
+    if tier_status is not None:
+        parts.append("tier_status = ?")
+        params.append(tier_status)
+    if rule_line_scrubbed is not None:
+        parts.append("rule_line_scrubbed = ?")
+        params.append(
+            _scrubbed(rule_line_scrubbed, "rule_line_scrubbed")
+        )
+    if scope_tags is not None:
+        parts.append("scope_tags = ?")
+        params.append(_scrubbed(scope_tags, "scope_tags"))
+    if dep_constraint is not None:
+        parts.append("dep_constraint = ?")
+        params.append(dep_constraint)
+    if last_hit_at is not None:
+        parts.append("last_hit_at = ?")
+        params.append(last_hit_at)
+    if not parts:
+        return
+    params.append(learning_id)
+    conn.execute(
+        f"UPDATE agent_learnings SET {', '.join(parts)} WHERE learning_id = ?",
+        params,
+    )
+
+
+def next_plan_id(conn: sqlite3.Connection, session_id: str) -> str:
+    rows = conn.execute(
+        "SELECT DISTINCT plan_id FROM plan_artifacts WHERE session_id = ?",
+        (session_id,),
+    ).fetchall()
+    highest = 0
+    for row in rows:
+        match = re.match(r"^PLAN-(\d+)$", str(row[0]), re.IGNORECASE)
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return f"PLAN-{highest + 1:02d}"
 
 
 def insert_task(
@@ -707,6 +911,7 @@ class ResumedSession:
     agent_tasks: list[dict[str, Any]]
     file_mutex_locks: list[dict[str, Any]]
     workflow_steps: list[dict[str, Any]]
+    lane_bindings: list[dict[str, Any]] = field(default_factory=list)
 
 
 def resume_session(
@@ -817,6 +1022,14 @@ def resume_session(
             )
         ],
         workflow_steps=workflow_steps,
+        lane_bindings=[
+            dict(row)
+            for row in rows(
+                "SELECT * FROM lane_bindings WHERE session_id = ? "
+                "ORDER BY lane ASC",
+                (session_id,),
+            )
+        ],
     )
 
 

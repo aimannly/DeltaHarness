@@ -22,7 +22,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from delta_harness import __version__, awareness, usage as usage_mod
-from delta_harness.compiler import jit_rules, repo_map
+from delta_harness.compiler import jit_rules, memory as memory_mod, repo_map
 from delta_harness.compiler.precompile import collect_precompile_metrics
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import find_config, load_config
@@ -43,10 +43,13 @@ from delta_harness.router import (
 )
 from delta_harness.tools import (
     LOCKED_TOOL_NAMES,
+    PLANNER_ALLOWED_LEVELS,
+    PLANNER_TOOL_NAMES,
     FileRefNotFound,
     ToolError,
     inspect_receipt,
     patch_symbol,
+    planner_tool_schemas,
     read_file,
     read_zoom,
     rehydrate_ref,
@@ -56,6 +59,7 @@ from delta_harness.tools import (
     tool_schemas,
     write_file,
 )
+from delta_harness.tools.base import default_confirm
 from delta_harness.tools.path_guard import PathGuard
 from delta_harness.tools.receipts import ReceiptNotFound
 
@@ -66,11 +70,38 @@ app = typer.Typer(
     no_args_is_help=False,
 )
 
-def build_system_prompt(visible_tool_names: Sequence[str]) -> str:
+def build_system_prompt(
+    visible_tool_names: Sequence[str], *, lane: str = "executor"
+) -> str:
     """Build the system prompt from the tools actually exposed to the model."""
     names = tuple(str(name) for name in visible_tool_names)
     visible = set(names)
     listed = ", ".join(names) if names else "none"
+    if lane == "planner":
+        parts = [
+            "You are DeltaHarness in planner mode (strictly read-only).",
+            f"Use the provided read-only exploration tools ({listed}) carefully.",
+            "Produce a structured PLAN artifact (goal, target files/symbols, "
+            "atomic steps, verification commands, risks).",
+        ]
+        guidance: list[str] = []
+        if "read_zoom" in visible:
+            guidance.append("Prefer read_zoom (L0/L1/L2) to inspect source files")
+        if "ripgrep" in visible:
+            guidance.append("use ripgrep for broad read-only search")
+        if guidance:
+            parts.append("; ".join(guidance) + ".")
+        receipt_tools = [
+            name for name in ("inspect_receipt", "rehydrate_ref") if name in visible
+        ]
+        if receipt_tools:
+            parts.append(
+                "Large tool outputs arrive as RCPT-XX pointers; call "
+                + " or ".join(receipt_tools)
+                + " when you need more detail."
+            )
+        parts.append("Never modify files or run mutating shell commands.")
+        return " ".join(parts)
     parts = [
         "You are DeltaHarness in single-lane executor mode.",
         f"Use the provided tools ({listed}) carefully.",
@@ -104,6 +135,44 @@ def build_system_prompt(visible_tool_names: Sequence[str]) -> str:
 
 
 SYSTEM_PROMPT = build_system_prompt(LOCKED_TOOL_NAMES)
+PLANNER_SYSTEM_PROMPT = build_system_prompt(PLANNER_TOOL_NAMES, lane="planner")
+
+
+@dataclass
+class LaneState:
+    """Per-lane model binding, pinned prefix and reconstructed messages."""
+
+    lane: str
+    role: str
+    binding: Any
+    system_prompt: str
+    tool_schemas: list[dict[str, Any]]
+    toolset_digest: str
+    pinned_prefix_hash: str
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    turn_counter: int = 0
+
+    @property
+    def model_id(self) -> str:
+        return str(self.binding.model_id)
+
+
+class EscalationTriggered(Exception):
+    """Internal control-flow signal: pause Executor and revise with Planner."""
+
+    def __init__(
+        self,
+        *,
+        reason: str,
+        error_text: str = "",
+        signature: str = "",
+        count: int = 0,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.error_text = error_text
+        self.signature = signature
+        self.count = count
 
 _STREAM_SENSITIVE_KEY = (
     r"api[_-]?keys?|apikeys?|access[_-]?keys?|secret[_-]?keys?|"
@@ -352,6 +421,25 @@ def _arg_int(
     return value
 
 
+def planner_read_only_enabled(config: Mapping[str, Any]) -> bool:
+    planner_cfg = config.get("planner_executor", {}) if isinstance(config, Mapping) else {}
+    if not isinstance(planner_cfg, Mapping):
+        return True
+    raw = planner_cfg.get("read_only_planner", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _planner_guard(config: Mapping[str, Any], lane: str, name: str) -> None:
+    if lane == "planner" and planner_read_only_enabled(config):
+        if name not in PLANNER_TOOL_NAMES:
+            raise ToolError(
+                f"tool {name!r} is not available to the read-only Planner lane",
+                code="planner_read_only",
+            )
+
+
 def execute_tool_call(
     name: str,
     arguments: Mapping[str, Any],
@@ -373,6 +461,7 @@ def execute_tool_call(
         raise ToolError(
             f"tool {name!r} is denied by configuration", code="tool_denied"
         )
+    _planner_guard(config, lane, name)
     if name == "read_file":
         path = _arg_str(arguments, "path")
         assert path is not None
@@ -498,6 +587,17 @@ def execute_tool_call(
                 "argument 'level' must be one of L0, L1, L2, L3",
                 code="invalid_arguments",
             )
+        if lane == "planner" and planner_read_only_enabled(config):
+            normalized_level = (
+                f"L{raw_level}"
+                if isinstance(raw_level, int)
+                else str(raw_level).strip().upper()
+            )
+            if normalized_level not in PLANNER_ALLOWED_LEVELS:
+                raise ToolError(
+                    "Planner read_zoom only allows L0, L1, or L2",
+                    code="planner_read_only",
+                )
         symbol = _arg_str(arguments, "symbol", required=False)
         return read_zoom(
             path,
@@ -616,21 +716,31 @@ class HarnessSession:
         self.vault = (
             vault
             if vault is not None
-            else LocalTokenVault(repo_root=self.workspace)
+            else LocalTokenVault(
+                repo_root=self.workspace,
+                custom_patterns_file=self._configured_custom_patterns_file(),
+            )
         )
         self.session_id = session_id or f"S-{uuid.uuid4().hex[:12]}"
         self.project_hash = project_hash
         self.lane = "executor"
+        self._restoring_session = False
+        self._fallback_emitted = False
+        self._plan_awaiting_approval = False
+        self._active_plan: dict[str, Any] | None = None
+        self._pending_escalation: dict[str, Any] | None = None
+        self._escalation_count = 0
+        self._planner_revision_feedback: ScrubbedText | None = None
+        self._last_tool_error_signature: str | None = None
+        self._last_tool_error_count = 0
+        self._no_plan_nudge_count = 0
+        self._subagent_runtime: dict[str, Any] | None = None
+        self._original_approval_policy: str | None = None
 
         models_cfg = self.config.get("models", {}) or {}
         role = str(models_cfg.get("default_single_lane_role", "executor") or "executor")
         if role not in ("executor", "planner"):
             role = "executor"
-        self.active_role = role
-        self.binding = resolve_model_binding(
-            self.config, self.active_role, model_override=model_override
-        )
-        self.active_model_id = self.binding.model_id
 
         ledger_cfg = self.config.get("ledger", {}) or {}
         self.safety_margin_tokens = int(
@@ -680,30 +790,80 @@ class HarnessSession:
                 raise RuntimeError("locked toolset mismatch")
             self.locked_tool_names = names
             denied = denied_tool_names(self.config)
-            self.tool_schemas = [
+            self._all_tool_schemas = [
                 schema
                 for schema in locked_schemas
                 if str(schema["function"]["name"]) not in denied
             ]
-            visible_names = tuple(
-                str(schema["function"]["name"]) for schema in self.tool_schemas
+            self._all_visible_names = tuple(
+                str(schema["function"]["name"]) for schema in self._all_tool_schemas
             )
-            self.system_prompt = build_system_prompt(visible_names)
-            self.toolset_digest = self.vault.internal_hash(
-                json.dumps(list(visible_names), sort_keys=True)
+            planner_schemas = planner_tool_schemas()
+            planner_names = tuple(
+                str(schema["function"]["name"]) for schema in planner_schemas
             )
-            self.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
-                __version__,
-                self.active_model_id,
-                self.system_prompt,
-                self.toolset_digest,
+            self._planner_tool_schemas = [
+                schema
+                for schema in planner_schemas
+                if str(schema["function"]["name"]) not in denied
+            ]
+            self._planner_visible_names = tuple(
+                str(schema["function"]["name"]) for schema in self._planner_tool_schemas
             )
+            self._executor_system_prompt = build_system_prompt(self._all_visible_names)
+            self._planner_system_prompt = build_system_prompt(
+                self._planner_visible_names, lane="planner"
+            )
+            self._executor_toolset_digest = self._digest_for_names(
+                self._all_visible_names
+            )
+            self._planner_toolset_digest = self._digest_for_names(
+                self._planner_visible_names
+            )
+            self._base_planner_binding = resolve_model_binding(
+                self.config, "planner"
+            )
+            self._base_executor_binding = resolve_model_binding(
+                self.config, "executor"
+            )
+            self._lane_states: dict[str, LaneState] = {}
+            self._lane_states["planner"] = self._initial_lane_state(
+                "planner", role, model_override=model_override
+            )
+            self._lane_states["executor"] = self._initial_lane_state(
+                "executor", role, model_override=model_override
+            )
+            active_role = role
             resumed = db.resume_session(self.conn, self.session_id)
+            resumed_bindings: dict[str, dict[str, Any]] = {}
+            if resumed is not None:
+                resumed_bindings = {
+                    str(row.get("lane")): row for row in resumed.lane_bindings
+                }
+            self._apply_lane_bindings(resumed_bindings, role, model_override)
+            active_role = self._resolve_initial_active_role(
+                resumed, resumed_bindings, role
+            )
+            self._active_lane = active_role
+            self._sync_active_lane_properties()
+            stored_hash = ""
             if resumed is not None:
                 stored_hash = str(
                     resumed.session.get("pinned_prefix_hash") or ""
                 )
-                if stored_hash != self.pinned_prefix_hash:
+                for lane_name in ("planner", "executor"):
+                    lane_row = resumed_bindings.get(lane_name)
+                    if lane_row is None:
+                        continue
+                    lane_stored = str(lane_row.get("pinned_prefix_hash") or "")
+                    computed = self._lane_states[lane_name].pinned_prefix_hash
+                    if lane_stored and lane_stored != computed:
+                        raise RuntimeError(
+                            f"pinned prefix mismatch for session {self.session_id} "
+                            f"lane {lane_name}: model, system prompt, toolset, "
+                            "or version changed"
+                        )
+                if not resumed_bindings and stored_hash != self.pinned_prefix_hash:
                     raise RuntimeError(
                         f"pinned prefix mismatch for session {self.session_id}: "
                         "model, system prompt, toolset, or version changed"
@@ -724,13 +884,25 @@ class HarnessSession:
                     status="active",
                 )
                 self.conn.commit()
+            self._persist_lane_bindings()
             # Never reuse a [SEC_XX] placeholder that already exists anywhere in
             # the ledger SQLite (including other sessions in the same DB).
             self.vault.seed_from_ledger(self.conn)
 
             self.path_guard = PathGuard(self.workspace, config=self.config)
+            self.memory_roi = memory_mod.MemoryRoiGuard.from_config(self.config)
+            self.memory_store = memory_mod.MemoryStore(
+                self.workspace, self.config, self.vault, self.conn
+            )
+            try:
+                self.memory_store.evict_stale()
+                self.memory_store.graduate_tier0()
+            except Exception:
+                pass
             self.jit_store = jit_rules.JitRuleStore.from_workspace(
                 self.workspace, self.config
+            ).with_memory_learnings(
+                self.conn, self.workspace, self.vault, self.config
             )
             self.repo_map_l0 = repo_map.build_repo_map_l0(
                 self.workspace, config=self.config, vault=self.vault
@@ -746,6 +918,7 @@ class HarnessSession:
                     jit_rules.CHECKPOINT_SNAPSHOT_MARKER + rendered_checkpoint,
                     origin_path=checkpoint_origin,
                 )
+            self._checkpoint_handoff = checkpoint_handoff
             has_init_snapshot = (
                 self.conn.execute(
                     "SELECT 1 FROM epoch_snapshots "
@@ -797,40 +970,49 @@ class HarnessSession:
             )
             if hasattr(self.client, "on_attempt_event"):
                 self.client.on_attempt_event = self._on_router_attempt
+            for lane_name in ("executor", "planner"):
+                lane_state = self._lane_states[lane_name]
+                if resumed is not None:
+                    restored = capsule.reconstruct_capsule_on_restart(
+                        self.conn,
+                        self.session_id,
+                        lane_name,
+                        self.vault,
+                        __version__,
+                        lane_state.model_id,
+                        lane_state.system_prompt,
+                        lane_state.toolset_digest,
+                        context_limit=lane_state.binding.context_limit,
+                        output_limit=lane_state.binding.output_limit,
+                        safety_margin_tokens=self.safety_margin_tokens,
+                    )
+                    lane_state.messages = restored.to_messages()
+                    lane_state.turn_counter = max(
+                        (
+                            int(row.get("turn_index") or 0)
+                            for row in resumed.transcript
+                            if str(row.get("lane") or "executor") == lane_name
+                        ),
+                        default=0,
+                    )
+                else:
+                    lane_state.messages = [
+                        {
+                            "role": "system",
+                            "content": self.vault.scrub(
+                                lane_state.system_prompt
+                            ).text,
+                        }
+                    ]
+                    lane_state.turn_counter = 0
+            self.total_turns = (
+                int(resumed.session.get("total_turns") or 0)
+                if resumed is not None
+                else 0
+            )
+            self._sync_active_lane_properties()
             if resumed is not None:
-                restored = capsule.reconstruct_capsule_on_restart(
-                    self.conn,
-                    self.session_id,
-                    self.lane,
-                    self.vault,
-                    __version__,
-                    self.active_model_id,
-                    self.system_prompt,
-                    self.toolset_digest,
-                    context_limit=self.binding.context_limit,
-                    output_limit=self.binding.output_limit,
-                    safety_margin_tokens=self.safety_margin_tokens,
-                )
-                self.messages = restored.to_messages()
-                self._turn_counter = max(
-                    (
-                        int(row.get("turn_index") or 0)
-                        for row in resumed.transcript
-                    ),
-                    default=0,
-                )
-                self.total_turns = int(
-                    resumed.session.get("total_turns") or 0
-                )
-            else:
-                self.messages = [
-                    {
-                        "role": "system",
-                        "content": self.vault.scrub(self.system_prompt).text,
-                    }
-                ]
-                self._turn_counter = 0
-                self.total_turns = 0
+                self._restore_runtime_state(resumed)
             self.task_id: str | None = None
             self._tool_categories: dict[str, str] = {}
             self.pre_send_estimator = awareness.PreSendEstimator()
@@ -846,6 +1028,1454 @@ class HarnessSession:
             if self._owns_client and self.client is not None:
                 _close_async_resource(self.client)
             raise
+
+    # --- Dual-lane state helpers ------------------------------------------
+
+    def _configured_custom_patterns_file(self) -> str | None:
+        vault_cfg = self.config.get("vault", {}) if isinstance(self.config, Mapping) else {}
+        raw = (
+            vault_cfg.get("custom_patterns_file")
+            if isinstance(vault_cfg, Mapping)
+            else None
+        )
+        if not raw:
+            return None
+        path = Path(str(raw))
+        if not path.is_absolute():
+            path = self.workspace / path
+        return str(path)
+
+    def _digest_for_names(self, names: Sequence[str]) -> str:
+        return self.vault.internal_hash(json.dumps(list(names), sort_keys=True))
+
+    def _initial_lane_state(
+        self,
+        lane: str,
+        default_role: str,
+        *,
+        model_override: str | None = None,
+    ) -> LaneState:
+        if lane == "planner":
+            binding = resolve_model_binding(self.config, "planner")
+            if default_role == "planner" and model_override:
+                binding = resolve_model_binding(
+                    self.config, "planner", model_override=model_override
+                )
+            return LaneState(
+                lane="planner",
+                role="planner",
+                binding=binding,
+                system_prompt=self._planner_system_prompt,
+                tool_schemas=list(self._planner_tool_schemas),
+                toolset_digest=self._planner_toolset_digest,
+                pinned_prefix_hash=capsule.Capsule.compute_pinned_prefix_hash(
+                    __version__,
+                    binding.model_id,
+                    self._planner_system_prompt,
+                    self._planner_toolset_digest,
+                ),
+            )
+        binding = resolve_model_binding(self.config, "executor")
+        if default_role == "executor" and model_override:
+            binding = resolve_model_binding(
+                self.config, "executor", model_override=model_override
+            )
+        return LaneState(
+            lane="executor",
+            role="executor",
+            binding=binding,
+            system_prompt=self._executor_system_prompt,
+            tool_schemas=list(self._all_tool_schemas),
+            toolset_digest=self._executor_toolset_digest,
+            pinned_prefix_hash=capsule.Capsule.compute_pinned_prefix_hash(
+                __version__,
+                binding.model_id,
+                self._executor_system_prompt,
+                self._executor_toolset_digest,
+            ),
+        )
+
+    def _apply_lane_bindings(
+        self,
+        rows: dict[str, dict[str, Any]],
+        default_role: str,
+        model_override: str | None,
+    ) -> None:
+        for lane_name in ("planner", "executor"):
+            state = self._lane_states[lane_name]
+            row = rows.get(lane_name)
+            override = model_override if lane_name == default_role else None
+            if row is not None:
+                model = (
+                    override
+                    if override
+                    else (str(row.get("model_id") or "") or None)
+                )
+                binding = resolve_model_binding(
+                    self.config, lane_name, model_override=model
+                )
+                state.binding = binding
+                state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
+                    __version__,
+                    binding.model_id,
+                    state.system_prompt,
+                    state.toolset_digest,
+                )
+                continue
+            # Legacy single-lane session: seed the active role binding, and
+            # apply --model to the initial lane only.
+            if lane_name == default_role and override:
+                state.binding = resolve_model_binding(
+                    self.config, lane_name, model_override=override
+                )
+                state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
+                    __version__,
+                    state.binding.model_id,
+                    state.system_prompt,
+                    state.toolset_digest,
+                )
+
+    def _resolve_initial_active_role(
+        self,
+        resumed: Any,
+        rows: dict[str, dict[str, Any]],
+        default_role: str,
+    ) -> str:
+        if resumed is not None:
+            session_tasks = [
+                row
+                for row in resumed.tasks
+                if str(row.get("session_id") or self.session_id) == self.session_id
+            ]
+            # Most recent task by rowid order is not exposed; resume the lane
+            # from the latest session-bound plan state if present.
+            if resumed.plan_artifacts:
+                latest = resumed.plan_artifacts[-1]
+                if str(latest.get("status") or "") in {"draft"}:
+                    return "planner"
+            if session_tasks and all(
+                str(task.get("status") or "") in {"completed", "cancelled"}
+                for task in session_tasks
+            ):
+                return default_role if default_role in rows else "executor"
+        return default_role if default_role in ("planner", "executor") else "executor"
+
+    def _persist_lane_bindings(self) -> None:
+        for lane_name, state in self._lane_states.items():
+            db.upsert_lane_binding(
+                self.conn,
+                session_id=self.session_id,
+                lane=lane_name,
+                role=state.role,
+                model_id=state.model_id,
+                pinned_prefix_hash=state.pinned_prefix_hash,
+                context_limit=int(state.binding.context_limit),
+                output_limit=int(state.binding.output_limit),
+            )
+        self.conn.commit()
+
+    def _restore_runtime_state(self, resumed: Any) -> None:
+        latest_task = None
+        for row in resumed.tasks:
+            latest_task = row
+        if latest_task is not None:
+            self._escalation_count = int(
+                latest_task.get("escalation_count") or 0
+            )
+        # Restore the latest plan artifact state for the session.
+        latest = db.latest_plan_artifact(self.conn, self.session_id)
+        if latest is not None:
+            try:
+                target_files = json.loads(str(latest.get("target_files_json") or "[]"))
+            except (ValueError, TypeError):
+                target_files = []
+            if not isinstance(target_files, list):
+                target_files = []
+            plan = {
+                "plan_id": str(latest.get("plan_id") or ""),
+                "version": int(latest.get("version") or 1),
+                "planner_model": str(latest.get("planner_model") or ""),
+                "status": str(latest.get("status") or "draft"),
+                "plan_markdown": str(latest.get("plan_markdown_scrubbed") or ""),
+                "target_files": [str(item) for item in target_files],
+                "user_feedback": (
+                    str(latest.get("user_feedback_scrubbed"))
+                    if latest.get("user_feedback_scrubbed") is not None
+                    else None
+                ),
+                "token_estimate": int(latest.get("token_estimate") or 0),
+                "task_id": latest.get("task_id"),
+            }
+            self._active_plan = plan
+            if plan["status"] == "draft":
+                self._plan_awaiting_approval = True
+            if plan.get("task_id"):
+                self.task_id = str(plan["task_id"])
+                for row in resumed.tasks:
+                    if str(row.get("task_id")) == self.task_id:
+                        self._escalation_count = int(
+                            row.get("escalation_count") or 0
+                        )
+                        break
+
+    @property
+    def _active_state(self) -> LaneState:
+        return self._lane_states[self._active_lane]
+
+    def _sync_active_lane_properties(self) -> None:
+        state = self._active_state
+        self.lane = state.lane
+        self.active_role = state.role
+        self.binding = state.binding
+        self.active_model_id = state.model_id
+        self.system_prompt = state.system_prompt
+        self.tool_schemas = state.tool_schemas
+        self.toolset_digest = state.toolset_digest
+        self.pinned_prefix_hash = state.pinned_prefix_hash
+        self.messages = state.messages
+        self._turn_counter = state.turn_counter
+
+    def _switch_lane(self, lane: str) -> None:
+        if lane not in self._lane_states:
+            raise ValueError(f"unknown lane: {lane!r}")
+        self._active_state.turn_counter = self._turn_counter
+        self._active_lane = lane
+        self._sync_active_lane_properties()
+        self.meter.active_model_id = self.active_model_id
+        self.meter.context_limit = int(self.binding.context_limit)
+        self.meter.output_limit = int(self.binding.output_limit)
+
+    def set_lane_model(self, lane: str, model_id: str) -> bool:
+        """Change one lane's model, flushing only that lane on a real change."""
+        if lane not in ("planner", "executor"):
+            raise ValueError(f"unknown lane: {lane!r}")
+        new_model = str(model_id or "").strip()
+        if not new_model:
+            raise ValueError("model_id must not be empty")
+        state = self._lane_states[lane]
+        if state.model_id == new_model:
+            return False
+        state.binding = resolve_model_binding(
+            self.config, lane, model_override=new_model
+        )
+        state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
+            __version__, new_model, state.system_prompt, state.toolset_digest
+        )
+        previous = self._active_lane
+        if previous == lane:
+            self._sync_active_lane_properties()
+        self._flush_lane_on_model_swap_for(lane)
+        db.upsert_lane_binding(
+            self.conn,
+            session_id=self.session_id,
+            lane=lane,
+            role=state.role,
+            model_id=new_model,
+            pinned_prefix_hash=state.pinned_prefix_hash,
+            context_limit=int(state.binding.context_limit),
+            output_limit=int(state.binding.output_limit),
+        )
+        self.conn.commit()
+        self._switch_lane(previous)
+        return True
+
+    def _flush_lane_on_model_swap_for(self, lane: str) -> None:
+        state = self._lane_states[lane]
+        current_epoch = epoch.get_current_epoch(
+            self.conn, self.session_id, lane
+        )
+        result = epoch.flush_epoch(
+            self.conn,
+            self.session_id,
+            lane,
+            current_epoch,
+            self.vault,
+            state.system_prompt,
+            state.model_id,
+            state.toolset_digest,
+            state.binding.context_limit,
+            state.binding.output_limit,
+            safety_margin=self.safety_margin_tokens,
+            flush_reason="model_swap",
+        )
+        if result.status not in {"ok", "no_flush_needed"}:
+            raise GuardViolation(
+                f"model swap epoch flush failed: {result.message}",
+                reason="epoch_flush_error",
+            )
+
+    def swap_lane_models(self) -> tuple[str, str, bool]:
+        planner_model = self._lane_states["planner"].model_id
+        executor_model = self._lane_states["executor"].model_id
+        changed = False
+        if planner_model != executor_model:
+            self.set_lane_model("planner", executor_model)
+            self.set_lane_model("executor", planner_model)
+            changed = True
+        return planner_model, executor_model, changed
+
+    def lane_binding_info(self) -> dict[str, dict[str, Any]]:
+        return {
+            lane: {
+                "model_id": state.model_id,
+                "role": state.role,
+                "pinned_prefix_hash": state.pinned_prefix_hash,
+                "context_limit": int(state.binding.context_limit),
+                "output_limit": int(state.binding.output_limit),
+            }
+            for lane, state in self._lane_states.items()
+        }
+
+    def _planner_executor_config(self) -> Mapping[str, Any]:
+        raw = self.config.get("planner_executor", {}) if isinstance(self.config, Mapping) else {}
+        return raw if isinstance(raw, Mapping) else {}
+
+    def _escalation_threshold(self) -> int:
+        raw = self._planner_executor_config().get("escalate_after_same_error", 2)
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            return 2
+
+    def _max_escalations(self) -> int:
+        raw = self._planner_executor_config().get("max_escalations", 2)
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 2
+
+    def _require_plan_approval(self) -> bool:
+        raw = self._planner_executor_config().get("require_plan_approval", True)
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+
+    def _max_plan_tokens(self) -> int:
+        raw = self._planner_executor_config().get("max_plan_tokens", 800)
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            return 800
+
+    @staticmethod
+    def _is_plan_conflict(text: str) -> bool:
+        lowered = str(text or "").lower()
+        return any(
+            marker in lowered
+            for marker in (
+                "plan_conflict",
+                "plan conflict",
+                "bertentangan dengan kode",
+                "tidak sesuai dengan kode",
+                "rencana bertentangan",
+                "plan conflicts with",
+            )
+        )
+
+    def _executor_plan_active(self) -> bool:
+        if self.lane != "executor" or not self._active_plan:
+            return False
+        return str(self._active_plan.get("status") or "") in {
+            "executing",
+            "approved",
+        }
+
+    def _queue_escalation(
+        self,
+        *,
+        reason: str,
+        error_text: str,
+        signature: str,
+        count: int,
+    ) -> None:
+        if not self._executor_plan_active():
+            return
+        if self._escalation_count >= self._max_escalations():
+            raise GuardViolation(
+                f"max escalations reached ({self._max_escalations()}) for task "
+                f"{self.task_id}",
+                reason="max_escalations",
+                limit=self._max_escalations(),
+                current=self._escalation_count,
+            )
+        self._pending_escalation = {
+            "reason": reason,
+            "error_text": error_text,
+            "signature": signature,
+            "count": count,
+        }
+
+    def _build_escalation_package(
+        self, *, reason: str, error_text: str, signature: str, count: int
+    ) -> str:
+        plan = self._active_plan or {}
+        plan_id = str(plan.get("plan_id") or "PLAN-00")
+        version = plan.get("version") or 1
+        plan_text = str(plan.get("plan_markdown") or "")
+        target_files = plan.get("target_files") or []
+        # Collect a compact diff/changes summary from the executor file ledger.
+        rows = self.conn.execute(
+            "SELECT fr.canonical_path, fl.zoom_level, fl.visible_line_ranges "
+            "FROM file_ledger fl JOIN file_registry fr "
+            "ON fr.session_id = fl.session_id AND fr.file_id = fl.file_id "
+            "WHERE fl.session_id = ? AND fl.lane = 'executor' "
+            "ORDER BY fl.updated_at DESC, fl.file_id ASC LIMIT 6",
+            (self.session_id,),
+        ).fetchall()
+        changed = [
+            f"{row[0]} ({row[2]})" for row in rows if str(row[0] or "").strip()
+        ]
+        receipt_match = re.search(r"\[RCPT-\d+\][^\n]*", error_text or "")
+        receipt_line = receipt_match.group(0) if receipt_match else ""
+        parts = [
+            f"ESCALATION ({reason}) untuk {plan_id} v{version}.",
+            "Paket ringkas:",
+            f"PLAN {plan_id} v{version}:",
+            plan_text[:2_000],
+            f"Target files: {', '.join(str(p) for p in target_files) or '-'}",
+            f"Error ({count}x): {(signature or normalize_error(error_text))[:300]}",
+            f"Diff/ubahan terakhir: {'; '.join(changed) or '(belum ada file tercatat)'}",
+            f"Receipt: {receipt_line or (error_text or '')[0:300]}",
+            "Revisi rencana menjadi versi baru yang lebih realistis; rencana "
+            "revisi wajib disetujui ulang sebelum Executor dijalankan.",
+        ]
+        return "\n".join(parts)
+
+    def _record_learning(self, error: str, *, tool: str | None, arguments: Mapping[str, Any]) -> None:
+        try:
+            source_path = arguments.get("path") if isinstance(arguments, Mapping) else None
+            self.memory_store.record_hit(
+                error,
+                tool=tool,
+                source_path=str(source_path) if source_path else None,
+                commit=True,
+            )
+        except Exception:
+            # Learning persistence is best-effort and must never break a turn.
+            pass
+
+    # --- Plan artifacts (FR-29) -------------------------------------------
+
+    _PATH_TOKEN_RE = re.compile(
+        r"(?<![\w/])(?:[A-Za-z]:)?(?:[\w.@-]+[/\\])+[\w.@-]+\.[A-Za-z0-9]{1,8}"
+        r"|(?<![\w/])[\w@-]+\.(?:py|js|jsx|ts|tsx|json|md|toml|yml|yaml|txt)"
+    )
+
+    def _extract_target_files(self, text: str) -> list[str]:
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def add(token: str) -> None:
+            cleaned = token.strip().strip("`'\"(),;:")
+            cleaned = cleaned.replace("\\", "/")
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            if not cleaned or " " in cleaned or "://" in cleaned:
+                return
+            key = cleaned.casefold()
+            if key in seen:
+                return
+            seen.add(key)
+            found.append(cleaned)
+
+        for match in re.finditer(r"`([^`\n]+)`", text):
+            candidate = match.group(1).strip()
+            if re.search(r"\.[A-Za-z0-9]{1,8}$", candidate) or "/" in candidate:
+                add(candidate)
+        for match in self._PATH_TOKEN_RE.finditer(text):
+            add(match.group(0))
+        return found[:20]
+
+    @staticmethod
+    def _plan_filename_tokens(target_files: Sequence[str]) -> set[str]:
+        names: set[str] = set()
+        for item in target_files:
+            name = Path(str(item)).name.casefold()
+            if name:
+                names.add(name)
+        return names
+
+    def _bound_plan_text(self, text: str) -> str:
+        max_chars = self._max_plan_tokens() * 4
+        raw = str(text or "").strip()
+        if len(raw) <= max_chars:
+            return raw
+        suffix = "\n[plan truncated]"
+        if max_chars <= len(suffix):
+            return raw[:max_chars]
+        return raw[: max_chars - len(suffix)].rstrip() + suffix
+
+    def _plan_max_version(self, plan_id: str) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM plan_artifacts "
+            "WHERE session_id = ? AND plan_id = ?",
+            (self.session_id, plan_id),
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+
+    def _save_plan(
+        self,
+        text: str,
+        *,
+        task_id: str | None,
+        feedback: ScrubbedText | None = None,
+        revision: bool = False,
+    ) -> dict[str, Any]:
+        bounded = self._bound_plan_text(text)
+        scrubbed_plan = self.vault.scrub(bounded)
+        files = self._extract_target_files(bounded)
+        files_json = self.vault.scrub(json.dumps(files, ensure_ascii=False))
+        token_estimate = max(1, len(scrubbed_plan.text) // 4)
+        active = self._active_plan or {}
+        if revision and active.get("plan_id"):
+            plan_id = str(active["plan_id"])
+            version = self._plan_max_version(plan_id) + 1
+            self.conn.execute(
+                "UPDATE plan_artifacts SET status = 'superseded', "
+                "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                "WHERE session_id = ? AND plan_id = ?",
+                (self.session_id, plan_id),
+            )
+        else:
+            plan_id = db.next_plan_id(self.conn, self.session_id)
+            version = 1
+        db.insert_plan_artifact(
+            self.conn,
+            session_id=self.session_id,
+            plan_id=plan_id,
+            version=version,
+            planner_model=self._lane_states["planner"].model_id,
+            status="draft",
+            target_files_json=files_json,
+            plan_markdown_scrubbed=scrubbed_plan,
+            user_feedback_scrubbed=feedback,
+            token_estimate=token_estimate,
+            task_id=task_id,
+        )
+        self.conn.commit()
+        plan = {
+            "plan_id": plan_id,
+            "version": version,
+            "planner_model": self._lane_states["planner"].model_id,
+            "status": "draft",
+            "plan_markdown": scrubbed_plan.text,
+            "target_files": files,
+            "user_feedback": feedback.text if feedback else None,
+            "token_estimate": token_estimate,
+            "task_id": task_id,
+        }
+        self._active_plan = plan
+        self._plan_awaiting_approval = True
+        return plan
+
+    def _render_plan_notice(self, plan: Mapping[str, Any]) -> str:
+        plan_id = str(plan.get("plan_id") or "PLAN-00")
+        version = plan.get("version") or 1
+        plan_text = str(plan.get("plan_markdown") or "")
+        files = ", ".join(plan.get("target_files") or []) or "-"
+        notice = (
+            f"Rencana {plan_id} v{version} (draft) menunggu persetujuan.\n"
+            f"Target files: {files}\n"
+            f"/build untuk menyetujui dan menjalankan, /revise <feedback> untuk "
+            f"revisi, /cancel untuk membatalkan.\n\n{plan_text}"
+        )
+        return self.vault.scrub(notice).text
+
+    def _print_plan(self, plan: Mapping[str, Any]) -> None:
+        self.console.print(
+            self._render_plan_notice(plan),
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+
+    def _plan_target_excerpts(self, target_files: Sequence[str]) -> str:
+        chunks: list[str] = []
+        for relative in list(target_files)[:6]:
+            candidate = Path(str(relative))
+            if candidate.is_absolute() or ".." in candidate.parts:
+                continue
+            try:
+                target = self.path_guard.check(
+                    self.workspace / candidate, operation="read"
+                )
+                if target.denied:
+                    continue
+            except Exception:
+                continue
+            path = self.workspace / candidate
+            if not path.is_file():
+                continue
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            max_chars = 4_000
+            if len(raw) > max_chars:
+                raw = raw[:max_chars] + "\n... [excerpt truncated]"
+            chunks.append(
+                f"--- {relative} ---\n{self.vault.scrub(raw, origin_path=path).text}"
+            )
+        return "\n\n".join(chunks)
+
+    def _prepare_executor_build(self, plan: Mapping[str, Any]) -> str:
+        plan_id = str(plan.get("plan_id") or "PLAN-00")
+        version = plan.get("version") or 1
+        target_files = [str(item) for item in (plan.get("target_files") or [])]
+        excerpts = self._plan_target_excerpts(target_files)
+        build_prompt = (
+            f"PLAN {plan_id} v{version} (approved)\n"
+            f"Target files: {', '.join(target_files) or '(lihat rencana)'}\n"
+            "Zero Replay Tax: hanya rencana yang disetujui dan file target ini "
+            "yang menjadi konteks eksekusi; transkrip eksplorasi Planner tidak "
+            "dikirim.\n\n"
+            f"Rencana:\n{plan.get('plan_markdown') or ''}\n"
+        )
+        if excerpts:
+            build_prompt += f"\nFile target (excerpt):\n{excerpts}\n"
+        scrubbed = self.vault.scrub(build_prompt)
+        # Give the Executor a clean window containing only the approved plan
+        # and bounded target-file context.
+        self._switch_lane("executor")
+        self.conn.execute(
+            "UPDATE execution_transcript SET included_in_window = 0 "
+            "WHERE session_id = ? AND lane = 'executor'",
+            (self.session_id,),
+        )
+        self.conn.commit()
+        exec_state = self._lane_states["executor"]
+        exec_state.messages = [
+            {
+                "role": "system",
+                "content": self.vault.scrub(exec_state.system_prompt).text,
+            }
+        ]
+        self._sync_active_lane_properties()
+        exec_state.messages.append({"role": "user", "content": scrubbed.text})
+        self._record(
+            role="user",
+            content=scrubbed,
+            task_id=self.task_id,
+            token_estimate=max(1, len(scrubbed.text) // 4),
+        )
+        return scrubbed.text
+
+    def _mark_plan_status(self, status: str) -> None:
+        if not self._active_plan:
+            return
+        plan_id = str(self._active_plan.get("plan_id") or "")
+        version = int(self._active_plan.get("version") or 1)
+        db.update_plan_artifact_status(
+            self.conn,
+            session_id=self.session_id,
+            plan_id=plan_id,
+            version=version,
+            status=status,
+        )
+        self.conn.commit()
+        self._active_plan["status"] = status
+
+    def _approve_active_plan(self) -> bool:
+        if not self._active_plan:
+            return False
+        if str(self._active_plan.get("status") or "") not in {"draft", "approved"}:
+            return False
+        self._mark_plan_status("approved")
+        self._plan_awaiting_approval = False
+        return True
+
+    def _cancel_active_plan(self) -> bool:
+        if not self._active_plan:
+            return False
+        status = str(self._active_plan.get("status") or "")
+        if status in {"completed", "cancelled", "superseded"}:
+            return False
+        self._mark_plan_status("cancelled")
+        self._plan_awaiting_approval = False
+        self._pending_escalation = None
+        return True
+
+    def _ensure_plan_task(self) -> str:
+        if self.task_id and (
+            not self._active_plan
+            or not self._active_plan.get("task_id")
+            or str(self._active_plan.get("task_id")) == self.task_id
+        ):
+            return self.task_id
+        task_id = f"T-{uuid.uuid4().hex[:12]}"
+        db.insert_task(
+            self.conn, task_id=task_id, session_id=self.session_id, status="active"
+        )
+        self.conn.commit()
+        self.task_id = task_id
+        self.guard.reset_task(task_id)
+        self.task_summary.reset()
+        self.memory_roi.reset_task()
+        self._escalation_count = 0
+        if self._active_plan is not None:
+            self._active_plan["task_id"] = task_id
+        return task_id
+
+    # --- Handoff / checkpoint (FR-10, FR-26) ------------------------------
+
+    def _deterministic_checkpoint_summary(self) -> str:
+        goal = ""
+        rows = self.conn.execute(
+            "SELECT role, content_scrubbed FROM execution_transcript "
+            "WHERE session_id = ? AND lane = ? AND role IN ('user', 'assistant') "
+            "ORDER BY turn_id DESC LIMIT 20",
+            (self.session_id, self.lane),
+        ).fetchall()
+        for row in rows:
+            if str(row[0]) == "user":
+                goal = " ".join(str(row[1] or "").split())[:200]
+                break
+        done_rows = self.conn.execute(
+            "SELECT content_scrubbed FROM execution_transcript "
+            "WHERE session_id = ? AND lane = ? AND role = 'assistant' "
+            "ORDER BY turn_id DESC LIMIT 5",
+            (self.session_id, self.lane),
+        ).fetchall()
+        done = [
+            " ".join(str(row[0] or "").split())[:120]
+            for row in done_rows
+            if str(row[0] or "").strip()
+        ]
+        files = self.conn.execute(
+            "SELECT fr.canonical_path, fl.visible_line_ranges "
+            "FROM file_ledger fl JOIN file_registry fr "
+            "ON fr.session_id = fl.session_id AND fr.file_id = fl.file_id "
+            "WHERE fl.session_id = ? AND fl.lane = ? "
+            "ORDER BY fl.updated_at DESC LIMIT 8",
+            (self.session_id, self.lane),
+        ).fetchall()
+        file_lines = [f"{row[0]} {row[1]}" for row in files]
+        blockers: list[str] = []
+        last_user = self._lane_states[self._active_lane].messages
+        last_assistant = ""
+        for message in reversed(last_user):
+            if message.get("role") == "assistant" and message.get("content"):
+                last_assistant = " ".join(str(message["content"]).split())[:160]
+                break
+        next_step = f"Lanjutkan dari: {last_assistant}" if last_assistant else "Tentukan langkah berikutnya"
+        return memory_mod.render_checkpoint_blocks(
+            goal=goal or "Melanjutkan tugas aktif",
+            done=done,
+            blockers=blockers,
+            files=file_lines,
+            next_step=next_step,
+        )
+
+    async def _generate_checkpoint_summary(self) -> str:
+        base_summary = self._deterministic_checkpoint_summary()
+        prompt = (
+            "Tulis ulang ringkasan progres berikut menjadi AGENTS_CHECKPOINT.md "
+            "yang padat dengan 5 blok wajib: Goal Aktif, Selesai/Terverifikasi "
+            "(maks 5 poin), Blocker (pointer RCPT-XX), File Tersentuh "
+            "(path + rentang baris), Next Exact Step. Batas keras ~600 token / "
+            "60 baris. Hanya output markdown checkpoint, tanpa preamble.\n\n"
+            f"{base_summary}"
+        )
+        try:
+            result = await self.client.chat(
+                messages=[
+                    {"role": "system", "content": "You are DeltaHarness worker_free checkpoint summarizer."},
+                    {"role": "user", "content": self.vault.scrub(prompt).text},
+                ],
+                role="worker_free",
+                session_id=self.session_id,
+                project_hash=self.project_hash,
+                task_id=self.task_id,
+                lane="worker",
+                stream=False,
+            )
+            content = str(getattr(result, "content", "") or "").strip()
+        except Exception:
+            content = ""
+        candidate = content or base_summary
+        if content and not all(
+            f"## {heading}" in candidate for heading in memory_mod.CHECKPOINT_HEADINGS
+        ):
+            folded = " ".join(content.split())
+            candidate = (
+                base_summary.rstrip()
+                + "\n- Ringkasan worker_free: "
+                + folded[:400]
+                + "\n"
+            )
+        return candidate
+
+    async def write_handoff_checkpoint(self) -> Path:
+        content = await self._generate_checkpoint_summary()
+        path = memory_mod.write_checkpoint_file(
+            self.workspace,
+            content,
+            config=self.config,
+            vault=self.vault,
+            guard=self.path_guard,
+        )
+        return path
+
+    def _refresh_checkpoint_epoch(self) -> None:
+        # The new session reads the checkpoint on Turn 1 via Block 2.
+        segment = jit_rules.load_checkpoint_segment(self.workspace, self.config)
+        rendered = segment.render()
+        if not rendered.strip():
+            return
+        origin = self.workspace / segment.source
+        handoff = self.vault.scrub(
+            jit_rules.CHECKPOINT_SNAPSHOT_MARKER + rendered,
+            origin_path=origin,
+        )
+        has_snapshot = (
+            self.conn.execute(
+                "SELECT 1 FROM epoch_snapshots WHERE session_id = ? "
+                "AND lane = 'executor' AND epoch_number = 1",
+                (self.session_id,),
+            ).fetchone()
+            is not None
+        )
+        if not has_snapshot:
+            db.insert_epoch_snapshot(
+                self.conn,
+                session_id=self.session_id,
+                lane="executor",
+                epoch_number=1,
+                mode_at_epoch="coding",
+                pinned_prefix_hash=self._lane_states["executor"].pinned_prefix_hash,
+                repo_map_l0=(
+                    self.vault.scrub(self.repo_map_l0)
+                    if self.repo_map_l0.strip()
+                    else None
+                ),
+                handoff_summary=handoff,
+                flush_reason="init",
+            )
+            self.conn.commit()
+
+    # --- Explore subagent (FR-13) -----------------------------------------
+
+    def _build_explore_messages(self, question: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "role": "system",
+                "content": self.vault.scrub(
+                    build_system_prompt(
+                        self._planner_visible_names, lane="planner"
+                    )
+                ).text,
+            },
+            {
+                "role": "user",
+                "content": self.vault.scrub(question).text,
+            },
+        ]
+
+    async def explore(self, question: str) -> str:
+        """Run a read-only subagent exploration; return only a scrubbed summary."""
+        if self._closed:
+            raise RuntimeError("session is closed")
+        question_text = str(question or "").strip()
+        if not question_text:
+            return ""
+        scrubbed_question = self.vault.scrub(question_text)
+        agent_task_id = f"AT-{uuid.uuid4().hex[:10]}"
+        input_spec = self.vault.scrub(
+            json.dumps({"question": scrubbed_question.text}, ensure_ascii=False)
+        )
+        db.insert_agent_task(
+            self.conn,
+            task_id=agent_task_id,
+            session_id=self.session_id,
+            parent_task_id=self.task_id,
+            assigned_agent="explore",
+            mode="explore",
+            input_spec_json=input_spec,
+            status="running",
+        )
+        self.conn.commit()
+        messages = self._build_explore_messages(scrubbed_question.text)
+        planner_tools = list(self._planner_tool_schemas)
+        summary = ""
+        try:
+            for _ in range(12):
+                result = await self.client.chat(
+                    messages=[dict(message) for message in messages],
+                    role="subagent",
+                    tools=planner_tools,
+                    session_id=self.session_id,
+                    project_hash=self.project_hash,
+                    task_id=agent_task_id,
+                    lane="worker",
+                    stream=False,
+                )
+                content = str(getattr(result, "content", "") or "")
+                raw_calls = getattr(result, "tool_calls", None) or []
+                content_scrubbed = self.vault.scrub(content)
+                if not raw_calls:
+                    summary = content_scrubbed.text
+                    break
+                normalized: list[dict[str, Any]] = []
+                for call in raw_calls:
+                    raw_call = call if isinstance(call, Mapping) else {}
+                    fn = raw_call.get("function") if isinstance(raw_call.get("function"), Mapping) else {}
+                    call_id = str(raw_call.get("id") or f"call_{uuid.uuid4().hex[:12]}")
+                    args = fn.get("arguments")
+                    arguments_text = (
+                        args
+                        if isinstance(args, str)
+                        else json.dumps(args, ensure_ascii=False, sort_keys=True)
+                    )
+                    name = str(fn.get("name") or "")
+                    normalized.append(
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments_text},
+                        }
+                    )
+                    if name not in PLANNER_TOOL_NAMES:
+                        tool_text = tool_error_json(
+                            "planner_read_only",
+                            f"tool {name!r} is not available to the read-only exploration subagent",
+                            tool=name or None,
+                        )
+                    else:
+                        try:
+                            parsed = json.loads(arguments_text) if arguments_text else {}
+                            if not isinstance(parsed, Mapping):
+                                raise ValueError("arguments must be a JSON object")
+                            if name == "read_zoom":
+                                raw_level = parsed.get("level", "L0")
+                                normalized_level = (
+                                    f"L{raw_level}"
+                                    if isinstance(raw_level, int)
+                                    and not isinstance(raw_level, bool)
+                                    else str(raw_level).strip().upper()
+                                )
+                                if normalized_level not in PLANNER_ALLOWED_LEVELS:
+                                    raise ToolError(
+                                        "explore subagent read_zoom only allows L0, L1, or L2",
+                                        code="planner_read_only",
+                                    )
+                            tool_text = str(
+                                execute_tool_call(
+                                    name,
+                                    dict(parsed),
+                                    path_guard=self.path_guard,
+                                    vault=self.vault,
+                                    conn=self.conn,
+                                    session_id=self.session_id,
+                                    config=self.config,
+                                    workspace=self.workspace,
+                                    confirm_fn=non_interactive_confirm,
+                                    epoch_number=1,
+                                    lane="worker",
+                                )
+                            )
+                        except ToolError as exc:
+                            tool_text = tool_error_json(
+                                exc.code, exc.message, tool=name or None
+                            )
+                        except Exception as exc:
+                            tool_text = tool_error_json(
+                                "internal_error", str(exc), tool=name or None
+                            )
+                    result_scrubbed = self.vault.scrub(tool_text)
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": content_scrubbed.text or None,
+                            "tool_calls": normalized[-1:],
+                        }
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": name,
+                            "content": result_scrubbed.text,
+                        }
+                    )
+            if not summary:
+                summary = content_scrubbed.text if "content_scrubbed" in locals() else ""
+            scrubbed_summary = self.vault.scrub(summary)
+            db.update_agent_task(
+                self.conn,
+                agent_task_id,
+                status="completed",
+                output_payload_json=self.vault.scrub(
+                    json.dumps(
+                        {"summary": scrubbed_summary.text}, ensure_ascii=False
+                    )
+                ),
+                completed=True,
+            )
+            self.conn.commit()
+        except Exception as exc:
+            db.update_agent_task(
+                self.conn,
+                agent_task_id,
+                status="failed",
+                error_message=self.vault.scrub(str(exc)),
+                completed=True,
+            )
+            self.conn.commit()
+            raise
+        main_lane = self._active_lane
+        summary_message = self.vault.scrub(
+            f"[EXPLORE SUMMARY]\n{scrubbed_summary.text}"
+        )
+        self._lane_states[main_lane].messages.append(
+            {"role": "system", "content": summary_message.text}
+        )
+        self._record(
+            role="system_jit",
+            content=summary_message,
+            token_estimate=max(1, len(summary_message.text) // 4),
+        )
+        return scrubbed_summary.text
+
+    # --- Learnings command helpers (FR-27) ---------------------------------
+
+    def process_learnings_command(self, args: str) -> str:
+        parts = str(args or "").split()
+        action = parts[0].lower() if parts else "pending"
+        if action in {"view", "show"}:
+            confirm = self.confirm_fn or (
+                None if self.interactive else non_interactive_confirm
+            )
+            if self.interactive and self.confirm_fn is None:
+                confirm = default_confirm
+            try:
+                content = self.memory_store.read_hot_view(approve_view=confirm)
+            except memory_mod.LearningsViewDenied as exc:
+                return f"Learnings: {exc}"
+            return content.text
+        if action in {"approve", "reject"} and len(parts) > 1:
+            learning_id = parts[1]
+            try:
+                if action == "approve":
+                    row = self.memory_store.approve(learning_id)
+                else:
+                    row = self.memory_store.reject(learning_id)
+            except (KeyError, ValueError) as exc:
+                return f"Learnings: {exc}"
+            self._refresh_jit_store()
+            return f"Learnings {learning_id}: {row.get('tier_status')}"
+        if action in {"graduate", "tier0"}:
+            ids = self.memory_store.graduate_tier0()
+            self._refresh_jit_store()
+            return f"Learnings graduated_tier0: {', '.join(ids) or '-'}"
+        if action in {"evict"}:
+            ids = self.memory_store.evict_stale()
+            self._refresh_jit_store()
+            return f"Learnings archived: {', '.join(ids) or '-'}"
+        pending = self.memory_store.pending()
+        if not pending:
+            return "Learnings: tidak ada rule menunggu persetujuan."
+        lines = ["Learnings menunggu persetujuan (/learnings approve <id>):"]
+        for row in pending:
+            lines.append(
+                f"- {row['learning_id']} [{row['category']}] hits={row['hits']} | "
+                f"{row.get('rule_line_scrubbed') or ''}"
+            )
+        return self.vault.scrub("\n".join(lines)).text
+
+    # --- Method bodies for plan/build/cancel/revise -------------------------
+
+    async def _run_planner_and_save(
+        self,
+        *,
+        task_id: str | None,
+        feedback: ScrubbedText | None = None,
+        revision: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        self._switch_lane("planner")
+        response = await self._task_loop()
+        plan = self._save_plan(
+            response,
+            task_id=task_id,
+            feedback=feedback,
+            revision=revision,
+        )
+        self._print_plan(plan)
+        return response, plan
+
+    async def _execute_plan_after_approval(self) -> str:
+        assert self._active_plan is not None
+        self._ensure_plan_task()
+        self._mark_plan_status("executing")
+        self._prepare_executor_build(self._active_plan)
+        self.conn.execute(
+            "UPDATE tasks SET status = 'active' WHERE task_id = ?",
+            (self.task_id,),
+        )
+        self.conn.commit()
+        try:
+            response = await self._task_loop()
+        except EscalationTriggered as exc:
+            return await self._handle_escalation(exc)
+        self._mark_plan_status("completed")
+        self._finish_task("completed")
+        self.print_task_summary()
+        return response if isinstance(response, str) else str(response)
+
+    async def _handle_escalation(self, trigger: EscalationTriggered) -> str:
+        self._escalation_count += 1
+        if self.task_id is not None:
+            db.update_task(
+                self.conn,
+                self.task_id,
+                escalation_count=self._escalation_count,
+                status="active",
+            )
+            self.conn.commit()
+        if self._escalation_count > self._max_escalations():
+            self._finish_task("paused")
+            self.last_turn_failed = True
+            return (
+                f"Guard: max escalations reached ({self._max_escalations()}) "
+                "untuk tugas ini. Permintaan dihentikan."
+            )
+        package = self._build_escalation_package(
+            reason=trigger.reason,
+            error_text=trigger.error_text,
+            signature=trigger.signature,
+            count=trigger.count,
+        )
+        self.memory_roi.record_repeat_error()
+        self._switch_lane("planner")
+        feedback = self.vault.scrub(package)
+        self._lane_states["planner"].messages.append(
+            {"role": "user", "content": feedback.text}
+        )
+        self._record(
+            role="user",
+            content=feedback,
+            task_id=self.task_id,
+            token_estimate=max(1, len(feedback.text) // 4),
+        )
+        try:
+            response = await self._task_loop()
+        except (GuardViolation, RouterError, Exception) as exc:
+            self.last_turn_failed = True
+            self._finish_task("paused")
+            return f"session error: {exc}"
+        plan = self._save_plan(
+            response,
+            task_id=self.task_id,
+            feedback=feedback,
+            revision=True,
+        )
+        self._print_plan(plan)
+        self._finish_task("paused")
+        notice = (
+            f"Eskalasi #{self._escalation_count} ({trigger.reason}): Planner "
+            f"merevisi {plan['plan_id']} menjadi v{plan['version']}. Rencana "
+            "revisi wajib disetujui ulang; gunakan /build untuk menjalankan "
+            "atau /revise <feedback>."
+        )
+        self.console.print(
+            self.vault.scrub(notice).text,
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        return notice
+
+    async def handle_build(self) -> str:
+        if self._closed:
+            raise RuntimeError("session is closed")
+        self.last_turn_failed = False
+        self.last_response_streamed = False
+        if not self._active_plan:
+            message = "Build: belum ada rencana. Gunakan /plan terlebih dahulu."
+            self.console.print(message, markup=False, highlight=False)
+            return message
+        status = str(self._active_plan.get("status") or "")
+        if status not in {"draft", "approved"}:
+            message = f"Build: {self._active_plan.get('plan_id')} berstatus {status}."
+            self.console.print(message, markup=False, highlight=False)
+            return message
+        self._approve_active_plan()
+        try:
+            response = await self._execute_plan_after_approval()
+        except RepeatedErrorLoop as exc:
+            self.last_turn_failed = True
+            self._finish_task("paused")
+            return (
+                f"Loop Guard: {exc}. Berhenti dan menunggu pengguna; "
+                "kirim pesan baru untuk memulai tugas baru."
+            )
+        except GuardViolation as exc:
+            self.last_turn_failed = True
+            self._finish_task("cancelled")
+            return f"Guard: {exc}. Permintaan dihentikan."
+        except RouterError as exc:
+            self.last_turn_failed = True
+            self._finish_task("paused")
+            message = f"9Router error: {exc}"
+            if isinstance(exc, RouterHTTPError) and exc.status_code == 401:
+                message += (
+                    f" (periksa {API_KEY_ENV}: env harus berisi key asli dari "
+                    "dashboard 9Router tanpa tanda kurung; jalankan "
+                    "`delta-harness status` untuk melihat peringatan placeholder)"
+                )
+            return message
+        except Exception as exc:
+            self.last_turn_failed = True
+            self._finish_task("cancelled")
+            return f"session error: {exc}"
+        return response
+
+    def process_build(self) -> str:
+        return asyncio.run(self.handle_build())
+
+    async def _handle_planner_user_message(self, user_message: str) -> str:
+        """Planner-turn path: save PLAN-XX, wait for approval or auto-build."""
+        feedback: ScrubbedText | None = None
+        revision = False
+        if self._plan_awaiting_approval and self._active_plan:
+            revision = True
+            feedback = self.vault.scrub(user_message)
+            task_id = self.task_id
+            if task_id is not None:
+                db.update_task(self.conn, task_id, status="active")
+                self.conn.commit()
+            self._record_user_turn(user_message, task_id=task_id)
+        else:
+            task_id = self._create_task(user_message)
+        try:
+            response, plan = await self._run_planner_and_save(
+                task_id=task_id,
+                feedback=feedback,
+                revision=revision,
+            )
+        except RepeatedErrorLoop as exc:
+            self.last_turn_failed = True
+            self._finish_task("paused")
+            return (
+                f"Loop Guard: {exc}. Berhenti dan menunggu pengguna; "
+                "kirim pesan baru untuk memulai tugas baru."
+            )
+        except GuardViolation as exc:
+            self.last_turn_failed = True
+            self._finish_task("cancelled")
+            return f"Guard: {exc}. Permintaan dihentikan."
+        except RouterError as exc:
+            self.last_turn_failed = True
+            self._finish_task("paused")
+            message = f"9Router error: {exc}"
+            if isinstance(exc, RouterHTTPError) and exc.status_code == 401:
+                message += (
+                    f" (periksa {API_KEY_ENV}: env harus berisi key asli dari "
+                    "dashboard 9Router tanpa tanda kurung; jalankan "
+                    "`delta-harness status` untuk melihat peringatan placeholder)"
+                )
+            return message
+        except Exception as exc:
+            self.last_turn_failed = True
+            self._finish_task("cancelled")
+            return f"session error: {exc}"
+        if not self._require_plan_approval():
+            self._approve_active_plan()
+            try:
+                return await self._execute_plan_after_approval()
+            except RepeatedErrorLoop as exc:
+                self.last_turn_failed = True
+                self._finish_task("paused")
+                return (
+                    f"Loop Guard: {exc}. Berhenti dan menunggu pengguna; "
+                    "kirim pesan baru untuk memulai tugas baru."
+                )
+            except GuardViolation as exc:
+                self.last_turn_failed = True
+                self._finish_task("cancelled")
+                return f"Guard: {exc}. Permintaan dihentikan."
+            except Exception as exc:
+                self.last_turn_failed = True
+                self._finish_task("cancelled")
+                return f"session error: {exc}"
+        self._finish_task("paused")
+        return response if isinstance(response, str) else str(response)
+
+    def activate_planner(self) -> str:
+        self._switch_lane("planner")
+        return f"Lane Planner aktif ({self.active_model_id})."
+
+    def activate_executor(self) -> str:
+        self._switch_lane("executor")
+        return f"Lane Executor aktif ({self.active_model_id})."
+
+    def cancel_plan(self) -> str:
+        if self._active_plan is None or not self._cancel_active_plan():
+            return "Tidak ada rencana aktif untuk dibatalkan."
+        if self.task_id is not None:
+            self._finish_task("cancelled")
+        return (
+            f"Rencana {self._active_plan.get('plan_id')} dibatalkan; Executor "
+            "tidak dipanggil."
+        )
+
+    def process_cancel(self) -> str:
+        return self.cancel_plan()
+
+    async def handle_new(self) -> str:
+        path = await self.write_handoff_checkpoint()
+        old_session_id = self.session_id
+        new_session_id = f"S-{uuid.uuid4().hex[:12]}"
+        self.conn.execute(
+            "UPDATE sessions SET status = 'completed', total_turns = ?, "
+            "total_tokens_used = ?, "
+            "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+            "WHERE session_id = ?",
+            (
+                self.total_turns,
+                int(round(self.guard.session_budget_used)),
+                old_session_id,
+            ),
+        )
+        self.conn.commit()
+        self.session_id = new_session_id
+        db.insert_session(
+            self.conn,
+            session_id=new_session_id,
+            pinned_prefix_hash=self._lane_states[self._active_lane].pinned_prefix_hash,
+            active_mode="coding",
+            status="active",
+        )
+        self.conn.commit()
+        self._persist_lane_bindings()
+        for lane_name in ("planner", "executor"):
+            state = self._lane_states[lane_name]
+            state.messages = [
+                {
+                    "role": "system",
+                    "content": self.vault.scrub(state.system_prompt).text,
+                }
+            ]
+            state.turn_counter = 0
+        self._active_lane = "executor"
+        self._sync_active_lane_properties()
+        self.total_turns = 0
+        self.task_id = None
+        self._active_plan = None
+        self._plan_awaiting_approval = False
+        self._escalation_count = 0
+        self._refresh_checkpoint_epoch()
+        return f"Checkpoint ditulis ke {path.name}. Sesi baru: {new_session_id}"
+
+    def process_new(self) -> str:
+        return asyncio.run(self.handle_new())
+
+    async def handle_handoff(self) -> str:
+        path = await self.write_handoff_checkpoint()
+        return f"Checkpoint ditulis ulang ke {path}"
+
+    def process_handoff(self) -> str:
+        return asyncio.run(self.handle_handoff())
+
+    def process_explore(self, question: str) -> str:
+        return asyncio.run(self.explore(question))
+
+    def process_revise(self, feedback: str) -> str:
+        if (
+            not self._active_plan
+            or str(self._active_plan.get("status") or "") not in {"draft", "approved"}
+        ):
+            return "Revisi: belum ada rencana draft yang menunggu persetujuan."
+        if str(self._active_plan.get("status") or "") == "approved":
+            return "Revisi: rencana sudah disetujui; jalankan /build atau /cancel."
+        return asyncio.run(self._handle_planner_user_message(feedback))
+
+    async def handle_slash_command(self, command: str) -> str | None:
+        """Handle a recognized slash command; return output or None if unknown."""
+        stripped = str(command or "").strip()
+        if not stripped.startswith("/"):
+            return None
+        parts = stripped.split(None, 1)
+        name = parts[0].lower()
+        args = parts[1].strip() if len(parts) > 1 else ""
+        if name == "/plan":
+            self.activate_planner()
+            if not args:
+                return f"Lane Planner aktif ({self.active_model_id})."
+            return await self.handle_user_message(args)
+        if name == "/build":
+            if args:
+                return (
+                    "Format: /build tanpa argumen. Rencana yang menunggu "
+                    "persetujuan akan dijalankan lewat Executor."
+                )
+            if not self.interactive:
+                self.last_turn_failed = True
+                return (
+                    "Build ditolak: mode non-interaktif tidak boleh "
+                    "auto-approve rencana. Setujui secara eksplisit lewat sesi "
+                    "interaktif."
+                )
+            return await self.handle_build()
+        if name == "/planner":
+            if not args:
+                self._switch_lane("planner")
+                return f"Lane Planner aktif ({self.active_model_id})."
+            if not self.set_lane_model("planner", args):
+                return f"Model Planner tetap {args}."
+            return f"Model Planner diganti ke {args}; lane Planner di-flush (model_swap)."
+        if name == "/executor":
+            if not args:
+                self._switch_lane("executor")
+                return f"Lane Executor aktif ({self.active_model_id})."
+            if not self.set_lane_model("executor", args):
+                return f"Model Executor tetap {args}."
+            return f"Model Executor diganti ke {args}; lane Executor di-flush (model_swap)."
+        if name == "/swap":
+            p_model, e_model, changed = self.swap_lane_models()
+            if not changed:
+                return "Model Planner dan Executor sama; tidak ada swap."
+            return (
+                f"Model ditukar: Planner={e_model}, Executor={p_model} "
+                "(kedua lane di-flush model_swap)."
+            )
+        if name in {"/revise", "/feedback"}:
+            if not args:
+                return "Format: /revise <feedback>"
+            if (
+                not self._active_plan
+                or str(self._active_plan.get("status") or "") != "draft"
+            ):
+                return "Revisi: belum ada rencana draft yang menunggu persetujuan."
+            return await self._handle_planner_user_message(args)
+        if name == "/cancel":
+            return self.cancel_plan()
+        if name == "/handoff":
+            return await self.handle_handoff()
+        if name == "/new":
+            return await self.handle_new()
+        if name == "/explore":
+            if not args:
+                return "Format: /explore <pertanyaan>"
+            return await self.explore(args)
+        if name == "/learnings":
+            return self.process_learnings_command(args)
+        return None
+
+    def process_command(self, command: str) -> str | None:
+        return asyncio.run(self.handle_slash_command(command))
+
+    # Friendly sync aliases for direct session callers/tests.
+    def handoff(self) -> str:
+        return self.process_handoff()
+
+    def new_session(self) -> str:
+        return self.process_new()
+
+    def revise_plan(self, feedback: str) -> str:
+        return self.process_revise(feedback)
+
+    def approve_plan(self) -> str:
+        return self.process_build()
 
     @staticmethod
     def _stream_safe_cut(text: str) -> int:
@@ -970,6 +2600,7 @@ class HarnessSession:
         token_estimate: int = 0,
     ) -> int:
         self._turn_counter += 1
+        self._active_state.turn_counter = self._turn_counter
         db.insert_execution_transcript(
             self.conn,
             session_id=self.session_id,
@@ -978,7 +2609,11 @@ class HarnessSession:
             role=role,
             content_scrubbed=content,
             lane=self.lane,
-            agent_role=self.lane,
+            agent_role=(
+                self.active_role
+                if self.lane in ("planner", "executor")
+                else self.lane
+            ),
             included_in_window=1,
             token_estimate=token_estimate,
             tool_calls_json_scrubbed=tool_calls_json,
@@ -989,6 +2624,9 @@ class HarnessSession:
         return self._turn_counter
 
     def _create_task(self, user_message: str) -> str:
+        if not self._subagent_runtime:
+            self._active_plan = None
+            self._plan_awaiting_approval = False
         scrubbed_user = self.vault.scrub(user_message)
         task_id = f"T-{uuid.uuid4().hex[:12]}"
         db.insert_task(
@@ -998,21 +2636,39 @@ class HarnessSession:
         self.task_id = task_id
         self.guard.reset_task(task_id)
         self.task_summary.reset()
-        self.messages.append({"role": "user", "content": scrubbed_user.text})
+        self.memory_roi.reset_task()
+        self._escalation_count = 0
+        self._pending_escalation = None
+        self._last_tool_error_signature = None
+        self._last_tool_error_count = 0
+        self._planner_revision_feedback = None
+        self._record_user_turn(user_message, task_id=task_id)
+        return task_id
+
+    def _record_user_turn(
+        self, user_message: str, *, task_id: str | None = None
+    ) -> ScrubbedText:
+        scrubbed_user = self.vault.scrub(user_message)
+        self._active_state.messages.append(
+            {"role": "user", "content": scrubbed_user.text}
+        )
         self._record(
             role="user",
             content=scrubbed_user,
             task_id=task_id,
             token_estimate=max(1, len(scrubbed_user.text) // 4),
         )
-        return task_id
+        return scrubbed_user
 
     def _finish_task(self, status: str) -> None:
         if self.task_id is None:
             return
-        self.conn.execute(
-            "UPDATE tasks SET status = ?, budget_used = ? WHERE task_id = ?",
-            (status, int(round(self.guard.task_budget_used)), self.task_id),
+        db.update_task(
+            self.conn,
+            self.task_id,
+            status=status,
+            budget_used=int(round(self.guard.task_budget_used)),
+            escalation_count=self._escalation_count,
         )
         self.conn.commit()
 
@@ -1173,8 +2829,17 @@ class HarnessSession:
             text = text[-24_000:]
         return text
 
+    def _refresh_jit_store(self) -> None:
+        self.jit_store = jit_rules.JitRuleStore.from_workspace(
+            self.workspace, self.config
+        ).with_memory_learnings(self.conn, self.workspace, self.vault, self.config)
+
     def _ensure_jit_rules(self) -> None:
-        limit = max(0, int(self.jit_store.top_k))
+        self.memory_roi.record_session_budget(self.guard.session_budget_used)
+        limit = self.memory_roi.effective_top_k(
+            max(0, int(self.jit_store.top_k)),
+            budget_tokens=int(self.guard.session_budget_used),
+        )
         if limit <= 0 or not self.jit_store.cards:
             return
         active = self._active_jit_card_ids()
@@ -1191,10 +2856,12 @@ class HarnessSession:
             scrubbed = self.vault.scrub(
                 card.render(), origin_path=self.workspace / card.source
             )
+            token_estimate = max(1, len(scrubbed.text) // 4)
+            self.memory_roi.record_injection(token_estimate)
             self._record(
                 role="system_jit",
                 content=scrubbed,
-                token_estimate=max(1, len(scrubbed.text) // 4),
+                token_estimate=token_estimate,
             )
 
 
@@ -1227,6 +2894,7 @@ class HarnessSession:
                 name = str(function.get("name") or "")
                 self._tool_categories[call_id] = awareness.classify_tool(name)
                 arguments_raw = function.get("arguments")
+                arguments: dict[str, Any] = {}
                 error: str | None = None
                 tool_succeeded = False
                 try:
@@ -1252,6 +2920,18 @@ class HarnessSession:
                     error = normalize_error(f"invalid_json:{name}:{exc}")
                 else:
                     try:
+                        if name in {"write_file", "replace_text", "patch_symbol"}:
+                            tier0_text = str(
+                                arguments.get("content")
+                                or arguments.get("new_text")
+                                or arguments.get("new_code_or_diff")
+                                or ""
+                            )
+                            warnings = self.memory_store.tier0_warnings(tier0_text)
+                            if warnings:
+                                raise ToolError(
+                                    warnings[0], code="tier0_learning"
+                                )
                         result = execute_tool_call(
                             name,
                             arguments,
@@ -1289,16 +2969,38 @@ class HarnessSession:
                 self._record(
                     role="tool",
                     content=result_scrubbed,
+                    task_id=self.task_id,
                     tool_call_id=call_id,
                     token_estimate=max(1, len(result_scrubbed.text) // 4),
                 )
                 if error is None:
                     error = self._tool_result_error(name, result_scrubbed.text)
                 if error is not None:
-                    self.guard.check_error(error)
+                    self._record_learning(
+                        error,
+                        tool=name or None,
+                        arguments=arguments,
+                    )
+                    count = self.guard.check_error(error)
+                    if self._executor_plan_active():
+                        self.memory_roi.record_repeat_error()
+                        conflict = self._is_plan_conflict(
+                            f"{error} {result_scrubbed.text}"
+                        )
+                        if conflict or count >= self._escalation_threshold():
+                            self._queue_escalation(
+                                reason="plan_conflict" if conflict else "same_error",
+                                error_text=result_scrubbed.text,
+                                signature=normalize_error(error),
+                                count=count,
+                            )
         self._pending_tier0_saved_tokens_est += int(
             precompile_metrics.get("tier0_saved_tokens_est", 0)
         )
+        if self._pending_escalation is not None:
+            payload = dict(self._pending_escalation)
+            self._pending_escalation = None
+            raise EscalationTriggered(**payload)
 
     async def _task_loop(self) -> str:
         while True:
@@ -1392,7 +3094,11 @@ class HarnessSession:
             chat_kwargs: dict[str, Any] = {
                 "messages": [dict(message) for message in capsule_messages],
                 "role": self.active_role,
-                "tools": self.tool_schemas,
+                "tools": (
+                    self.tool_schemas
+                    if self.lane in ("planner", "executor")
+                    else self.tool_schemas
+                ),
                 "session_id": self.session_id,
                 "project_hash": self.project_hash,
                 "task_id": self.task_id,
@@ -1403,8 +3109,13 @@ class HarnessSession:
                 "esgl_saved_tokens_est": esgl_saved_tokens_est,
                 "rehydration_count": self._pending_rehydration_count,
             }
-            if self.model_override:
-                chat_kwargs["model"] = self.model_override
+            base_binding = (
+                self._base_planner_binding
+                if self.lane == "planner"
+                else self._base_executor_binding
+            )
+            if self.active_model_id != str(base_binding.model_id):
+                chat_kwargs["model"] = self.active_model_id
             self._streamed_parts = []
             self._stream_pending = ""
             self._stream_prefix_printed = False
@@ -1450,10 +3161,11 @@ class HarnessSession:
             content_scrubbed = self.vault.scrub(str(raw_content))
             raw_tool_calls = getattr(result, "tool_calls", None) or None
             if not raw_tool_calls:
-                self.last_response_streamed = bool(
+                last_response_streamed = bool(
                     self._streamed_parts
                     and "".join(self._streamed_parts) == content_scrubbed.text
                 )
+                self.last_response_streamed = last_response_streamed
                 self.messages.append(
                     {"role": "assistant", "content": content_scrubbed.text}
                 )
@@ -1462,6 +3174,16 @@ class HarnessSession:
                     content=content_scrubbed,
                     token_estimate=max(1, len(content_scrubbed.text) // 4),
                 )
+                if (
+                    self._executor_plan_active()
+                    and self._is_plan_conflict(content_scrubbed.text)
+                ):
+                    raise EscalationTriggered(
+                        reason="plan_conflict",
+                        error_text=content_scrubbed.text,
+                        signature=normalize_error(content_scrubbed.text),
+                        count=1,
+                    )
                 return content_scrubbed.text
 
             normalized_calls: list[dict[str, Any]] = []
@@ -1512,9 +3234,18 @@ class HarnessSession:
             return ""
         self.last_turn_failed = False
         self.last_response_streamed = False
+        stripped = str(user_message).strip()
+        if stripped.startswith("/"):
+            handled = await self.handle_slash_command(stripped)
+            if handled is not None:
+                return handled
+        if self.lane == "planner":
+            return await self._handle_planner_user_message(stripped)
         self._create_task(user_message)
         try:
             response = await self._task_loop()
+        except EscalationTriggered as exc:
+            return await self._handle_escalation(exc)
         except RepeatedErrorLoop as exc:
             self.last_turn_failed = True
             self._finish_task("paused")
@@ -1968,6 +3699,22 @@ def run_session(
                         continue
                     session.print_usage(usage_days)
                     continue
+                if command.startswith("/"):
+                    handled = session.process_command(command)
+                    if handled is not None:
+                        if session.last_turn_failed:
+                            exit_code = 1
+                        if command.split(None, 1)[0].lower() == "/build" and session.last_response_streamed:
+                            pass
+                        else:
+                            console.print(
+                                handled,
+                                markup=False,
+                                highlight=False,
+                                soft_wrap=True,
+                            )
+                        outputs.append(handled)
+                        continue
                 response = session.process_message(user_input)
                 if session.last_turn_failed:
                     exit_code = 1

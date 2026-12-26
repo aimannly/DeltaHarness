@@ -13,6 +13,7 @@ import math
 import os
 import re
 import subprocess
+import tomllib
 import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -621,6 +622,70 @@ def _collect_lockfile_hashes(root_str: str) -> frozenset[str]:
     return frozenset(hashes)
 
 
+def _load_custom_patterns_file(
+    path: str | os.PathLike[str] | None,
+) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """Load user TOML vault patterns; missing or invalid files are ignored."""
+    if path is None:
+        return ()
+    pattern_path = Path(path)
+    try:
+        if not pattern_path.is_file():
+            return ()
+        data = tomllib.loads(pattern_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return ()
+    if not isinstance(data, Mapping):
+        return ()
+    raw_entries: Any = None
+    for key in ("patterns", "custom_patterns"):
+        if key in data:
+            raw_entries = data[key]
+            break
+    if raw_entries is None:
+        # Also accept a top-level [[rules]] list using name/regex entries.
+        raw_entries = data.get("rules")
+    if raw_entries is None:
+        return ()
+
+    entries: list[tuple[str, Any]] = []
+    if isinstance(raw_entries, Mapping):
+        entries = [(str(name), value) for name, value in raw_entries.items()]
+    elif isinstance(raw_entries, list):
+        entries = [
+            (str(item.get("name") or f"pattern-{index}"), item)
+            for index, item in enumerate(raw_entries, start=1)
+            if isinstance(item, Mapping)
+        ]
+    else:
+        return ()
+
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    for name, value in entries:
+        regex_text: Any = None
+        flags_text = ""
+        if isinstance(value, str):
+            regex_text = value
+        elif isinstance(value, Mapping):
+            regex_text = value.get("regex", value.get("pattern"))
+            flags_text = str(value.get("flags") or "")
+        if not isinstance(regex_text, str) or not regex_text:
+            continue
+        flags = 0
+        lowered = flags_text.lower()
+        if "i" in lowered or "ignorecase" in lowered:
+            flags |= re.IGNORECASE
+        if "m" in lowered or "multiline" in lowered:
+            flags |= re.MULTILINE
+        if "s" in lowered or "dotall" in lowered:
+            flags |= re.DOTALL
+        try:
+            compiled.append((name, re.compile(regex_text, flags)))
+        except re.error:
+            continue
+    return tuple(compiled)
+
+
 def _canonical_path(path: str | os.PathLike[str]) -> str:
     raw = os.fspath(path)
     try:
@@ -644,12 +709,32 @@ class LocalTokenVault:
         base64_min_length: int = 20,
         include_repo_git_shas: bool = True,
         include_lockfile_hashes: bool = True,
+        custom_patterns_file: str | os.PathLike[str] | None = None,
+        custom_patterns: Iterable[str] = (),
     ) -> None:
         self._secrets: dict[str, str] = {}
         self._placeholders: dict[str, str] = {}
         self._origins: dict[str, set[str]] = {}
         self._allowlist_exact: set[str] = set()
         self._allowlist_lower: set[str] = set()
+        root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+        resolved_patterns_file: str | os.PathLike[str] | None = custom_patterns_file
+        if custom_patterns_file is not None:
+            candidate_path = Path(custom_patterns_file)
+            if not candidate_path.is_absolute():
+                resolved_patterns_file = root / candidate_path
+        self._custom_patterns: list[tuple[str, re.Pattern[str]]] = list(
+            _load_custom_patterns_file(resolved_patterns_file)
+        )
+        for index, raw_pattern in enumerate(custom_patterns, start=1):
+            if not isinstance(raw_pattern, str) or not raw_pattern:
+                continue
+            try:
+                self._custom_patterns.append(
+                    (f"custom-{index}", re.compile(raw_pattern))
+                )
+            except re.error:
+                continue
         self._next_id = 1
         self.refresh_next_id()
         self._hex_entropy_min = redact_entropy_min_hex
@@ -657,7 +742,6 @@ class LocalTokenVault:
         self._hex_min_length = hex_min_length
         self._base64_min_length = base64_min_length
 
-        root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
         self._repo_root = root
         if include_repo_git_shas:
             for sha in _collect_git_shas(str(root)):
@@ -707,6 +791,12 @@ class LocalTokenVault:
         origin = _canonical_path(origin_path) if origin_path is not None else None
 
         candidates: list[tuple[int, int, int]] = []  # (start, end, priority)
+
+        for _name, custom_pattern in self._custom_patterns:
+            for match in custom_pattern.finditer(cleaned):
+                if match.start() == match.end():
+                    continue
+                candidates.append((match.start(), match.end(), 4))
 
         if "://" in cleaned and "@" in cleaned:
             for match in _CREDENTIAL_URL_RE.finditer(cleaned):
@@ -886,6 +976,10 @@ class LocalTokenVault:
 
     def known_placeholders(self) -> list[str]:
         return sorted(self._secrets)
+
+    @property
+    def custom_pattern_count(self) -> int:
+        return len(self._custom_patterns)
 
     def refresh_next_id(self) -> None:
         """Ensure ``_next_id`` is at least one above every placeholder issued

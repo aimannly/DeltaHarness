@@ -59,6 +59,7 @@ _MAX_SOURCE_BYTES = 262_144
 _MAX_CARD_CHARS = 1_400
 _MAX_CARD_LINES = 18
 _MAX_KEYWORDS = 12
+_MAX_RULE_LINE_CHARS = 240
 
 _RISK_WEIGHTS = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -854,6 +855,100 @@ class JitRuleStore:
             top_k=_resolve_top_k(config),
         )
 
+    @classmethod
+    def from_cards(
+        cls,
+        cards: Sequence[RuleCard],
+        *,
+        top_k: int = DEFAULT_TOP_K,
+    ) -> "JitRuleStore":
+        return cls(cards=tuple(cards), top_k=max(0, int(top_k)))
+
+    def with_memory_learnings(
+        self,
+        conn: Any,
+        workspace: str | Path,
+        vault: LocalTokenVault,
+        config: Mapping[str, Any] | None = None,
+    ) -> "JitRuleStore":
+        """Merge SQLite ``hot_md`` learnings as bounded rule cards."""
+        memory_cfg = _config_section(config, "memory")
+        learnings_file = str(memory_cfg.get("learnings_file", "AGENT_LEARNINGS.md"))
+        rows = conn.execute(
+            "SELECT learning_id, rule_line_scrubbed, scope_tags "
+            "FROM agent_learnings WHERE tier_status = 'hot_md' "
+            "ORDER BY hits DESC, last_hit_at DESC, learning_id ASC"
+        ).fetchall()
+        existing_ids = {card.card_id for card in self.cards}
+        existing_learning_bodies = {
+            card.body.strip()
+            for card in self.cards
+            if Path(card.source).name.casefold() == Path(learnings_file).name.casefold()
+        }
+        extra: list[RuleCard] = []
+        for row in rows:
+            learning_id = str(row[0])
+            anchor = f"learning-{learning_id}"
+            if f"{learnings_file}#{anchor}" in existing_ids:
+                continue
+            rule_text = str(row[1] or "").strip()
+            if not rule_text:
+                continue
+            scrubbed = vault.scrub(rule_text[:_MAX_RULE_LINE_CHARS])
+            if scrubbed.text.strip() in existing_learning_bodies:
+                continue
+            tags = str(row[2] or "")
+            globs: list[str] = []
+            language_tokens = {
+                "py": ("*.py", "**/*.py"),
+                "js": ("*.js", "**/*.js", "*.jsx", "**/*.jsx"),
+                "ts": ("*.ts", "**/*.ts", "*.tsx", "**/*.tsx"),
+                "ps": ("*.ps1", "**/*.ps1"),
+                "json": ("*.json", "**/*.json"),
+                "toml": ("*.toml", "**/*.toml"),
+                "md": ("*.md", "**/*.md"),
+            }
+            keywords: list[str] = []
+            for token in tags.split(","):
+                cleaned = token.strip().lower()
+                if not cleaned:
+                    continue
+                if cleaned in language_tokens:
+                    globs.extend(language_tokens[cleaned])
+                else:
+                    keywords.append(cleaned)
+            inferred = _infer_keywords(learnings_file, scrubbed.text)
+            merged_keywords: list[str] = []
+            seen: set[str] = set()
+            for item in (*keywords, *inferred):
+                key = item.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    merged_keywords.append(item)
+            extra.append(
+                RuleCard(
+                    source=learnings_file,
+                    anchor=anchor,
+                    title=f"Learning {learning_id}",
+                    body=scrubbed.text,
+                    globs=tuple(dict.fromkeys(globs)),
+                    keywords=tuple(merged_keywords[:_MAX_KEYWORDS]),
+                    risk_level="medium",
+                    always_on=False,
+                )
+            )
+        if not extra:
+            return self
+        return JitRuleStore(
+            cards=(*self.cards, *extra),
+            top_k=self.top_k,
+        )
+
+    def effective_top_k(self, override: int | None = None) -> int:
+        if override is not None:
+            return max(0, int(override))
+        return max(0, int(self.top_k))
+
     def select(
         self,
         text: str = "",
@@ -862,7 +957,7 @@ class JitRuleStore:
         top_k: int | None = None,
         exclude_ids: Iterable[str] = (),
     ) -> list[RuleCard]:
-        limit = self.top_k if top_k is None else max(0, int(top_k))
+        limit = self.effective_top_k(top_k)
         if limit <= 0 or not self.cards:
             return []
         text_value = str(text or "")

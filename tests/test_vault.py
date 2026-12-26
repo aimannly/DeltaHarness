@@ -944,3 +944,65 @@ def test_keyword_plural_forms_are_redacted(text: str) -> None:
     assert "abcdefgh12345678" not in result.text
     assert "abcdefghijklmnop1234" not in result.text
     assert PLACEHOLDER_RE.search(result.text)
+
+
+def test_custom_toml_patterns_redact_and_preserve_origin_writeback(tmp_path: Path) -> None:
+    patterns = tmp_path / "vault_patterns.toml"
+    patterns.write_text(
+        '[[patterns]]\nname = "internal-ticket"\nregex = "TKT-[A-Z]{2}-[0-9]{4}"\n',
+        encoding="utf-8",
+    )
+    vault = make_vault(custom_patterns_file=patterns)
+    assert vault.custom_pattern_count == 1
+    origin = tmp_path / "ticket.txt"
+    origin.write_text("", encoding="utf-8")
+    other = tmp_path / "other.txt"
+    other.write_text("", encoding="utf-8")
+    scrubbed = vault.scrub("ticket TKT-AB-1234", origin_path=origin)
+    assert "TKT-AB-1234" not in scrubbed.text
+    assert "[SEC_01]" in scrubbed.text
+    assert vault.restore_for_write(scrubbed, origin) == "ticket TKT-AB-1234"
+    with pytest.raises(WriteBackViolation):
+        vault.restore_for_write(scrubbed, other)
+    with pytest.raises(WriteBackViolation):
+        vault.restore_for_shell(scrubbed)
+
+
+def test_custom_patterns_missing_invalid_and_empty_are_ignored(tmp_path: Path) -> None:
+    missing = make_vault(custom_patterns_file=tmp_path / "missing.toml")
+    assert missing.custom_pattern_count == 0
+
+    invalid = tmp_path / "invalid.toml"
+    invalid.write_text("this is = [not toml", encoding="utf-8")
+    assert make_vault(custom_patterns_file=invalid).custom_pattern_count == 0
+
+    bad_regex = tmp_path / "bad_regex.toml"
+    bad_regex.write_text(
+        '[[patterns]]\nname = "bad"\nregex = "("\n', encoding="utf-8"
+    )
+    vault = make_vault(custom_patterns_file=bad_regex)
+    assert vault.custom_pattern_count == 0
+    assert vault.scrub("normal text").text == "normal text"
+
+    zero_width = tmp_path / "zero.toml"
+    zero_width.write_text(
+        '[[patterns]]\nname = "empty"\nregex = "x*"\n', encoding="utf-8"
+    )
+    zero_vault = make_vault(custom_patterns_file=zero_width)
+    assert zero_vault.scrub("plain").text == "plain"
+
+
+def test_custom_toml_flags_and_inline_patterns(tmp_path: Path) -> None:
+    patterns = tmp_path / "flags.toml"
+    patterns.write_text(
+        '[patterns]\n'
+        'token_like = { regex = "cust_[0-9a-f]{8}", flags = "i" }\n',
+        encoding="utf-8",
+    )
+    vault = make_vault(custom_patterns_file=patterns)
+    result = vault.scrub("CUST_ABCDEF12")
+    assert "CUST_ABCDEF12" not in result.text
+    assert PLACEHOLDER_RE.search(result.text)
+
+    inline = make_vault(custom_patterns=["XYZ-[0-9]{3}"])
+    assert "XYZ-777" not in inline.scrub("code XYZ-777").text

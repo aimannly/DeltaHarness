@@ -4,12 +4,14 @@ Harness coding single-lane hemat token untuk Windows, dengan gateway lokal **9Ro
 (`http://localhost:20128/v1`, kompatibel OpenAI Chat Completions).
 
 Fitur inti mencakup adapter 9Router dengan streaming/retry/fallback dan telemetri,
-ledger SQLite, Action Receipts (`RCPT-XX`), Tier 0 pre-compiler, Local Token Vault,
-Path Guard, Guard anggaran/loop/konteks, kapsul konteks 3-layer dengan resume sesi,
-CLI/TUI dengan Meter Token, AST Zoom Lens (`read_zoom`) multi-simbol, `patch_symbol`,
-`ripgrep`, repo map L0, JIT Rule Injector, laporan usage `/usage` (FR-14), serta
-kesadaran token/budget (FR-16..20). Fase `v0.4` juga memperkuat hardening
-vault, SSE, telemetri, dan alur streaming dari temuan audit.
+ledger SQLite, Action Receipts (`RCPT-XX`), Tier 0 pre-compiler, Local Token Vault
+(termasuk pola TOML kustom), Path Guard, Guard anggaran/loop/konteks, kapsul konteks
+3-layer dengan resume sesi, CLI/TUI dengan Meter Token, AST Zoom Lens (`read_zoom`)
+multi-simbol, `patch_symbol`, `ripgrep`, repo map L0, JIT Rule Injector, laporan
+usage `/usage` (FR-14), kesadaran token/budget (FR-16..20), dual-lane
+Planner–Executor dengan plan approval dan eskalasi (FR-28/29), subagent eksplorasi
+`/explore` (FR-13), handoff/checkpoint via `worker_free` (FR-10/26), serta
+auto-learnings dengan promotion gate (FR-27).
 
 ## Prasyarat
 
@@ -48,7 +50,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**641 passed, 1 skipped**.
+**668 passed, 1 skipped**.
 
 ## Menjalankan CLI/TUI
 
@@ -75,8 +77,24 @@ uv run delta-harness --help
   `paused`, dan `cancelled` (termasuk saat `KeyboardInterrupt`/`CancelledError`).
 - `--non-interactive` atau `-p/--prompt` hanya untuk query non-shell; perintah
   shell dan path terproteksi tetap ditolak bila tidak ada konfirmasi manual.
-- Slash command interaktif: `/usage [1|7|14|30]` dan `/context` (keduanya lokal,
-  tidak memanggil LLM).
+- Slash command interaktif:
+  - `/context` dan `/usage [1|7|14|30]` lokal tanpa memanggil LLM.
+  - `/planner [model_id]`, `/executor [model_id]`, `/swap` mengganti model per lane;
+    perubahan model memicu epoch flush `model_swap` hanya pada lane yang berubah.
+  - `/plan [goal]` mengaktifkan lane Planner (read-only, tool eksplorasi saja),
+    menghasilkan `PLAN-XX` draft yang disimpan di `plan_artifacts`; `/build`
+    menyetujui dan menjalankan lewat Executor dengan konteks hanya PLAN + file
+    target (Zero Replay Tax), `/revise <feedback>` membuat versi baru, `/cancel`
+    membatalkan tanpa memanggil Executor. Mode non-interaktif tidak
+    auto-approve `/build`.
+  - `/handoff` dan `/new` memanggil `worker_free` untuk menulis ulang
+    `AGENTS_CHECKPOINT.md` (5 blok, ~600 token/~60 baris); `/new` juga merotasi
+    ke sesi baru yang memuat checkpoint di Turn 1.
+  - `/explore <pertanyaan>` menjalankan subagent read-only dan hanya memasukkan
+    ringkasan (scrubbed) ke konteks utama sambil mencatat `agent_tasks`.
+  - `/learnings [pending|view|approve <id>|reject <id>|graduate|evict]` mengelola
+    rule `agent_learnings`; menampilkan `AGENT_LEARNINGS.md` butuh persetujuan
+    eksplisit.
 - Output streaming selalu discrub vault; token yang berpotensi menjadi bagian
   secret ditahan sampai aman, sehingga secret yang terpecah antar-chunk tidak
   bocor ke konsol.
@@ -186,40 +204,48 @@ uv run delta-harness usage --days 1 --today 2026-12-24 --rate 16000
 - `TaskTokenSummary` mencetak total token task beserta 3 sumber terbesar saat task
   selesai.
 
-## Belum diimplementasikan pada `v0.4`
+## Planner–Executor, memori & fitur lanjutan `v0.4`
 
-Beberapa FR berprioritas `P2` untuk Fase 4 **belum** diimplementasikan penuh di
-`v0.4.0`. Bagian ini mencatat batas kemampuan sebenarnya agar tidak disalahartikan
-sebagai fitur yang sudah aktif:
+- **FR-28 — Swappable model binding per lane**: lane `planner` dan `executor`
+  memiliki model, pinned prefix, epoch, capsule, dan transcript sendiri;
+  binding disimpan di tabel `lane_bindings` dan dipulihkan saat resume. Sesi
+  single-lane lama tetap kompatibel (validasi `sessions.pinned_prefix_hash`
+  dan migrasi additive).
+- **FR-29 — Plan approval & eskalasi**: Planner dibatasi ke `inspect_receipt`,
+  `rehydrate_ref`, `read_zoom` (L0–L2), dan `ripgrep` di schema maupun runtime.
+  Plan artifact `PLAN-XX` dipotong sesuai `max_plan_tokens`, discrub vault, dan
+  wajib disetujui lewat `/build`. Eskalasi otomatis terjadi pada error sama
+  kedua (atau konflik rencana/kode), maksimal `max_escalations` per tugas;
+  rencana revisi kembali ke status draft dan wajib disetujui ulang, sementara
+  kegagalan ketiga dengan error sama dihentikan Loop Guard.
+- **FR-10/FR-26 — Handoff & checkpoint**: `/handoff`/`/new` memanggil
+  `worker_free` dan menimpa `AGENTS_CHECKPOINT.md` secara atomik dengan 5 blok
+  terbatas. Checkpoint tetap dibaca sekali di Turn 1 (Blok 2) dan dilepas
+  setelah Epoch Flush pertama. Penyelesaian task normal tidak menambah panggilan
+  LLM.
+- **FR-13 — `/explore`**: subagent memakai role `subagent` di lane `worker`
+  dengan tool read-only; hanya ringkasan scrubbed yang masuk konteks utama dan
+  baris `agent_tasks` dicatat.
+- **FR-27 — Auto-learnings**: `compiler/memory.py` mencatat error
+  ter-normalisasi ke SQLite (cold), mengusulkan rule setelah ≥2 hit atau 1 hit
+  untuk kategori fatal (`deprecated_api`, `runtime_env`, `security`), dan hanya
+  menulis rule yang disetujui ke `AGENT_LEARNINGS.md` (hard cap 30, eviction
+  berbasis 60 hari, graduasi Tier 0 setelah 3 hit, ROI guard menurunkan `top_k`
+  5→2 bila injeksi >3% budget sesi tanpa penurunan repeat error).
+- **Pola vault kustom**: `vault.custom_patterns_file` (TOML) dimuat ke
+  `LocalTokenVault` sebagai kandidat redaksi dengan perlindungan write-back
+  origin-aware; file hilang atau regex/TOML invalid diabaikan.
 
-- **FR-10 — Worker Handoff Automation (`/handoff`)**: belum ada. Perintah
-  `/handoff` tidak dikenali; `worker_free` hanya tersedia sebagai
-  binding model di router/config dan tidak dipanggil CLI untuk menulis ulang
-  ringkasan ke `AGENTS_CHECKPOINT.md`.
-- **FR-13 — Subagent Eksplorasi**: belum ada. Semua tool berjalan di sesi
-  single-lane utama; tidak ada subagent eksplorasi yang hanya mengembalikan
-  ringkasan ke konteks utama.
-- **FR-26 — Auto-Checkpoint (`AGENTS_CHECKPOINT.md`)**: parsial. Pembacaan
-  *read-once* di Turn 1 sesi baru (Blok 2, dibatasi ~600 token/~60 baris, dilepas
-  setelah Epoch Flush pertama) sudah berjalan, tetapi overwrite otomatis di batas
-  fase via `worker_free` belum ada; harness tidak pernah menulis file checkpoint.
-- **FR-27 — Auto-Learnings (`AGENT_LEARNINGS.md`)**: belum ada. Skema SQLite
-  (`agent_learnings`), helper insert, dan ekspornya sudah tersedia sebagai
-  placeholder, dan `AGENT_LEARNINGS.md` yang dibuat manual dapat dibaca JIT Rule
-  Injector; namun penyimpanan dingin, promotion gate + persetujuan pengguna, hard
-  cap 30 rule, auto-eviction, dan graduasi Tier 0 belum diimplementasikan.
-- **FR-28 — Swappable Planner & Executor Model Binding**: belum ada. Perintah
-  `/planner`, `/executor`, dan `/swap` tidak tersedia; sesi tetap single-lane
-  (`lane = executor`) dengan model dipilih saat sesi dibuat (`--model` atau
-  `models.default_single_lane_role`). Kunci config `models.planner` dan
-  `planner_executor` ada, tetapi tidak ada pergantian model per peran saat sesi
-  berjalan maupun jaminan prefix cache per lane.
-- **FR-29 — Dual-Lane Context & Plan Approval Gate**: belum ada. Planner
-  *read-only* yang menghasilkan `PLAN-XX`, gerbang persetujuan
-  `require_plan_approval`, dan auto-eskalasi anti ping-pong belum berjalan;
-  tabel `plan_artifacts` hanya tersedia untuk skema/ekspor.
+## Belum diimplementasikan / batasan
+
 - **FR-25 — License Gate & BYOK Isolation**: berstatus **Ditunda** di PRD dan
   memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
+- Fitur `v0.5` (`/mode`, Workflow Runner) dan `v0.6` (multi-agent blackboard,
+  file mutex lock) belum ada; **Delta Cockpit TUI** hanya rencana pasca-`v0.4`.
+- Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
+  versi dependency belum diotomatiskan.
+- Gate benchmark live `v0.1`–`v0.4` belum tercatat lolos; benchmark mock selalu
+  `gate_valid=false`.
 
 ## Benchmark A/B/C
 
