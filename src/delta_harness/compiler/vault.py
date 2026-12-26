@@ -74,6 +74,8 @@ class WriteBackViolation(PermissionError):
 
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences before secret detection."""
+    if "\x1b" not in text:
+        return text
     return _ANSI_RE.sub("", text)
 
 
@@ -96,6 +98,14 @@ _PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+){0,2}"
         r"(?![A-Za-z0-9_-])"
     ),
+)
+# Literal markers every match of the matching prefix pattern must contain;
+# used as a cheap fail-closed prefilter before running the full regex.
+_PREFIX_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+    ("sk-",),
+    ("AKIA",),
+    ("eyJ",),
 )
 
 _CREDENTIAL_URL_RE = re.compile(
@@ -237,6 +247,31 @@ _JSON_SIMPLE_ESCAPES = {
     "t": "\t",
 }
 
+_KEYWORD_ASSIGN_STEMS = (
+    "api",
+    "access",
+    "secret",
+    "private",
+    "refresh",
+    "client",
+    "auth",
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "key",
+)
+_KEYWORD_SPACE_STEMS = (
+    "api",
+    "access",
+    "auth",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "key",
+)
 _HEX_CANDIDATE_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{16,}(?![0-9A-Za-z])"
 )
@@ -673,53 +708,67 @@ class LocalTokenVault:
 
         candidates: list[tuple[int, int, int]] = []  # (start, end, priority)
 
-        for match in _CREDENTIAL_URL_RE.finditer(cleaned):
-            candidates.append((match.start("password"), match.end("password"), 4))
+        if "://" in cleaned and "@" in cleaned:
+            for match in _CREDENTIAL_URL_RE.finditer(cleaned):
+                candidates.append((match.start("password"), match.end("password"), 4))
 
-        for pattern in _PREFIX_PATTERNS:
+        for pattern, markers in zip(_PREFIX_PATTERNS, _PREFIX_MARKERS):
+            if not any(marker in cleaned for marker in markers):
+                continue
             for match in pattern.finditer(cleaned):
                 candidates.append((match.start(), match.end(), 3))
 
-        for match in _KEYWORD_ASSIGN_RE.finditer(cleaned):
-            if _is_safe_keyword_match(cleaned, match):
-                continue
-            if match.group("dquoted") is not None:
-                start, end = match.span("dquoted")
-                value = match.group("dquoted")
-            elif match.group("squoted") is not None:
-                start, end = match.span("squoted")
-                value = match.group("squoted")
-            else:
-                start, end = match.span("value")
-                value = match.group("value")
-                if match.group("scheme") is not None:
-                    start = match.start("scheme")
-            following = cleaned[end : end + 1]
-            if following in {"(", "["}:
-                continue
-            if value.lower() in _KEYWORD_STOPVALUES:
-                continue
-            if value.startswith(_KEYWORD_STOP_PREFIXES):
-                continue
-            candidates.append((start, end, 2))
+        # Prefilters below use an exact substring check only for ASCII text.
+        # Non-ASCII text keeps the original regex scan because ``re.IGNORECASE``
+        # has Unicode case-folding edge cases (e.g. long s, Kelvin sign).
+        ascii_lower = cleaned.lower() if cleaned.isascii() else None
 
-        for match in _KEYWORD_SPACE_RE.finditer(cleaned):
-            if _is_safe_keyword_match(cleaned, match):
-                continue
-            if match.group("dquoted") is not None:
-                start, end = match.span("dquoted")
-                value = match.group("dquoted")
-            elif match.group("squoted") is not None:
-                start, end = match.span("squoted")
-                value = match.group("squoted")
-            else:
-                start, end = match.span("value")
-                value = match.group("value")
-            if value.lower() in _KEYWORD_STOPVALUES:
-                continue
-            if value.startswith(_KEYWORD_STOP_PREFIXES):
-                continue
-            candidates.append((start, end, 2))
+        if ascii_lower is None or any(
+            stem in ascii_lower for stem in _KEYWORD_ASSIGN_STEMS
+        ):
+            for match in _KEYWORD_ASSIGN_RE.finditer(cleaned):
+                if _is_safe_keyword_match(cleaned, match):
+                    continue
+                if match.group("dquoted") is not None:
+                    start, end = match.span("dquoted")
+                    value = match.group("dquoted")
+                elif match.group("squoted") is not None:
+                    start, end = match.span("squoted")
+                    value = match.group("squoted")
+                else:
+                    start, end = match.span("value")
+                    value = match.group("value")
+                    if match.group("scheme") is not None:
+                        start = match.start("scheme")
+                following = cleaned[end : end + 1]
+                if following in {"(", "["}:
+                    continue
+                if value.lower() in _KEYWORD_STOPVALUES:
+                    continue
+                if value.startswith(_KEYWORD_STOP_PREFIXES):
+                    continue
+                candidates.append((start, end, 2))
+
+        if ascii_lower is None or any(
+            stem in ascii_lower for stem in _KEYWORD_SPACE_STEMS
+        ):
+            for match in _KEYWORD_SPACE_RE.finditer(cleaned):
+                if _is_safe_keyword_match(cleaned, match):
+                    continue
+                if match.group("dquoted") is not None:
+                    start, end = match.span("dquoted")
+                    value = match.group("dquoted")
+                elif match.group("squoted") is not None:
+                    start, end = match.span("squoted")
+                    value = match.group("squoted")
+                else:
+                    start, end = match.span("value")
+                    value = match.group("value")
+                if value.lower() in _KEYWORD_STOPVALUES:
+                    continue
+                if value.startswith(_KEYWORD_STOP_PREFIXES):
+                    continue
+                candidates.append((start, end, 2))
 
         _collect_json_candidates(cleaned, candidates)
 
