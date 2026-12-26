@@ -1568,7 +1568,9 @@ class HarnessSession:
         self._plan_awaiting_approval = True
         return plan
 
-    def _render_plan_notice(self, plan: Mapping[str, Any]) -> str:
+    def _render_plan_notice(
+        self, plan: Mapping[str, Any], *, include_body: bool = True
+    ) -> str:
         plan_id = str(plan.get("plan_id") or "PLAN-00")
         version = plan.get("version") or 1
         plan_text = str(plan.get("plan_markdown") or "")
@@ -1577,17 +1579,25 @@ class HarnessSession:
             f"Rencana {plan_id} v{version} (draft) menunggu persetujuan.\n"
             f"Target files: {files}\n"
             f"/build untuk menyetujui dan menjalankan, /revise <feedback> untuk "
-            f"revisi, /cancel untuk membatalkan.\n\n{plan_text}"
+            f"revisi, /cancel untuk membatalkan."
         )
+        if include_body and plan_text:
+            notice = f"{notice}\n\n{plan_text}"
         return self.vault.scrub(notice).text
 
     def _print_plan(self, plan: Mapping[str, Any]) -> None:
+        # Streamed plans are already visible in the console; print only the
+        # approval metadata in that case so the plan body appears exactly once.
+        include_body = not self.last_response_streamed
         self.console.print(
-            self._render_plan_notice(plan),
+            self._render_plan_notice(plan, include_body=include_body),
             markup=False,
             highlight=False,
             soft_wrap=True,
         )
+        # The plan (or its streamed body plus metadata) has been rendered here;
+        # callers must not print the returned response again.
+        self.last_response_streamed = True
 
     def _plan_target_excerpts(self, target_files: Sequence[str]) -> str:
         chunks: list[str] = []
@@ -2182,6 +2192,7 @@ class HarnessSession:
             highlight=False,
             soft_wrap=True,
         )
+        self.last_response_streamed = True
         return notice
 
     async def handle_build(self) -> str:
@@ -2394,6 +2405,7 @@ class HarnessSession:
         stripped = str(command or "").strip()
         if not stripped.startswith("/"):
             return None
+        self.last_response_streamed = False
         parts = stripped.split(None, 1)
         name = parts[0].lower()
         args = parts[1].strip() if len(parts) > 1 else ""
@@ -3704,9 +3716,7 @@ def run_session(
                     if handled is not None:
                         if session.last_turn_failed:
                             exit_code = 1
-                        if command.split(None, 1)[0].lower() == "/build" and session.last_response_streamed:
-                            pass
-                        else:
+                        if not session.last_response_streamed:
                             console.print(
                                 handled,
                                 markup=False,

@@ -50,7 +50,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**668 passed, 1 skipped**.
+**673 passed, 4 skipped**.
 
 ## Menjalankan CLI/TUI
 

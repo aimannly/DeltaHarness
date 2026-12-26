@@ -672,3 +672,119 @@ def test_custom_vault_patterns_loaded_from_config(tmp_path: Path) -> None:
         assert "[SEC_" in scrubbed.text
     finally:
         session.close()
+
+
+def test_planner_streaming_prints_plan_once_with_approval_hints(tmp_path: Path) -> None:
+    plan_marker = "UNIQUE_PLAN_BODY_MARKER_8421"
+    streaming_marker = "UNIQUE_STREAMED_PLAN_MARKER_7319"
+    plan_body = (
+        "PLAN-01\n"
+        "Tujuan: ubah target\n"
+        "Target files: src/app.py\n"
+        "Langkah atomik:\n1. edit target\n"
+        "Perintah verifikasi: pytest\n"
+        "Risiko: rendah\n"
+        + plan_marker
+    )
+    streamed_text = plan_body + "\n" + streaming_marker
+
+    class StreamingPlannerClient(FakeClient):
+        async def chat(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            if not self._responses:
+                raise AssertionError("unexpected extra chat call")
+            item = self._responses.pop(0)
+            callback = kwargs.get("on_delta")
+            if callback is not None:
+                callback(streamed_text)
+            return item
+
+    fake = StreamingPlannerClient([make_result(streamed_text)])
+    session, _, stream = make_session(
+        tmp_path, fake, session_id="S-plan-stream-once"
+    )
+    try:
+        session.process_command("/plan")
+        session.process_message("rencanakan perubahan")
+        rendered = stream.getvalue()
+        assert rendered.count(plan_marker) == 1
+        assert rendered.count(streaming_marker) == 1
+        assert rendered.count("Rencana PLAN-01 v1 (draft) menunggu persetujuan.") == 1
+        assert "/build" in rendered
+        assert "/revise" in rendered
+        assert "/cancel" in rendered
+        assert session.last_response_streamed is True
+    finally:
+        session.close()
+
+
+def test_planner_non_streaming_still_prints_plan_once(tmp_path: Path) -> None:
+    plan_marker = "UNIQUE_NONSTREAM_PLAN_MARKER_6153"
+    plan_body = (
+        "PLAN-01\nTujuan: ubah target\nLangkah: satu\nRisiko: rendah\n"
+        + plan_marker
+    )
+    fake = FakeClient([make_result(plan_body)])
+    session, _, stream = make_session(
+        tmp_path, fake, session_id="S-plan-nonstream"
+    )
+    try:
+        session.stream = False
+        session.process_command("/plan")
+        session.process_message("rencanakan perubahan")
+        rendered = stream.getvalue()
+        assert rendered.count(plan_marker) == 1
+        assert rendered.count("Rencana PLAN-01 v1 (draft) menunggu persetujuan.") == 1
+        assert "/build" in rendered
+        assert "/revise" in rendered
+        assert "/cancel" in rendered
+        # Plan already rendered explicitly, so CLI callers must not reprint it.
+        assert session.last_response_streamed is True
+    finally:
+        session.close()
+
+
+def test_escalation_planner_revision_plan_printed_once(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "app.py").write_text("def target():\n    return 1\n", encoding="utf-8")
+    failing = [make_tool_call("f-1", "read_file", {"path": "missing.txt"})]
+    revision_marker = "UNIQUE_ESCALATION_REVISION_MARKER_5421"
+
+    class StreamingEscalationClient(FakeClient):
+        async def chat(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            if not self._responses:
+                raise AssertionError("unexpected extra chat call")
+            item = self._responses.pop(0)
+            callback = kwargs.get("on_delta")
+            content = getattr(item, "content", "") or ""
+            if callback is not None and content:
+                callback(content)
+            return item
+
+    fake = StreamingEscalationClient(
+        [
+            make_result("PLAN-01\nTarget files: src/app.py\nLangkah: edit"),
+            make_result("", tool_calls=failing),
+            make_result("", tool_calls=failing),
+            make_result(
+                "PLAN-01 v2\nTarget files: src/app.py\nLangkah revisi\n"
+                + revision_marker
+            ),
+        ]
+    )
+    session, _, stream = make_session(
+        tmp_path, fake, workspace=ws, session_id="S-esc-stream"
+    )
+    try:
+        session.process_command("/plan")
+        session.process_message("kerjakan")
+        session.process_command("/build")
+        rendered = stream.getvalue()
+        assert rendered.count(revision_marker) == 1
+        assert rendered.count("Rencana PLAN-01 v2 (draft) menunggu persetujuan.") == 1
+        assert rendered.count("/build") >= 1
+        assert rendered.count("/revise") >= 1
+    finally:
+        session.close()
