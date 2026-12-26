@@ -62,6 +62,7 @@ from delta_harness.tools import (
 from delta_harness.tools.base import default_confirm
 from delta_harness.tools.path_guard import PathGuard
 from delta_harness.tools.receipts import ReceiptNotFound
+from delta_harness.tui import adapter as tui_adapter, events as tui_events
 
 app = typer.Typer(
     name="delta-harness",
@@ -688,7 +689,10 @@ class HarnessSession:
         usage_db_path: str | os.PathLike[str] | None = None,
         project_hash: str = "project",
         stream: bool = True,
+        event_hook: Callable[[Any], None] | None = None,
     ) -> None:
+        self._event_hook = event_hook
+        self._turn_result_seq = 0
         self.config = config
         self.config_path = Path(config_path).resolve() if config_path else None
         if workspace is not None:
@@ -1020,6 +1024,7 @@ class HarnessSession:
             self.task_summary = awareness.TaskTokenSummary()
             self._pending_tier0_saved_tokens_est = 0
             self._pending_rehydration_count = 0
+            self._emit_session_info_event()
         except BaseException:
             try:
                 self.conn.close()
@@ -1028,6 +1033,71 @@ class HarnessSession:
             if self._owns_client and self.client is not None:
                 _close_async_resource(self.client)
             raise
+
+    # --- UI event hooks (FR-32 Delta Cockpit) -----------------------------
+
+    def set_event_hook(self, hook: Callable[[Any], None] | None) -> None:
+        """Attach/detach the optional UI event hook (no-op when unset)."""
+        self._event_hook = hook
+
+    def _emit_ui_event(self, event: Any) -> None:
+        hook = getattr(self, "_event_hook", None)
+        if hook is None:
+            return
+        try:
+            hook(event)
+        except Exception:
+            # A broken UI listener must never change the agent/CLI behavior.
+            pass
+
+    def _emit_session_info_event(self) -> None:
+        if getattr(self, "_event_hook", None) is None:
+            return
+        try:
+            self._emit_ui_event(tui_adapter.make_session_info_event(self))
+        except Exception:
+            pass
+
+    def _emit_usage_event(self, result: Any) -> None:
+        if getattr(self, "_event_hook", None) is None:
+            return
+        try:
+            self._emit_ui_event(
+                tui_adapter.make_usage_event(
+                    self.vault, self, getattr(result, "usage", None)
+                )
+            )
+        except Exception:
+            pass
+
+    def _emit_warning_event(
+        self, text: str, *, source: str = "guard", level: str = "warning"
+    ) -> None:
+        if getattr(self, "_event_hook", None) is None:
+            return
+        try:
+            self._emit_ui_event(
+                tui_adapter.make_warning_event(
+                    self.vault, text, source=source, level=level
+                )
+            )
+        except Exception:
+            pass
+
+    def _emit_turn_result(self, response: Any) -> str:
+        text = response if isinstance(response, str) else str(response)
+        self._turn_result_seq = getattr(self, "_turn_result_seq", 0) + 1
+        if self._event_hook is not None:
+            self._emit_ui_event(
+                tui_adapter.make_turn_result_event(
+                    self.vault,
+                    text=text,
+                    streamed=bool(self.last_response_streamed),
+                    failed=bool(self.last_turn_failed),
+                    lane=self.lane,
+                )
+            )
+        return text
 
     # --- Dual-lane state helpers ------------------------------------------
 
@@ -1302,6 +1372,17 @@ class HarnessSession:
             raise GuardViolation(
                 f"model swap epoch flush failed: {result.message}",
                 reason="epoch_flush_error",
+            )
+        if result.status == "ok":
+            self._emit_ui_event(
+                tui_adapter.make_epoch_flush_event(
+                    self.vault,
+                    lane=lane,
+                    from_epoch=current_epoch,
+                    to_epoch=int(result.epoch_number or current_epoch + 1),
+                    reason="model_swap",
+                    saved_tokens_est=result.esgl_saved_tokens_est,
+                )
             )
 
     def swap_lane_models(self) -> tuple[str, str, bool]:
@@ -1598,6 +1679,14 @@ class HarnessSession:
         # The plan (or its streamed body plus metadata) has been rendered here;
         # callers must not print the returned response again.
         self.last_response_streamed = True
+        self._emit_ui_event(
+            tui_adapter.make_report_event(
+                self.vault,
+                title=f"Rencana {plan.get('plan_id') or 'PLAN-00'} v{int(plan.get('version') or 1)}",
+                text=self._render_plan_notice(plan, include_body=include_body),
+                kind="report",
+            )
+        )
 
     def _plan_target_excerpts(self, target_files: Sequence[str]) -> str:
         chunks: list[str] = []
@@ -2192,6 +2281,11 @@ class HarnessSession:
             highlight=False,
             soft_wrap=True,
         )
+        self._emit_ui_event(
+            tui_adapter.make_warning_event(
+                self.vault, notice, source="eskalasi"
+            )
+        )
         self.last_response_streamed = True
         return notice
 
@@ -2474,7 +2568,11 @@ class HarnessSession:
         return None
 
     def process_command(self, command: str) -> str | None:
-        return asyncio.run(self.handle_slash_command(command))
+        seq_before = self._turn_result_seq
+        result = asyncio.run(self.handle_slash_command(command))
+        if result is not None and self._turn_result_seq == seq_before:
+            self._emit_turn_result(result)
+        return result
 
     # Friendly sync aliases for direct session callers/tests.
     def handoff(self) -> str:
@@ -2519,7 +2617,8 @@ class HarnessSession:
         return candidate
 
     def _emit_stream_text(self, text: str) -> None:
-        scrubbed = self.vault.scrub(text).text
+        scrubbed_text = self.vault.scrub(text)
+        scrubbed = scrubbed_text.text
         if not scrubbed:
             return
         if self.stream_prefix and not self._stream_prefix_printed:
@@ -2538,6 +2637,11 @@ class HarnessSession:
             markup=False,
             highlight=False,
             soft_wrap=True,
+        )
+        self._emit_ui_event(
+            tui_adapter.make_stream_delta_event(
+                self.vault, scrubbed_text, self.lane
+            )
         )
         try:
             stream_file = getattr(self.console, "file", None)
@@ -2594,6 +2698,20 @@ class HarnessSession:
             markup=False,
             highlight=False,
             soft_wrap=True,
+        )
+        if had_partial:
+            self._emit_ui_event(
+                tui_adapter.make_stream_reset_event(
+                    self.vault,
+                    reason=reason or "router_attempt",
+                    cancelled_partial=True,
+                    lane=self.lane,
+                )
+            )
+        self._emit_ui_event(
+            tui_adapter.make_router_attempt_event(
+                self.vault, event, lane=self.lane, line=line
+            )
         )
 
     # --- Transcript / task helpers ----------------------------------------
@@ -2654,6 +2772,11 @@ class HarnessSession:
         self._last_tool_error_signature = None
         self._last_tool_error_count = 0
         self._planner_revision_feedback = None
+        self._emit_ui_event(
+            tui_events.BusyEvent(
+                busy=True, task_id=self.vault.scrub(task_id)
+            )
+        )
         self._record_user_turn(user_message, task_id=task_id)
         return task_id
 
@@ -2670,6 +2793,11 @@ class HarnessSession:
             task_id=task_id,
             token_estimate=max(1, len(scrubbed_user.text) // 4),
         )
+        self._emit_ui_event(
+            tui_adapter.make_user_message_event(
+                self.vault, scrubbed_user, self.lane
+            )
+        )
         return scrubbed_user
 
     def _finish_task(self, status: str) -> None:
@@ -2683,6 +2811,11 @@ class HarnessSession:
             escalation_count=self._escalation_count,
         )
         self.conn.commit()
+        self._emit_ui_event(
+            tui_events.BusyEvent(
+                busy=False, task_id=self.vault.scrub(self.task_id)
+            )
+        )
 
     # --- Usage report / context awareness (FR-14, FR-16) -------------------
 
@@ -2765,20 +2898,35 @@ class HarnessSession:
     def print_task_summary(self) -> None:
         if self.task_summary.requests == 0:
             return
+        scrubbed = self.vault.scrub(self.task_summary.render())
         self.console.print(
-            self.vault.scrub(self.task_summary.render()).text,
+            scrubbed.text,
             markup=False,
             highlight=False,
             soft_wrap=True,
         )
+        self._emit_ui_event(
+            tui_adapter.make_report_event(
+                self.vault,
+                title="Ringkasan tugas",
+                text=scrubbed,
+                kind="report",
+            )
+        )
 
     def _emit_budget_warnings(self) -> None:
         for warning in self.guard.check_budget_warnings():
+            scrubbed = self.vault.scrub(warning)
             self.console.print(
-                self.vault.scrub(warning).text,
+                scrubbed.text,
                 markup=False,
                 highlight=False,
                 soft_wrap=True,
+            )
+            self._emit_ui_event(
+                tui_adapter.make_warning_event(
+                    self.vault, scrubbed, source="budget"
+                )
             )
 
     def _check_cache_break(self, usage: Any) -> None:
@@ -2788,11 +2936,17 @@ class HarnessSession:
             prefix_hash=self.pinned_prefix_hash,
         )
         if alarm is not None:
+            scrubbed = self.vault.scrub(alarm)
             self.console.print(
-                self.vault.scrub(alarm).text,
+                scrubbed.text,
                 markup=False,
                 highlight=False,
                 soft_wrap=True,
+            )
+            self._emit_ui_event(
+                tui_adapter.make_warning_event(
+                    self.vault, scrubbed, source="cache"
+                )
             )
 
     # --- JIT rules / checkpoint helpers ------------------------------------
@@ -2906,6 +3060,16 @@ class HarnessSession:
                 name = str(function.get("name") or "")
                 self._tool_categories[call_id] = awareness.classify_tool(name)
                 arguments_raw = function.get("arguments")
+                if self._event_hook is not None:
+                    self._emit_ui_event(
+                        tui_adapter.make_tool_call_event(
+                            self.vault,
+                            call_id=call_id,
+                            tool_name=name,
+                            arguments=arguments_raw,
+                            lane=self.lane,
+                        )
+                    )
                 arguments: dict[str, Any] = {}
                 error: str | None = None
                 tool_succeeded = False
@@ -2987,6 +3151,24 @@ class HarnessSession:
                 )
                 if error is None:
                     error = self._tool_result_error(name, result_scrubbed.text)
+                if self._event_hook is not None:
+                    self._emit_ui_event(
+                        tui_adapter.make_tool_result_event(
+                            self.vault,
+                            call_id=call_id,
+                            tool_name=name,
+                            result_text=result_scrubbed,
+                            ok=bool(error is None),
+                            lane=self.lane,
+                        )
+                    )
+                    for receipt_event in tui_adapter.make_receipt_events(
+                        self.vault,
+                        tool_name=name,
+                        result_text=result_scrubbed,
+                        lane=self.lane,
+                    ):
+                        self._emit_ui_event(receipt_event)
                 if error is not None:
                     self._record_learning(
                         error,
@@ -3064,6 +3246,19 @@ class HarnessSession:
             flush_reason: str | None = None
             esgl_saved_tokens_est = 0
             if flush_result.status == "ok":
+                if self._event_hook is not None:
+                    self._emit_ui_event(
+                        tui_adapter.make_epoch_flush_event(
+                            self.vault,
+                            lane=self.lane,
+                            from_epoch=current_epoch,
+                            to_epoch=int(
+                                flush_result.epoch_number or current_epoch + 1
+                            ),
+                            reason="context_limit",
+                            saved_tokens_est=flush_result.esgl_saved_tokens_est,
+                        )
+                    )
                 if flush_result.epoch_number is not None:
                     current_epoch = flush_result.epoch_number
                 flush_reason = "context_limit"
@@ -3103,6 +3298,14 @@ class HarnessSession:
                 self.console.print(
                     pre_send_warning, markup=False, highlight=False, soft_wrap=True
                 )
+                if self._event_hook is not None:
+                    self._emit_ui_event(
+                        tui_adapter.make_warning_event(
+                            self.vault,
+                            pre_send_warning,
+                            source="pre_send",
+                        )
+                    )
             chat_kwargs: dict[str, Any] = {
                 "messages": [dict(message) for message in capsule_messages],
                 "role": self.active_role,
@@ -3158,8 +3361,10 @@ class HarnessSession:
             try:
                 self.meter.update(result, estimate_tokens=capsule_estimated)
             except GuardViolation:
+                self._emit_usage_event(result)
                 self.meter.render(self.console, getattr(result, "usage", None))
                 raise
+            self._emit_usage_event(result)
             self.meter.render(self.console, getattr(result, "usage", None))
             self.guard.check_daily()
             self._emit_budget_warnings()
@@ -3178,6 +3383,16 @@ class HarnessSession:
                     and "".join(self._streamed_parts) == content_scrubbed.text
                 )
                 self.last_response_streamed = last_response_streamed
+                if (
+                    self._event_hook is not None
+                    and content_scrubbed.text
+                    and not last_response_streamed
+                ):
+                    self._emit_ui_event(
+                        tui_adapter.make_stream_delta_event(
+                            self.vault, content_scrubbed, self.lane
+                        )
+                    )
                 self.messages.append(
                     {"role": "assistant", "content": content_scrubbed.text}
                 )
@@ -3221,6 +3436,19 @@ class HarnessSession:
                 )
             calls_scrubbed = self.vault.scrub_tool_calls_json(normalized_calls)
             scrubbed_calls = json.loads(calls_scrubbed.text)
+            if (
+                self._event_hook is not None
+                and content_scrubbed.text
+                and not (
+                    self._streamed_parts
+                    and "".join(self._streamed_parts) == content_scrubbed.text
+                )
+            ):
+                self._emit_ui_event(
+                    tui_adapter.make_stream_delta_event(
+                        self.vault, content_scrubbed, self.lane
+                    )
+                )
             self.messages.append(
                 {
                     "role": "assistant",
@@ -3246,29 +3474,36 @@ class HarnessSession:
             return ""
         self.last_turn_failed = False
         self.last_response_streamed = False
+        seq_before = self._turn_result_seq
+
+        def finish(value: Any) -> str:
+            if self._turn_result_seq != seq_before:
+                return value if isinstance(value, str) else str(value)
+            return self._emit_turn_result(value)
+
         stripped = str(user_message).strip()
         if stripped.startswith("/"):
             handled = await self.handle_slash_command(stripped)
             if handled is not None:
-                return handled
+                return finish(handled)
         if self.lane == "planner":
-            return await self._handle_planner_user_message(stripped)
+            return finish(await self._handle_planner_user_message(stripped))
         self._create_task(user_message)
         try:
             response = await self._task_loop()
         except EscalationTriggered as exc:
-            return await self._handle_escalation(exc)
+            return finish(await self._handle_escalation(exc))
         except RepeatedErrorLoop as exc:
             self.last_turn_failed = True
             self._finish_task("paused")
-            return (
+            return finish(
                 f"Loop Guard: {exc}. Berhenti dan menunggu pengguna; "
                 "kirim pesan baru untuk memulai tugas baru."
             )
         except GuardViolation as exc:
             self.last_turn_failed = True
             self._finish_task("cancelled")
-            return f"Guard: {exc}. Permintaan dihentikan."
+            return finish(f"Guard: {exc}. Permintaan dihentikan.")
         except RouterError as exc:
             self.last_turn_failed = True
             self._finish_task("paused")
@@ -3279,17 +3514,17 @@ class HarnessSession:
                     "dashboard 9Router tanpa tanda kurung; jalankan "
                     "`delta-harness status` untuk melihat peringatan placeholder)"
                 )
-            return message
+            return finish(message)
         except Exception as exc:
             self.last_turn_failed = True
             self._finish_task("cancelled")
-            return f"session error: {exc}"
+            return finish(f"session error: {exc}")
         except BaseException:
             self._finish_task("cancelled")
             raise
         self._finish_task("completed")
         self.print_task_summary()
-        return response if isinstance(response, str) else str(response)
+        return finish(response)
 
     def close(self) -> None:
         if self._closed:

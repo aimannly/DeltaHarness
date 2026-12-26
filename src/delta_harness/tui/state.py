@@ -1,0 +1,480 @@
+"""Headless state reducer for the read-only Delta Cockpit TUI.
+
+The reducer is deliberately independent from Textual so it can be tested
+quickly and deterministically.  It only accepts :class:`ScrubbedText` payloads
+from :mod:`delta_harness.tui.events`; raw strings are rejected.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from delta_harness.compiler.vault import ScrubbedText
+from delta_harness.tui import events as ev
+
+__all__ = [
+    "CockpitState",
+    "FileLine",
+    "RailEntry",
+    "TranscriptEntry",
+    "reduce_event",
+    "reduce_events",
+]
+
+_DEFAULT_MAX_TRANSCRIPT_ENTRIES = 200
+_DEFAULT_MAX_TRANSCRIPT_CHARS = 100_000
+_DEFAULT_MAX_RAIL_ENTRIES = 200
+_TRUNCATED_SUFFIX = "\n… [dipotong]"
+
+_MARKER_RE = re.compile(r"(\[REF:[^\]]+\]|\[SEC_\d+\])")
+
+
+def _text(value: object, *, field_name: str = "text") -> str:
+    if not isinstance(value, ScrubbedText):
+        raise TypeError(
+            f"UI state only accepts ScrubbedText for {field_name}, "
+            f"got {type(value).__name__}"
+        )
+    return value.text
+
+
+def _optional_text(value: object, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    return _text(value, field_name=field_name)
+
+
+def _clip(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= len(_TRUNCATED_SUFFIX):
+        return text[:limit]
+    return text[: limit - len(_TRUNCATED_SUFFIX)] + _TRUNCATED_SUFFIX
+
+
+@dataclass
+class TranscriptEntry:
+    kind: str
+    text: str
+    title: str = ""
+    streaming: bool = False
+
+
+@dataclass
+class RailEntry:
+    kind: str
+    label: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class FileLine:
+    path: str
+    visible_ranges: str
+    zoom_level: str = ""
+
+
+@dataclass
+class CockpitState:
+    max_transcript_entries: int = _DEFAULT_MAX_TRANSCRIPT_ENTRIES
+    max_transcript_chars: int = _DEFAULT_MAX_TRANSCRIPT_CHARS
+    max_rail_entries: int = _DEFAULT_MAX_RAIL_ENTRIES
+
+    # Top status bar
+    session_id: str = ""
+    model_id: str = ""
+    lane: str = "executor"
+    role: str = "executor"
+    context_limit: int = 0
+    output_limit: int = 0
+    busy: bool = False
+    task_id: str | None = None
+    usage_status: str = "unknown"
+    connection: str = "unknown"
+    input_tokens: int | None = None
+    cached_tokens: int | None = None
+    output_tokens: int | None = None
+    turns_used: int = 0
+    max_turns_per_task: int = 0
+    task_budget_used: float = 0.0
+    max_tokens_per_task: int = 0
+    session_cost_idr: float | None = None
+    cost_unknown: bool = False
+    currency: str = "IDR"
+    context_tokens: int | None = None
+    cache_ratio: float | None = None
+    last_failed: bool = False
+    turn_counter: int = 0
+
+    # Transcript and rail (bounded)
+    transcript: list[TranscriptEntry] = field(default_factory=list)
+    dropped_transcript_entries: int = 0
+    rail: list[RailEntry] = field(default_factory=list)
+    dropped_rail_entries: int = 0
+
+    # Delta Inspector (read-only)
+    capsule_pinned: str = ""
+    capsule_frozen: str = ""
+    capsule_window: str = ""
+    pinned_hash: str = ""
+    epoch_number: int = 0
+    fence_tokens: int = 0
+    inspector_total_tokens: int = 0
+    budget_lines: list[str] = field(default_factory=list)
+    file_ledger: list[FileLine] = field(default_factory=list)
+    jit_rules: list[str] = field(default_factory=list)
+    receipts: list[str] = field(default_factory=list)
+    context_text: str = ""
+    usage_text: str = ""
+
+    _seen_markers: set[str] = field(default_factory=set, repr=False)
+
+    # --- bounded storage helpers ------------------------------------------
+    def _trim_transcript(self) -> None:
+        if self.max_transcript_entries > 0:
+            while len(self.transcript) > self.max_transcript_entries:
+                self.transcript.pop(0)
+                self.dropped_transcript_entries += 1
+        if self.max_transcript_chars > 0:
+            while (
+                len(self.transcript) > 1
+                and sum(len(item.text) for item in self.transcript)
+                > self.max_transcript_chars
+            ):
+                self.transcript.pop(0)
+                self.dropped_transcript_entries += 1
+            if self.transcript:
+                total = sum(len(item.text) for item in self.transcript)
+                if total > self.max_transcript_chars:
+                    newest = self.transcript[-1]
+                    newest.text = _clip(newest.text, self.max_transcript_chars)
+
+    def _add_transcript(
+        self,
+        kind: str,
+        text: str,
+        *,
+        title: str = "",
+        streaming: bool = False,
+    ) -> None:
+        if (
+            kind != "assistant"
+            and self.transcript
+            and self.transcript[-1].kind == "assistant"
+            and self.transcript[-1].streaming
+        ):
+            self.transcript[-1].streaming = False
+        limit = self.max_transcript_chars or len(text)
+        self.transcript.append(
+            TranscriptEntry(
+                kind=kind,
+                text=_clip(text, limit),
+                title=title,
+                streaming=streaming,
+            )
+        )
+        self._trim_transcript()
+
+    def _add_rail(self, kind: str, label: str, detail: str = "") -> None:
+        self.rail.append(RailEntry(kind=kind, label=label, detail=detail))
+        if self.max_rail_entries > 0:
+            while len(self.rail) > self.max_rail_entries:
+                self.rail.pop(0)
+                self.dropped_rail_entries += 1
+
+    def _add_markers(self, text: str) -> None:
+        for match in _MARKER_RE.finditer(text):
+            marker = match.group(1)
+            if marker in self._seen_markers:
+                continue
+            self._seen_markers.add(marker)
+            if marker.startswith("[REF:"):
+                self._add_rail("ref", marker)
+            else:
+                self._add_rail("secret", marker)
+
+    def _append_stream(self, text: str) -> None:
+        if self.transcript and self.transcript[-1].kind == "assistant" and self.transcript[-1].streaming:
+            combined = self.transcript[-1].text + text
+            limit = self.max_transcript_chars or len(combined)
+            # Keep the live tail visible while coalescing until a final result.
+            if len(combined) > limit and limit > 0:
+                keep = max(1, limit - len(_TRUNCATED_SUFFIX))
+                combined = combined[-keep:]
+                combined = _TRUNCATED_SUFFIX.lstrip("\n") + combined
+                if len(combined) > limit:
+                    combined = combined[-limit:]
+            self.transcript[-1].text = combined
+            return
+        self._append_assistant(text, streaming=True)
+
+    def _append_assistant(self, text: str, *, streaming: bool) -> None:
+        self._add_transcript("assistant", text, streaming=streaming)
+        self._add_markers(text)
+
+    def _finalize_streaming(self, final_text: str | None = None) -> bool:
+        if not self.transcript:
+            return False
+        last = self.transcript[-1]
+        if not (last.kind == "assistant" and last.streaming):
+            return False
+        if final_text:
+            last.text = _clip(final_text, self.max_transcript_chars or len(final_text))
+            self._add_markers(final_text)
+        else:
+            self._add_markers(last.text)
+        last.streaming = False
+        self._trim_transcript()
+        return True
+
+    # --- reducer -----------------------------------------------------------
+    def apply(self, event: object) -> "CockpitState":
+        if isinstance(event, ev.SessionInfoEvent):
+            self.session_id = _text(event.session_id, field_name="session_id")
+            self.model_id = _text(event.model_id, field_name="model_id")
+            self.lane = _text(event.lane, field_name="lane")
+            self.role = _text(event.role, field_name="role")
+            self.context_limit = int(event.context_limit)
+            self.output_limit = int(event.output_limit)
+            return self
+
+        if isinstance(event, ev.UserMessageEvent):
+            text = _text(event.text, field_name="text")
+            self.lane = _text(event.lane, field_name="lane")
+            self.turn_counter += 1
+            self._add_transcript("user", text)
+            self._add_markers(text)
+            self._add_rail("turn", f"T{self.turn_counter}", text.splitlines()[0][:60] if text else "")
+            return self
+
+        if isinstance(event, ev.StreamDeltaEvent):
+            self.lane = _text(event.lane, field_name="lane")
+            self._append_stream(_text(event.text, field_name="text"))
+            return self
+
+        if isinstance(event, ev.StreamResetEvent):
+            reason = _text(event.reason, field_name="reason")
+            self.lane = _text(event.lane, field_name="lane")
+            if event.cancelled_partial and self.transcript:
+                last = self.transcript[-1]
+                if last.kind == "assistant" and last.streaming:
+                    limit = self.max_transcript_chars or len(last.text) + 13
+                    suffix = " [dibatalkan]"
+                    if limit <= len(suffix):
+                        last.text = suffix[:limit]
+                    elif len(last.text) + len(suffix) <= limit:
+                        last.text = last.text + suffix
+                    else:
+                        body = last.text[: max(0, limit - len(suffix))]
+                        last.text = body + suffix
+                    last.streaming = False
+            self._add_rail("reset", "dibatalkan" if event.cancelled_partial else "reset", reason)
+            return self
+
+        if isinstance(event, ev.ToolCallEvent):
+            call_id = _text(event.call_id, field_name="call_id")
+            tool_name = _text(event.tool_name, field_name="tool_name")
+            arguments = _text(event.arguments, field_name="arguments")
+            self.lane = _text(event.lane, field_name="lane")
+            self._finalize_streaming()
+            self._add_transcript("tool_call", f"{tool_name}({arguments})", title=tool_name)
+            self._add_rail("tool", tool_name, f"{call_id} {arguments[:80]}".strip())
+            self._add_markers(arguments)
+            return self
+
+        if isinstance(event, ev.ToolResultEvent):
+            call_id = _text(event.call_id, field_name="call_id")
+            tool_name = _text(event.tool_name, field_name="tool_name")
+            text = _text(event.text, field_name="text")
+            self.lane = _text(event.lane, field_name="lane")
+            self._add_transcript("tool_result", text, title=tool_name)
+            self._add_rail(
+                "tool_result",
+                tool_name,
+                f"{call_id} ok" if event.ok else f"{call_id} error",
+            )
+            self._add_markers(text)
+            return self
+
+        if isinstance(event, ev.ReceiptEvent):
+            receipt_id = _text(event.receipt_id, field_name="receipt_id")
+            tool_name = _text(event.tool_name, field_name="tool_name")
+            pointer = _text(event.pointer, field_name="pointer")
+            self.lane = _text(event.lane, field_name="lane")
+            line = pointer.splitlines()[0] if pointer else receipt_id
+            receipt_line = f"{receipt_id} {tool_name}: {line}".strip()
+            if receipt_line not in self.receipts:
+                self.receipts.insert(0, receipt_line)
+                del self.receipts[30:]
+            self._add_rail("receipt", receipt_id, line)
+            return self
+
+        if isinstance(event, ev.WarningEvent):
+            text = _text(event.text, field_name="text")
+            kind = "error" if event.level == "error" else "warning"
+            self._add_transcript(kind, text, title=event.source)
+            self._add_rail(kind, event.source, text.splitlines()[0][:80] if text else "")
+            self._add_markers(text)
+            return self
+
+        if isinstance(event, ev.UsageEvent):
+            self.model_id = _text(event.model_id, field_name="model_id")
+            self.lane = _text(event.lane, field_name="lane")
+            self.usage_status = _text(event.usage_status, field_name="usage_status")
+            self.connection = (
+                "error" if self.usage_status == "failed" else "ok"
+            )
+            self.input_tokens = event.input_tokens
+            self.cached_tokens = event.cached_tokens
+            self.output_tokens = event.output_tokens
+            self.context_tokens = event.input_tokens
+            self.context_limit = int(event.context_limit)
+            self.output_limit = int(event.output_limit)
+            self.turns_used = int(event.turns_used)
+            self.max_turns_per_task = int(event.max_turns_per_task)
+            self.task_budget_used = float(event.task_budget_used)
+            self.max_tokens_per_task = int(event.max_tokens_per_task)
+            self.session_cost_idr = event.session_cost_idr
+            self.cost_unknown = bool(event.cost_unknown)
+            self.currency = _text(event.currency, field_name="currency")
+            if (
+                event.input_tokens is not None
+                and int(event.input_tokens) > 0
+                and event.cached_tokens is not None
+            ):
+                self.cache_ratio = float(event.cached_tokens) / float(event.input_tokens)
+            elif event.input_tokens is None:
+                self.cache_ratio = None
+            self.budget_lines = [
+                _text(line, field_name="meter_lines") for line in event.meter_lines
+            ]
+            return self
+
+        if isinstance(event, ev.EpochFlushEvent):
+            lane = _text(event.lane, field_name="lane")
+            reason = _text(event.reason, field_name="reason")
+            self.epoch_number = int(event.to_epoch)
+            self._add_rail(
+                "epoch",
+                f"Epoch {int(event.to_epoch)}",
+                f"{lane} {reason} saved~{int(event.saved_tokens_est)}".strip(),
+            )
+            return self
+
+        if isinstance(event, ev.RouterAttemptEvent):
+            kind = _text(event.kind, field_name="kind")
+            model_id = _text(event.model_id, field_name="model_id")
+            failed = _optional_text(event.failed_model_id, field_name="failed_model_id")
+            reason = _text(event.reason, field_name="reason")
+            line = _text(event.line, field_name="line")
+            self.lane = _text(event.lane, field_name="lane")
+            label = "fallback" if kind == "fallback" else "retry"
+            self.connection = "retry"
+            self._add_rail(
+                label,
+                f"Router {label} #{event.attempt}",
+                f"{model_id} {reason}".strip(),
+            )
+            self._add_transcript("warning", line, title="router")
+            self._add_markers(line)
+            return self
+
+        if isinstance(event, ev.TurnResultEvent):
+            text = _text(event.text, field_name="text")
+            self.lane = _text(event.lane, field_name="lane")
+            self.last_failed = bool(event.failed)
+            self.busy = False
+            if event.failed:
+                lowered = text.lower()
+                if "9router error" in lowered or "router" in lowered:
+                    self.connection = "error"
+            else:
+                self.connection = "ok"
+            had_stream = self._finalize_streaming(None)
+            streamed_text = self.transcript[-1].text if had_stream else ""
+            if event.failed:
+                if text:
+                    last_error = (
+                        self.transcript[-1].text
+                        if self.transcript and self.transcript[-1].kind in {"error", "warning"}
+                        else None
+                    )
+                    if last_error != text:
+                        self._add_transcript("error", text, title="session")
+                        self._add_markers(text)
+            elif event.streamed:
+                if text and had_stream and text != streamed_text:
+                    self._add_transcript("assistant", text, title="notice")
+                    self._add_markers(text)
+                # Non-streaming plans/reports are already rendered via ReportEvent.
+            else:
+                if not had_stream and text:
+                    self._append_assistant(text, streaming=False)
+            return self
+
+        if isinstance(event, ev.BusyEvent):
+            self.busy = bool(event.busy)
+            self.task_id = _optional_text(event.task_id, field_name="task_id")
+            return self
+
+        if isinstance(event, ev.ReportEvent):
+            title = _text(event.title, field_name="title")
+            text = _text(event.text, field_name="text")
+            kind = "context" if event.kind == "context" else (
+                "usage" if event.kind == "usage" else "report"
+            )
+            self._add_transcript(kind, text, title=title)
+            if kind == "context":
+                self.context_text = text
+            elif kind == "usage":
+                self.usage_text = text
+            self._add_markers(text)
+            return self
+
+        if isinstance(event, ev.InspectionSnapshotEvent):
+            self.capsule_pinned = _text(event.capsule_pinned, field_name="capsule_pinned")
+            self.capsule_frozen = _text(event.capsule_frozen, field_name="capsule_frozen")
+            self.capsule_window = _text(event.capsule_window, field_name="capsule_window")
+            self.pinned_hash = _text(event.pinned_hash, field_name="pinned_hash")
+            self.epoch_number = int(event.epoch_number)
+            self.context_limit = int(event.context_limit)
+            self.fence_tokens = int(event.fence_tokens)
+            self.inspector_total_tokens = int(event.total_tokens)
+            self.budget_lines = [
+                _text(line, field_name="budget_lines") for line in event.budget_lines
+            ]
+            self.file_ledger = [
+                FileLine(
+                    path=_text(row.path, field_name="file_ledger.path"),
+                    visible_ranges=_text(row.visible_ranges, field_name="file_ledger.visible_ranges"),
+                    zoom_level=_text(row.zoom_level, field_name="file_ledger.zoom_level"),
+                )
+                for row in event.file_ledger
+            ]
+            self.jit_rules = [
+                _text(rule, field_name="jit_rules") for rule in event.jit_rules
+            ]
+            self.receipts = [
+                _text(receipt, field_name="receipts") for receipt in event.receipts
+            ]
+            self.context_text = _text(event.context_text, field_name="context_text")
+            self.usage_text = _text(event.usage_text, field_name="usage_text")
+            return self
+
+        raise TypeError(f"unsupported cockpit event: {type(event).__name__}")
+
+
+def reduce_event(state: CockpitState, event: object) -> CockpitState:
+    """Apply one event to ``state`` and return the same reducer state."""
+    return state.apply(event)
+
+
+def reduce_events(
+    state: CockpitState, events: list[object] | tuple[object, ...]
+) -> CockpitState:
+    for event in events:
+        state.apply(event)
+    return state
