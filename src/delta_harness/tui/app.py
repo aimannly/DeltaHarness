@@ -655,105 +655,141 @@ if _TEXTUAL_AVAILABLE:
         CSS = """
         Screen {
             layout: vertical;
-            background: #0b1220;
-            color: #e2e8f0;
+            background: #0d1117;
+            color: #e6edf3;
         }
         #top-bar {
-            height: 1;
+            height: 2;
             width: 100%;
             padding: 0 1;
-            background: #0f1b2d;
-            color: #e2e8f0;
-            text-style: bold;
+            background: #161b22;
+            color: #e6edf3;
+            border-bottom: solid #29313e;
         }
         #workspace {
             height: 1fr;
             width: 100%;
-            background: #0b1220;
+            background: #0d1117;
         }
         #rail-pane {
-            width: 28;
+            width: 18;
             height: 100%;
-            border: solid #1e3a5f;
-            padding: 0 1;
-            background: #0f1b2d;
-            color: #e2e8f0;
+            padding: 1 1 0 1;
+            background: #0d1117;
+            color: #e6edf3;
+            border-right: solid #2a3240;
             overflow-y: auto;
         }
         #transcript-box {
             width: 1fr;
             height: 100%;
             layout: vertical;
-            background: #0b1220;
+            background: #0d1117;
         }
         #transcript-pane {
             height: 1fr;
-            padding: 0 1;
-            background: #0b1220;
-            color: #e2e8f0;
+            padding: 0 2;
+            background: #0d1117;
+            color: #e6edf3;
             scrollbar-size-vertical: 1;
         }
         #stream-live {
             height: auto;
-            max-height: 6;
-            padding: 0 1;
-            background: #0b1220;
-            color: #e2e8f0;
+            max-height: 5;
+            padding: 0 2;
+            background: #0d1117;
+            color: #e6edf3;
+        }
+        #transcript-footer {
+            height: 1;
+            padding: 0 2;
+            background: #0d1117;
+            color: #7d8590;
         }
         #inspector-pane {
-            width: 38;
+            width: 36;
             height: 100%;
-            border: solid #1e3a5f;
-            padding: 0 1;
-            background: #0f1b2d;
-            color: #e2e8f0;
+            padding: 1 1 0 1;
+            background: #161b22;
+            color: #e6edf3;
+            border-left: solid #2a3240;
             overflow-y: auto;
         }
         #rail-strip {
             display: none;
             height: 1;
             width: 100%;
-            padding: 0 1;
-            background: #0f1b2d;
-            color: #e2e8f0;
+            padding: 0 2;
+            background: #161b22;
+            color: #e6edf3;
         }
         #palette {
             display: none;
             height: auto;
             max-height: 9;
-            padding: 0 1;
-            background: #0f1b2d;
-            color: #e2e8f0;
-            border-top: solid #1e3a5f;
+            padding: 0 2;
+            background: #161b22;
+            color: #e6edf3;
+            border-top: solid #2a3240;
         }
         #palette.palette-open {
             display: block;
         }
-        #composer-row {
+        #composer-shell {
             height: 5;
+            width: 1fr;
+            margin: 0 2;
+            background: #161b22;
+            border-top: solid #2a3240;
+            border-bottom: solid #2a3240;
+            layout: vertical;
+        }
+        #composer-body {
+            height: 1fr;
             width: 100%;
-            padding: 0 1;
-            background: #0b1220;
+            background: #161b22;
+        }
+        #composer-bar {
+            width: 1;
+            height: 100%;
+            background: #38bdf8;
+            color: #38bdf8;
+        }
+        #composer-main {
+            width: 1fr;
+            height: 100%;
+            layout: vertical;
+            padding: 0 2 1 2;
+            background: #161b22;
+        }
+        #composer-head {
+            height: 1;
+            background: #161b22;
+            color: #7d8590;
         }
         #composer {
             width: 1fr;
             height: 1fr;
-            border: solid #1e3a5f;
-            background: #0f1b2d;
-            color: #e2e8f0;
+            border: none;
+            padding: 0;
+            background: #1f232a;
+            color: #e6edf3;
         }
         #composer:focus {
-            border: solid #22d3ee;
+            border: none;
+        }
+        #composer .text-area--cursor-line {
+            background: #1f232a;
+        }
+        #composer .text-area--placeholder {
+            color: #7d8590;
         }
         #status-bar {
-            height: 2;
+            height: 1;
             width: 100%;
-            padding: 0 1;
-            background: #0f1b2d;
-            color: #e2e8f0;
-        }
-        Screen.roomy #rail-pane {
-            width: 32;
+            padding: 0 2;
+            background: #0d1117;
+            color: #e6edf3;
         }
         Screen.compact #rail-pane {
             display: none;
@@ -762,7 +798,7 @@ if _TEXTUAL_AVAILABLE:
             display: block;
             width: 100%;
             height: 1;
-            padding: 0 1;
+            padding: 0 2;
         }
         Screen.compact #inspector-pane {
             display: none;
@@ -777,10 +813,10 @@ if _TEXTUAL_AVAILABLE:
             display: none;
         }
         Screen.compact #top-bar {
-            height: 2;
+            height: 3;
         }
         Screen.minimal #top-bar {
-            height: 2;
+            height: 3;
         }
         Screen.compact #status-bar {
             height: 3;
@@ -797,6 +833,7 @@ if _TEXTUAL_AVAILABLE:
         #workspace.inspector-overlay #inspector-pane {
             display: block;
             width: 100%;
+            border-left: none;
         }
         """
 
@@ -856,6 +893,9 @@ if _TEXTUAL_AVAILABLE:
             self._inspector_overlay_open = False
 
             self._shown_vault_markers: set[str] = set()
+            self._pending_tool_calls: dict[str, ev.ToolCallEvent] = {}
+            self._pending_tool_order: list[str] = []
+            self._shown_receipts: set[str] = set()
             self._spinner_index = 0
             self._busy_started_at: float | None = None
 
@@ -868,9 +908,9 @@ if _TEXTUAL_AVAILABLE:
 
         # --- lifecycle ----------------------------------------------------
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
-            yield Static("DeltaHarness", id="top-bar", markup=False)
+            yield Static("", id="top-bar", markup=False)
             with Horizontal(id="workspace"):
-                yield Static("TIMELINE", id="rail-pane", markup=False)
+                yield Static("", id="rail-pane", markup=False)
                 with Container(id="transcript-box"):
                     yield RichLog(
                         id="transcript-pane",
@@ -882,19 +922,21 @@ if _TEXTUAL_AVAILABLE:
                         highlight=False,
                     )
                     yield Static("", id="stream-live", markup=False)
-                yield InspectorPane("Delta Inspector", id="inspector-pane", markup=False)
+                    yield Static("", id="transcript-footer", markup=False)
+                yield InspectorPane("", id="inspector-pane", markup=False)
             yield Static("", id="rail-strip", markup=False)
             yield Static("", id="palette", markup=False)
-            with Container(id="composer-row"):
-                yield CockpitComposer(
-                    id="composer",
-                    placeholder=(
-                        "Tulis prompt... (Enter kirim, Shift+Enter/Ctrl+J baris "
-                        "baru, / perintah, Ctrl+P palet)"
-                    ),
-                    show_line_numbers=False,
-                    soft_wrap=True,
-                )
+            with Container(id="composer-shell"):
+                with Horizontal(id="composer-body"):
+                    yield Static("", id="composer-bar", markup=False)
+                    with Container(id="composer-main"):
+                        yield Static("", id="composer-head", markup=False)
+                        yield CockpitComposer(
+                            id="composer",
+                            placeholder="Tulis prompt...",
+                            show_line_numbers=False,
+                            soft_wrap=True,
+                        )
             yield Static("", id="status-bar", markup=False)
 
         def on_mount(self) -> None:
@@ -1050,7 +1092,7 @@ if _TEXTUAL_AVAILABLE:
                 column = int(col)
             except (TypeError, ValueError):
                 return
-            if row_index == 0:
+            if row_index == 1:
                 for label, start, end in render.inspector_tab_layout():
                     if start <= column < end:
                         self.set_inspector_tab(label)
@@ -1347,6 +1389,14 @@ if _TEXTUAL_AVAILABLE:
                     state, spinner=spinner, elapsed_seconds=elapsed
                 )
             )
+            self.query_one("#transcript-footer", Static).update(
+                render.render_footer_text(
+                    state,
+                    spinner=spinner,
+                    elapsed_seconds=elapsed,
+                    width=max(24, self._current_width() - 4),
+                )
+            )
 
         def _transcript_widget(self) -> Any:
             return self.query_one("#transcript-pane", RichLog)
@@ -1354,10 +1404,31 @@ if _TEXTUAL_AVAILABLE:
         def _stream_live_widget(self) -> Any:
             return self.query_one("#stream-live", Static)
 
-        def _write_block(self, block: Text) -> None:
+        def _write_block(self, block: Any) -> None:
+            if block is None:
+                return
+            if isinstance(block, Text):
+                if not block.plain:
+                    return
+                block = render.Block(
+                    block, accent=None, bg=render.BG, bar=0, gap_before=True
+                )
             if not str(block):
                 return
-            self._transcript_widget().write(block)
+            self._transcript_widget().write(block, expand=True)
+
+        def _write_assistant(self, text: str) -> None:
+            if not text:
+                return
+            self._write_block(
+                render.Block(
+                    render.render_assistant_markdown(text, state=self.state),
+                    accent=None,
+                    bg=render.BG,
+                    bar=0,
+                    gap_before=True,
+                )
+            )
 
         def _emit_new_vault_markers(self, text: str) -> None:
             if not text:
@@ -1370,7 +1441,7 @@ if _TEXTUAL_AVAILABLE:
                 self._shown_vault_markers.add(marker)
                 new_markers.append(marker)
             if new_markers:
-                self._write_block(render.render_vault_block(new_markers))
+                self._write_block(render.render_vault_card(new_markers))
 
         def _stream_live_text(self) -> str:
             return self._stream_buffer
@@ -1389,7 +1460,11 @@ if _TEXTUAL_AVAILABLE:
         def _update_stream_live(self) -> None:
             widget = self._stream_live_widget()
             if self._stream_buffer:
-                widget.update(render.render_stream_live(self._stream_buffer))
+                widget.update(
+                    render.render_stream_live(
+                        self._stream_buffer, state=self.state
+                    )
+                )
             else:
                 widget.update(Text(""))
 
@@ -1405,13 +1480,101 @@ if _TEXTUAL_AVAILABLE:
             self._streamed_text = text
             self._update_stream_live()
             if text:
-                self._write_block(render.render_assistant_markdown(text))
+                self._write_assistant(text)
                 self._emit_new_vault_markers(text)
                 return True
             return False
 
+        # --- tool call / receipt rendering helpers ------------------------
+        def _remember_tool_call(self, event: ev.ToolCallEvent) -> None:
+            call_id = str(event.call_id.text)
+            if call_id not in self._pending_tool_calls:
+                self._pending_tool_order.append(call_id)
+            self._pending_tool_calls[call_id] = event
+            while len(self._pending_tool_order) > 64:
+                old = self._pending_tool_order.pop(0)
+                self._pending_tool_calls.pop(old, None)
+
+        def _pop_tool_call(self, call_id: str) -> ev.ToolCallEvent | None:
+            event = self._pending_tool_calls.pop(call_id, None)
+            try:
+                self._pending_tool_order.remove(call_id)
+            except ValueError:
+                pass
+            return event
+
+        def _flush_pending_tool_calls(self) -> None:
+            if not self._pending_tool_order:
+                self._pending_tool_calls.clear()
+                return
+            for call_id in list(self._pending_tool_order):
+                event = self._pending_tool_calls.pop(call_id, None)
+                if event is None:
+                    continue
+                self._write_block(
+                    render.render_tool_card(
+                        event.tool_name.text,
+                        event.arguments.text,
+                        "",
+                        finished=False,
+                    )
+                )
+                self._emit_new_vault_markers(event.arguments.text)
+            self._pending_tool_order.clear()
+
+        def _render_receipt(
+            self, receipt_id: str, pointer: str, tool_name: str = ""
+        ) -> bool:
+            markers = tui_adapter.extract_receipt_markers(pointer)
+            marker_id = markers[0][0] if markers else ""
+            rid = str(receipt_id or "").strip() or marker_id
+            key = rid or str(pointer or "").strip()[:48]
+            if not key or key in self._shown_receipts:
+                return False
+            self._shown_receipts.add(key)
+            if len(self._shown_receipts) > 500:
+                keep = sorted(self._shown_receipts)[-250:]
+                self._shown_receipts = set(keep)
+            self._write_block(
+                render.render_receipt_card(rid, pointer, tool_name)
+            )
+            self._emit_new_vault_markers(pointer)
+            return True
+
+        def _render_tool_result(self, event: ev.ToolResultEvent) -> None:
+            tool_name = event.tool_name.text
+            text = event.text.text
+            call = self._pop_tool_call(str(event.call_id.text))
+            arguments = call.arguments.text if call is not None else ""
+            if call is not None:
+                self._emit_new_vault_markers(arguments)
+            pointers = tui_adapter.extract_receipt_markers(text)
+            if pointers:
+                for rid, pointer in pointers:
+                    self._render_receipt(rid, pointer, tool_name)
+                self._emit_new_vault_markers(text)
+                return
+            error_code = ""
+            if not event.ok:
+                error_code, _message = render.parse_tool_error(text)
+            token_estimate = max(1, len(text) // 4)
+            self._write_block(
+                render.render_tool_card(
+                    tool_name,
+                    arguments,
+                    text,
+                    ok=bool(event.ok),
+                    error_code=error_code,
+                    token_estimate=token_estimate,
+                )
+            )
+            if event.ok and tool_name in _PATCH_TOOLS:
+                diff_card = render.render_diff_card(text)
+                if diff_card is not None:
+                    self._write_block(diff_card)
+            self._emit_new_vault_markers(text)
+
         def _render_event(self, event: ev.UIEvent) -> None:
-            pane = self._transcript_widget()
             if (
                 self._stream_buffer
                 and isinstance(
@@ -1430,8 +1593,9 @@ if _TEXTUAL_AVAILABLE:
                 self._flush_stream_buffer()
             if isinstance(event, ev.UserMessageEvent):
                 self._flush_stream_buffer()
+                self._flush_pending_tool_calls()
                 self._streamed_text = ""
-                self._write_block(render.render_user_block(event.text.text))
+                self._write_block(render.render_user_card(event.text.text))
                 self._emit_new_vault_markers(event.text.text)
             elif isinstance(event, ev.StreamDeltaEvent):
                 self._append_stream_delta(event.text.text)
@@ -1443,64 +1607,49 @@ if _TEXTUAL_AVAILABLE:
                 self._streamed_text = ""
             elif isinstance(event, ev.ToolCallEvent):
                 self._flush_stream_buffer()
-                self._write_block(
-                    render.render_tool_call_block(
-                        event.tool_name.text, event.arguments.text
-                    )
-                )
-                self._emit_new_vault_markers(event.arguments.text)
+                self._remember_tool_call(event)
             elif isinstance(event, ev.ToolResultEvent):
-                tool_name = event.tool_name.text
-                text = event.text.text
-                error_code = ""
-                if not event.ok:
-                    error_code, _message = render.parse_tool_error(text)
-                self._write_block(
-                    render.render_tool_result_block(
-                        tool_name,
-                        text,
-                        ok=bool(event.ok),
-                        error_code=error_code,
-                    )
-                )
-                if event.ok and tool_name in _PATCH_TOOLS:
-                    if render.extract_diff_lines(text):
-                        self._write_block(
-                            render.render_diff_block(text, tool_name)
-                        )
-                self._emit_new_vault_markers(text)
+                self._flush_stream_buffer()
+                self._render_tool_result(event)
             elif isinstance(event, ev.ReceiptEvent):
-                self._write_block(
-                    render.render_receipt_block(
-                        event.receipt_id.text,
-                        event.pointer.text,
-                        event.tool_name.text,
-                    )
+                self._render_receipt(
+                    event.receipt_id.text,
+                    event.pointer.text,
+                    event.tool_name.text,
                 )
-                self._emit_new_vault_markers(event.pointer.text)
             elif isinstance(event, ev.WarningEvent):
                 self._write_block(
-                    render.render_warning_block(
+                    render.render_warning_card(
                         event.source, event.text.text, level=event.level
                     )
                 )
                 self._emit_new_vault_markers(event.text.text)
             elif isinstance(event, ev.RouterAttemptEvent):
                 self._write_block(
-                    render.render_router_block(
-                        event.kind.text, event.line.text
+                    render.Block(
+                        render.render_router_block(
+                            event.kind.text, event.line.text
+                        ),
+                        accent=render.YELLOW,
+                        bg=render.PANEL,
+                        bar=1,
+                        gap_before=True,
                     )
                 )
                 self._emit_new_vault_markers(event.line.text)
             elif isinstance(event, ev.ReportEvent):
                 self._flush_stream_buffer()
-                self._write_block(
-                    render.render_report_block(
-                        event.title.text, event.text.text, kind=event.kind
+                if event.kind in {"context", "usage"}:
+                    self._write_block(
+                        render.render_report_card(
+                            event.title.text,
+                            event.text.text,
+                            kind=event.kind,
+                        )
                     )
-                )
-                self._emit_new_vault_markers(event.text.text)
+                    self._emit_new_vault_markers(event.text.text)
             elif isinstance(event, ev.TurnResultEvent):
+                self._flush_pending_tool_calls()
                 text = event.text.text
                 if event.failed:
                     self._flush_stream_buffer()
@@ -1513,7 +1662,7 @@ if _TEXTUAL_AVAILABLE:
                             else "session"
                         )
                         self._write_block(
-                            render.render_warning_block(
+                            render.render_warning_card(
                                 source, text, level="error"
                             )
                         )
@@ -1528,20 +1677,26 @@ if _TEXTUAL_AVAILABLE:
                     ):
                         # e.g. escalation/plan notice already rendered elsewhere.
                         self._write_block(
-                            render.render_warning_block("catatan", text)
+                            render.render_warning_card("catatan", text)
                         )
                     self._streamed_text = ""
                 else:
                     if self._stream_buffer:
                         self._flush_stream_buffer(text or None)
                     elif text and text != self._streamed_text:
-                        self._write_block(
-                            render.render_assistant_markdown(text)
-                        )
+                        self._write_assistant(text)
                         self._emit_new_vault_markers(text)
                     self._streamed_text = ""
             elif isinstance(event, ev.StartupErrorEvent):
-                self._write_block(render.render_startup_error(event.text.text))
+                self._write_block(
+                    render.Block(
+                        render.render_startup_error(event.text.text),
+                        accent=render.RED,
+                        bg=render.PANEL,
+                        bar=1,
+                        gap_before=True,
+                    )
+                )
 
         def _update_inspector_widget(self) -> None:
             try:
@@ -1573,6 +1728,17 @@ if _TEXTUAL_AVAILABLE:
             )
             self.query_one("#inspector-pane", Static).update(
                 render.render_inspector(state, self._inspector_tab)
+            )
+            self.query_one("#transcript-footer", Static).update(
+                render.render_footer_text(
+                    state,
+                    spinner=spinner,
+                    elapsed_seconds=elapsed,
+                    width=max(24, self._current_width() - 4),
+                )
+            )
+            self.query_one("#composer-head", Static).update(
+                render.render_composer_header(state)
             )
             self.query_one("#status-bar", Static).update(
                 render.render_status_bar(
@@ -1624,6 +1790,19 @@ if _TEXTUAL_AVAILABLE:
                     max_items=5,
                 )
             )
+
+        def _footer_text(self) -> str:
+            return str(
+                render.render_footer_text(
+                    self.state,
+                    spinner=self._spinner_frame(),
+                    elapsed_seconds=self._elapsed_seconds(),
+                    width=max(24, self._current_width() - 4),
+                )
+            )
+
+        def _composer_head_text(self) -> str:
+            return str(render.render_composer_header(self.state))
 
 
 # Imported lazily at call sites to avoid a hard cli -> tui.app dependency.

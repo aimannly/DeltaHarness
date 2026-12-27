@@ -80,6 +80,20 @@ class EventAdapter:
 
 def make_session_info_event(session: Any) -> ev.SessionInfoEvent:
     vault = session.vault
+    gateway_endpoint: str | None = None
+    try:
+        config = getattr(session, "config", None)
+        gateway = config.get("gateway", {}) if isinstance(config, Mapping) else {}
+        base_url = str(gateway.get("base_url") or "").strip() if isinstance(gateway, Mapping) else ""
+        if base_url:
+            without_scheme = base_url.split("://", 1)[-1].rstrip("/")
+            host, _, tail = without_scheme.partition("/")
+            if host.startswith(("localhost:", "127.0.0.1:")):
+                gateway_endpoint = host.rsplit(":", 1)[1]
+            else:
+                gateway_endpoint = host or None
+    except Exception:
+        gateway_endpoint = None
     return ev.SessionInfoEvent(
         session_id=_scrub(vault, session.session_id),
         model_id=_scrub(vault, session.active_model_id),
@@ -87,6 +101,9 @@ def make_session_info_event(session: Any) -> ev.SessionInfoEvent:
         role=_scrub(vault, getattr(session, "active_role", "executor")),
         context_limit=int(session.binding.context_limit),
         output_limit=int(session.binding.output_limit),
+        gateway_endpoint=_scrub(vault, gateway_endpoint)
+        if gateway_endpoint
+        else None,
     )
 
 
@@ -151,10 +168,16 @@ def make_tool_result_event(
 
 
 def extract_receipt_markers(text: str) -> tuple[tuple[str, str], ...]:
-    """Return ``(receipt_id, pointer_line)`` for every RCPT pointer in text."""
+    """Return ``(receipt_id, pointer)`` for every RCPT pointer in text.
+
+    A pointer can span up to three lines (header, ``summary:``/``top_err:``,
+    ``raw_bytes:``); the whole block is kept so the UI can show the compact
+    receipt card with exit code, step summary and byte savings.
+    """
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for line in str(text or "").splitlines():
+    lines = str(text or "").splitlines()
+    for index, line in enumerate(lines):
         match = _RECEIPT_LINE_RE.search(line)
         if match is None:
             continue
@@ -162,7 +185,17 @@ def extract_receipt_markers(text: str) -> tuple[tuple[str, str], ...]:
         if receipt_id in seen:
             continue
         seen.add(receipt_id)
-        found.append((receipt_id, line.strip()))
+        block = [line.strip()]
+        for follow in lines[index + 1 : index + 3]:
+            stripped = follow.strip()
+            lowered = stripped.lower()
+            if stripped.startswith("[") and _RECEIPT_LINE_RE.search(stripped):
+                break
+            if lowered.startswith(("summary:", "top_err:", "raw_bytes:")):
+                block.append(stripped)
+            else:
+                break
+        found.append((receipt_id, "\n".join(block)))
     return tuple(found)
 
 
@@ -355,12 +388,20 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
         )
         pinned_hash = str(capsule.pinned_prefix_hash)[:12]
         total_tokens = int(capsule.total_tokens)
+        pinned_tokens = int(capsule.pinned_prefix.token_estimate)
+        frozen_tokens = int(capsule.frozen.token_estimate)
+        window_tokens = int(capsule.window.token_estimate)
+        pinned_hash_full = str(capsule.pinned_prefix_hash)
     except Exception as exc:  # pragma: no cover - defensive UI snapshot
         pinned = "Pinned tidak tersedia"
         frozen = f"Frozen tidak tersedia: {type(exc).__name__}"
         window = "Window tidak tersedia"
         pinned_hash = ""
         total_tokens = 0
+        pinned_tokens = None
+        frozen_tokens = None
+        window_tokens = None
+        pinned_hash_full = ""
 
     try:
         budget_lines = tuple(
@@ -445,4 +486,10 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
         receipts=tuple(receipts),
         context_text=context_text,
         usage_text=usage_text,
+        pinned_tokens=pinned_tokens,
+        frozen_tokens=frozen_tokens,
+        window_tokens=window_tokens,
+        pinned_hash_full=_scrub(vault, pinned_hash_full)
+        if pinned_hash_full
+        else None,
     )

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
+from delta_harness.tui import render
 from delta_harness.tui.state import CockpitState, reduce_event
 
 
@@ -574,3 +577,90 @@ def test_adapter_extracts_receipt_markers_and_clears_scrubs() -> None:
     )
     assert all(isinstance(e.pointer, ScrubbedText) for e in events)
     assert events[0].receipt_id.text == "RCPT-01"
+
+    # A real 3-line pointer keeps its summary, top error and byte counts.
+    pointer = (
+        "[RCPT-07] shell: pytest tests/auth -q --tb=short | exit: 1\n"
+        "summary: 2 failed, 14 passed | top_err: http.ReadTimeout@router.py:84\n"
+        "raw_bytes: 8420 | compiled_bytes: 610"
+    )
+    block = tui_adapter.extract_receipt_markers(pointer + "\nnote: extra")
+    assert len(block) == 1
+    assert block[0][0] == "RCPT-07"
+    assert block[0][1] == pointer
+    rendered = str(render.render_receipt_card(block[0][0], block[0][1], "shell"))
+    assert "exit:1" in rendered
+    assert "top_err:" in rendered
+    assert "raw:8,420B → tier0:610B" in rendered
+
+
+def test_adapter_session_info_extracts_gateway_endpoint_and_scrubs() -> None:
+    vault = make_vault()
+    session = SimpleNamespace(
+        vault=vault,
+        session_id="S-1",
+        active_model_id="m/x",
+        lane="executor",
+        active_role="executor",
+        binding=SimpleNamespace(context_limit=120_000, output_limit=8_000),
+        config={"gateway": {"base_url": "http://localhost:20128/v1"}},
+    )
+    event = tui_adapter.make_session_info_event(session)
+    assert event.gateway_endpoint is not None
+    assert event.gateway_endpoint.text == "20128"
+    session.config = {"gateway": {"base_url": "https://router.example.com/v1"}}
+    assert tui_adapter.make_session_info_event(session).gateway_endpoint.text == "router.example.com"
+    session.config = {"gateway": {"base_url": "http://localhost:20128/v1?key=secret"}}
+    assert "secret" not in tui_adapter.make_session_info_event(session).gateway_endpoint.text
+
+
+def test_reducer_snapshot_layer_tokens_and_gateway_endpoint() -> None:
+    vault = make_vault()
+    state = CockpitState()
+    reduce_event(
+        state,
+        ev.SessionInfoEvent(
+            session_id=vault.scrub("S-1"),
+            model_id=vault.scrub("m/x"),
+            lane=vault.scrub("executor"),
+            role=vault.scrub("executor"),
+            context_limit=120_000,
+            output_limit=8_000,
+            gateway_endpoint=vault.scrub("20128"),
+        ),
+    )
+    assert state.gateway_endpoint == "20128"
+    assert "9router:20128" in str(render.render_top_bar(state))
+    reduce_event(
+        state,
+        ev.InspectionSnapshotEvent(
+            capsule_pinned=vault.scrub("Pinned 100 tok"),
+            capsule_frozen=vault.scrub("Frozen 200 tok"),
+            capsule_window=vault.scrub("Window 300 tok"),
+            pinned_hash=vault.scrub("hash-full-12345678"),
+            epoch_number=2,
+            context_limit=120_000,
+            fence_tokens=100_000,
+            total_tokens=600,
+            budget_lines=(),
+            file_ledger=(),
+            jit_rules=(),
+            receipts=(),
+            context_text=vault.scrub(""),
+            usage_text=vault.scrub(""),
+            pinned_tokens=100,
+            frozen_tokens=200,
+            window_tokens=300,
+            pinned_hash_full=vault.scrub("hash-full-12345678"),
+        ),
+    )
+    assert state.pinned_tokens == 100
+    assert state.frozen_tokens == 200
+    assert state.window_tokens == 300
+    assert state.pinned_hash_full == "hash-full-12345678"
+    kapsul = str(render.render_inspector(state, "Kapsul"))
+    assert "hash hash-ful" in kapsul
+    assert "sys + tool schema  100 tok" in kapsul
+    assert "repo L0 + ledger  200 tok" in kapsul
+    assert "turn delta + rcpt  300 tok" in kapsul
+    assert "Total: 600 / 120k (0%)" in kapsul

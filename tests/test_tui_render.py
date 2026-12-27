@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import io
+
+from rich.console import Console
+from rich.text import Text
+
 from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.tui import events as ev
 from delta_harness.tui import palette
 from delta_harness.tui import render
 from delta_harness.tui.state import CockpitState, FileLine, RailEntry, reduce_event
+
+ALLOWED_GLYPHS = set("Δ·→•›├└─│█░●►■×□√▌")
 
 
 def make_vault() -> LocalTokenVault:
@@ -17,6 +24,29 @@ def make_vault() -> LocalTokenVault:
 
 def _text(value: str) -> str:
     return make_vault().scrub(value).text
+
+
+def _assert_supported_glyphs(value: str) -> None:
+    for char in value:
+        if ord(char) < 128:
+            continue
+        assert char in ALLOWED_GLYPHS, f"unsupported glyph {char!r} in {value!r}"
+    for forbidden in ("✓", "▶", "▸", "⚠", "❯", "✕", "…"):
+        assert forbidden not in value
+
+
+def _render_block(block: render.Block, width: int) -> list[str]:
+    console = Console(
+        file=io.StringIO(),
+        width=width,
+        force_terminal=False,
+        color_system=None,
+        record=True,
+        markup=False,
+        highlight=False,
+    )
+    console.print(block)
+    return console.export_text().splitlines()
 
 
 def test_palette_catalog_contains_only_real_commands_and_filters_queries() -> None:
@@ -61,72 +91,85 @@ def test_render_top_bar_badges_connection_and_unknown_labels() -> None:
     assert "sesi tidak diketahui" in text
     assert "model tidak diketahui" in text
     assert "epoch tidak diketahui" in text
-    assert "9Router: tidak diketahui" in text
-    assert text.isascii()
+    assert "9router: tidak diketahui" in text
+    _assert_supported_glyphs(text)
 
     state.session_id = "S-42"
     state.model_id = "muse-ember"
     state.epoch_number = 3
     state.connection = "ok"
     text = str(render.render_top_bar(state))
-    assert "sesi S-42" in text
-    assert "model muse-ember" in text
+    assert "S-42" in text
+    assert "muse-ember" in text
     assert "epoch 3" in text
-    assert "9Router: ok" in text
+    assert "9router: ok" in text
+
+    state.gateway_endpoint = "20128"
+    text = str(render.render_top_bar(state))
+    assert "9router:20128" in text
 
     state.lane = "planner"
-    assert "PLAN" in str(render.render_top_bar(state))
+    text = str(render.render_top_bar(state))
+    assert "PLAN" in text
+    state.gateway_endpoint = ""
     state.connection = "retry"
-    assert "9Router: retry" in str(render.render_top_bar(state))
+    assert "9router: retry" in str(render.render_top_bar(state))
     state.connection = "error"
-    assert "9Router: error" in str(render.render_top_bar(state))
+    assert "9router: error" in str(render.render_top_bar(state))
     state.connection = "unknown"
-    assert "9Router: tidak diketahui" in str(render.render_top_bar(state))
+    assert "9router: tidak diketahui" in str(render.render_top_bar(state))
 
 
 def test_render_status_bar_shows_context_cache_cost_turn_usage_and_busy_clock() -> None:
     state = CockpitState()
     text = str(render.render_status_bar(state))
-    assert "Konteks tidak diketahui" in text
+    assert "ctx tidak diketahui" in text
     assert "cache tidak diketahui" in text
-    assert "estimasi Rp tidak diketahui" in text
+    assert "est Rp tidak diketahui" in text
     assert "turn 0" in text
     assert "usage: tidak diketahui" in text
-    assert "siap" in text
     assert "Esc batalkan" not in text
-    assert text.isascii()
+    _assert_supported_glyphs(text)
 
-    state.context_tokens = 2000
-    state.context_limit = 100_000
-    state.cache_ratio = 0.4
-    state.session_cost_idr = 1234.5
+    # With real values the wide bar fits the right-aligned key hints.
+    state.context_tokens = 62_000
+    state.context_limit = 120_000
+    state.cache_ratio = 0.71
+    state.session_cost_idr = 93.87
     state.cost_unknown = False
     state.usage_status = "exact"
-    state.turns_used = 2
+    state.turns_used = 3
     state.max_turns_per_task = 30
-    rendered = str(render.render_status_bar(state))
-    assert "Konteks [####------]" not in rendered  # 2% of a 10-cell bar
-    assert "2000" not in rendered  # thousands separators are used
-    assert "2,000/100,000" in rendered
-    assert "2%" in rendered
-    assert "cache 40.0%" in rendered
-    assert "estimasi Rp 1,234.50" in rendered
-    assert "turn 2/30" in rendered
+    rendered = str(render.render_status_bar(state, width=134))
+    assert len(rendered) <= 132
+    assert "ctx 62k/120k (52%)" in rendered
+    assert "█" in rendered and "░" in rendered
+    assert "cache 71%" in rendered
+    assert "est Rp 93,87" in rendered
+    assert "turn 3/30" in rendered
     assert "usage: exact" in rendered
+    assert "ctrl+b inspector" in rendered
+    assert "ctrl+p cmds" in rendered
+    assert "esc cancel" in rendered
+    _assert_supported_glyphs(rendered)
 
     state.busy = True
     busy = str(
-        render.render_status_bar(state, spinner="\\", elapsed_seconds=1.25)
+        render.render_status_bar(
+            state, spinner="\\", elapsed_seconds=1.25, width=134
+        )
     )
     assert "\\ bekerja 1.2s" in busy
     assert "Esc batalkan" in busy
-    assert "siap" not in busy
+    assert "ctrl+b inspector" not in busy
+    _assert_supported_glyphs(busy)
 
     strip = str(
         render.render_rail_strip(state, spinner="/", elapsed_seconds=0.5)
     )
     assert "T0 siap" in strip or "berjalan" in strip
     assert "/ bekerja 0.5s" in strip
+    _assert_supported_glyphs(strip)
 
     empty_strip = str(render.render_rail_strip(CockpitState()))
     assert "T0 siap" in empty_strip
@@ -134,25 +177,58 @@ def test_render_status_bar_shows_context_cache_cost_turn_usage_and_busy_clock() 
     assert "belum ada aktivitas" in empty_strip
 
 
-def test_render_narrow_top_and_status_bars_fit_columns() -> None:
+def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
     state = CockpitState()
+    footer = str(render.render_footer_text(state))
+    assert "□ menunggu perintah berikutnya" in footer
+    assert "cache prefix belum terkunci" in footer
+    _assert_supported_glyphs(footer)
+
+    state.pinned_hash = "a9c4f21b"
+    footer = str(render.render_footer_text(state))
+    assert "cache prefix terkunci" in footer
+    assert "(hash a9c4f21b)" in footer
+    narrow_footer = str(render.render_footer_text(state, width=60))
+    assert len(narrow_footer) <= 60
+    assert "cache prefix terkunci" in narrow_footer
+    assert "(hash" not in narrow_footer
+
+    state.busy = True
+    busy_footer = str(
+        render.render_footer_text(state, spinner="/", elapsed_seconds=0.5)
+    )
+    assert "/ bekerja 0.5s" in busy_footer
+    assert "Esc batalkan" in busy_footer
+
+    header = str(render.render_composer_header(state))
+    assert "You ›" in header
+    assert "[EXEC]" in header
+    assert "Shift+Enter" in header
+    assert "ketik / untuk command" in header
+    _assert_supported_glyphs(header)
+    state.lane = "planner"
+    assert "[PLAN]" in str(render.render_composer_header(state))
+
+    empty = CockpitState()
     for width in (70, 60):
         usable = width - 2
-        top = str(render.render_top_bar(state, width=width))
+        top = str(render.render_top_bar(empty, width=width))
         lines = top.splitlines()
         assert len(lines) == 2
         assert all(len(line) <= usable for line in lines)
         for token in (
             "DeltaHarness",
             "EXEC",
-            "sesi",
             "model",
             "epoch",
-            "9Router: tidak diketahui",
+            "9router: tidak diketahui",
         ):
             assert token in top
-        assert top.isascii()
+        if width == 70:
+            assert "sesi" in top
+        _assert_supported_glyphs(top)
 
+    state = CockpitState()
     state.session_id = "S-demo-cockpit"
     state.model_id = "kenari/muse-ember-1-1"
     state.epoch_number = 1
@@ -161,15 +237,16 @@ def test_render_narrow_top_and_status_bars_fit_columns() -> None:
     lines = top.splitlines()
     assert len(lines) == 2
     assert all(len(line) <= 68 for line in lines)
-    assert "sesi S-demo-cockpit" in top
-    assert "model kenari/muse-ember-1-1" in top
+    assert "S-demo-cockpit" in top
+    assert "kenari/muse-ember-1-1" in top
     assert "epoch 1" in top
-    assert "9Router: ok" in top
+    assert "9router: ok" in top
 
     state.context_tokens = 62_000
     state.context_limit = 120_000
     state.cache_ratio = 0.71
     state.session_cost_idr = 93.87
+    state.cost_unknown = False
     state.usage_status = "exact"
     state.turns_used = 3
     state.max_turns_per_task = 30
@@ -178,15 +255,16 @@ def test_render_narrow_top_and_status_bars_fit_columns() -> None:
     assert len(lines) == 3
     assert all(len(line) <= 68 for line in lines)
     for token in (
-        "Konteks",
-        "cache 71.0%",
-        "estimasi Rp 93.87",
+        "ctx 62k/120k (52%)",
+        "cache 71%",
+        "est Rp 93,87",
         "turn 3/30",
         "usage: exact",
         "siap",
         "Shift+Enter/Ctrl+J",
     ):
         assert token in status
+    _assert_supported_glyphs(status)
 
     state.busy = True
     unknown_busy_state = CockpitState(busy=True)
@@ -202,6 +280,7 @@ def test_render_narrow_top_and_status_bars_fit_columns() -> None:
         assert "\\ bekerja 1.2s" in busy
         assert "Esc batalkan" in busy
         assert "siap" not in busy
+        _assert_supported_glyphs(busy)
 
 
 def test_render_timeline_contains_turn_epoch_markers_zoom_patch_and_jit() -> None:
@@ -240,9 +319,7 @@ def test_render_timeline_contains_turn_epoch_markers_zoom_patch_and_jit() -> Non
         ev.ToolResultEvent(
             call_id=vault.scrub("c2"),
             tool_name=vault.scrub("patch_symbol"),
-            text=vault.scrub(
-                "patched src/app.py::add\n@@\n-old\n+new"
-            ),
+            text=vault.scrub("patched src/app.py::add\n@@\n-old\n+new"),
             ok=True,
             lane=vault.scrub("executor"),
         ),
@@ -277,6 +354,9 @@ def test_render_timeline_contains_turn_epoch_markers_zoom_patch_and_jit() -> Non
             receipts=(vault.scrub("RCPT-01 | big.txt: 10 lines"),),
             context_text=vault.scrub("Rincian konteks"),
             usage_text=vault.scrub("Usage 1 hari"),
+            pinned_tokens=10,
+            frozen_tokens=20,
+            window_tokens=30,
         ),
     ]
     for event in events:
@@ -290,20 +370,21 @@ def test_render_timeline_contains_turn_epoch_markers_zoom_patch_and_jit() -> Non
 
     timeline = str(render.render_timeline(state))
     assert "TIMELINE" in timeline
-    assert timeline.isascii()
     assert "T1" in timeline
     assert "Epoch 2" in timeline
-    assert "tool read_zoom" in timeline
-    assert "ok read_zoom" in timeline
-    assert "zoom src/app.py L1" in timeline
-    assert "[REF:src/app.py:1-5]" in timeline
-    assert "[SEC_1]" in timeline
-    assert "receipt RCPT-01" in timeline
-    assert "patch src/app.py::add (+1 -1)" in timeline
-    assert "jit aktif 1/tersedia 3" in timeline
+    assert "├─ REF app" in timeline
+    assert "SEC_01" in timeline
+    assert "zoom" in timeline
+    assert "RCPT01" in timeline
+    assert "patch" in timeline
+    assert "JIT #1" in timeline
     assert "python-safe-edit" not in timeline
+    assert "T2 ·" in timeline and "ready" in timeline
+    _assert_supported_glyphs(timeline)
     # Turn header precedes the markers belonging to that turn.
-    assert timeline.index("T1") < timeline.index("[REF:src/app.py:1-5]")
+    assert timeline.index("T1") < timeline.index("REF app")
+    # Compact labels do not repeat generic tool names.
+    assert "tool read_zoom" not in timeline
 
     # Repeated snapshots with the same JIT signature do not duplicate rail rows.
     reduce_event(state, events[-1])
@@ -331,33 +412,47 @@ def test_render_timeline_turn_detail_fits_single_rail_line() -> None:
         ),
     )
     state.turn_status[1] = True
-    lines = str(render.render_timeline(state)).splitlines()
-    assert lines[1].startswith("T1 [ok]")
-    assert len(lines[1]) <= 28
+    timeline = str(render.render_timeline(state))
+    lines = timeline.splitlines()
+    assert lines[0] == "TIMELINE"
+    assert lines[2].startswith("T1 √")
+    assert "SEC_01" in timeline
+    assert "Epoch 1" not in timeline
+    assert "ready" not in timeline or "T2 ·" in timeline
+    assert all(len(line) <= 28 for line in lines)
+    _assert_supported_glyphs(timeline)
+
+    empty = str(render.render_timeline(CockpitState()))
+    assert "Belum ada aktivitas." in empty
 
 
 def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:
     initial = CockpitState()
     kapsul = str(render.render_inspector(initial, "Kapsul"))
+    assert "DELTA INSPECTOR" in kapsul
+    assert "read-only" in kapsul
     assert all(label in kapsul for label in render.INSPECTOR_TABS)
-    assert "Kapsul 3-layer" in kapsul
-    assert "total: tidak diketahui tok" in kapsul
-    assert "fence: tidak diketahui" in kapsul
-    assert "Pinned: tidak diketahui" in kapsul
-    assert "File Ledger" in kapsul
-    assert "JIT Rules" in kapsul
+    assert "ESGL 3-LAYER CAPSULE" in kapsul
+    assert "1. Pinned" in kapsul
+    assert "hash tidak diketahui" in kapsul
+    assert "2. Frozen" in kapsul
+    assert "epoch #tidak diketahui" in kapsul
+    assert "3. Window" in kapsul
+    assert "Total: tidak diketahui / tidak diketahui" in kapsul
+    assert "JIT RULES ACTIVE" in kapsul
     assert "tidak diketahui" in kapsul
+    _assert_supported_glyphs(kapsul)
 
     state = CockpitState()
     state.snapshot_received = True
     state.epoch_number = 2
-    state.inspector_total_tokens = 6000
-    state.context_limit = 100_000
-    state.fence_tokens = 100_000
-    state.capsule_pinned = "Pinned 100 tok"
-    state.capsule_frozen = "Frozen 200 tok"
-    state.capsule_window = "Window 300 tok"
-    state.pinned_hash = "abc123"
+    state.inspector_total_tokens = 42_000
+    state.context_limit = 120_000
+    state.fence_tokens = 15_800
+    state.pinned_hash = "abcdef12"
+    state.pinned_tokens = 4200
+    state.frozen_tokens = 11_600
+    state.window_tokens = 26_200
     state.budget_lines = ["Cache hit: 40.0%"]
     state.file_ledger = [FileLine("src/app.py", "1-20", "L2")]
     state.jit_rules = ["aktif 1 / tersedia 3", "python-safe-edit"]
@@ -366,40 +461,45 @@ def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:
     state.jit_cards = ["python-safe-edit"]
     state.receipts = ["RCPT-01 | big.txt: 10 lines"]
     state.secret_handles = ["[SEC_1]"]
-    state.context_text = "Rincian konteks"
-    state.usage_text = "Usage 1 hari: total 10.000 token"
     state.context_tokens = 6000
     state.cache_ratio = 0.4
     state.session_cost_idr = 12.5
     state.usage_status = "exact"
 
     kapsul = str(render.render_inspector(state, "Kapsul"))
-    assert "Epoch: 2 | total: 6,000/100,000 tok | fence: 100000" in kapsul
-    assert "Pinned: Pinned 100 tok" in kapsul
-    assert "Frozen: Frozen 200 tok" in kapsul
-    assert "Window: Window 300 tok" in kapsul
-    assert "Hash: abc123" in kapsul
+    assert "1. Pinned   hash abcdef12" in kapsul
+    assert "sys + tool schema  4.2k tok" in kapsul
+    assert "status: IMMUTABLE √" in kapsul
+    assert "2. Frozen   epoch #2" in kapsul
+    assert "repo L0 + ledger  11.6k tok" in kapsul
+    assert "fence: 15.8k tok" in kapsul
+    assert "3. Window   append-only" in kapsul
+    assert "turn delta + rcpt  26.2k tok" in kapsul
+    assert "Total: 42.0k / 120k (35%)" in kapsul
+    assert "JIT RULES ACTIVE (1/3)" in kapsul
+    assert "• python-safe-edit" in kapsul
+    assert "BUDGET" in kapsul
     assert "Cache hit: 40.0%" in kapsul
-    assert "File Ledger: 1 file" in kapsul
-    assert "JIT Rules: aktif 1 / tersedia 3: python-safe-edit" in kapsul
-    assert "Receipts: 1 receipt" in kapsul
-    assert "Token Vault: 1 handle ([SEC_1])" in kapsul
+    assert "FILE LEDGER   1 file" in kapsul
+    assert "RECEIPTS      1 receipt" in kapsul
+    assert "TOKEN VAULT   1 handle ([SEC_1])" in kapsul
+    _assert_supported_glyphs(kapsul)
 
     ledger = str(render.render_inspector(state, "Ledger"))
-    assert "File Ledger" in ledger
+    assert "FILE LEDGER" in ledger
     assert "src/app.py" in ledger
     assert "zoom L2 | visible 1-20" in ledger
 
     receipts = str(render.render_inspector(state, "Receipts"))
-    assert "Receipts" in receipts
+    assert "RECEIPTS" in receipts
     assert "RCPT-01 | big.txt: 10 lines" in receipts
 
     usage = str(render.render_inspector(state, "Usage"))
+    assert "USAGE" in usage
     assert "Konteks: 6,000" in usage
-    assert "cache 40.0%" in usage
+    assert "cache 40%" in usage
     assert "estimasi Rp 12.50" in usage
     assert "usage: exact" in usage
-    assert "Usage 1 hari: total 10.000 token" in usage
     assert "tidak diketahui" in str(render.render_inspector(CockpitState(), "Usage"))
 
     # Unknown tab names fall back to Kapsul.
@@ -408,8 +508,15 @@ def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:
     )
     assert render.normalize_inspector_tab("ledger") == "Ledger"
 
+    # Tabs sit on content row 1 (row 0 is the header) and click ranges cover
+    # every label token.
+    layout = render.inspector_tab_layout()
+    assert [label for label, _start, _end in layout] == list(render.INSPECTOR_TABS)
+    assert layout[0][1] == 0
+    assert layout[-1][2] == len(" Kapsul  Ledger  Receipts  Usage ")
 
-def test_render_transcript_blocks_safe_markdown_path_denied_diff_and_warnings() -> None:
+
+def test_render_transcript_cards_safe_markdown_errors_diff_and_receipts() -> None:
     markdown = str(
         render.render_assistant_markdown(
             "# Judul\n"
@@ -418,37 +525,102 @@ def test_render_transcript_blocks_safe_markdown_path_denied_diff_and_warnings() 
             "[bold red]not markup[/bold red]"
         )
     )
+    assert markdown.startswith("Assistant")
     assert "Judul" in markdown
     assert "tebal" in markdown
     assert "**tebal**" not in markdown
-    assert "--- python ---" in markdown
+    assert "python" in markdown
     assert "print('[bold red]x[/bold red]')" in markdown
     assert "[bold red]not markup[/bold red]" in markdown
     assert "not markup[/bold red]" in markdown
+    _assert_supported_glyphs(markdown)
 
-    live = str(render.render_stream_live("sebagian"))
-    assert "Assistant> " in live and "sebagian" in live
+    state = CockpitState(model_id="muse-ember", turn_counter=2)
+    header_md = str(render.render_assistant_markdown("Halo", state=state))
+    assert header_md.startswith("Assistant  muse-ember · T2")
+
+    live = str(render.render_stream_live("sebagian", state=state))
+    assert "Assistant" in live and "sebagian" in live
+    _assert_supported_glyphs(live)
+
     user = str(render.render_user_block("[red]halo[/red]"))
-    assert "[red]halo[/red]" in user
+    assert "You ›" in user and "[red]halo[/red]" in user
+    user_card = render.render_user_card("[red]halo[/red]")
+    assert isinstance(user_card, render.Block)
+    assert user_card.bg == render.USER_BG
+    assert user_card.bar == 2
+    assert "[red]halo[/red]" in str(user_card)
 
     call = str(render.render_tool_call_block("read_zoom", '{"path":"a.py"}'))
-    assert "[tool call read_zoom]" in call
-    assert '{"path":"a.py"}' in call
+    assert "read_zoom (a.py)" in call
+
+    assert render._format_tool_arguments(
+        "read_zoom", '{"path":"src/x.py","level":"L2","symbol":"add"}'
+    ) == "src/x.py, level=L2, symbol=add"
+    assert render._format_tool_arguments(
+        "patch_symbol", '{"path":"mod.py","symbol_name":"add"}'
+    ) == "mod.py, add"
+    assert render._format_tool_arguments(
+        "shell", '{"command":"pytest -q"}'
+    ) == "cmd:pytest -q"
+    assert render._format_tool_arguments(
+        "write_file", '{"path":"mod.py","content":"x"}'
+    ) == "mod.py"
+
+    read_card = str(
+        render.render_tool_card(
+            "read_zoom",
+            '{"path":"mod.py","level":"L2","symbol":"add"}',
+            "L2 mod.py::add L1-L2 (function)\ndef add(a, b):\n    return a + b",
+            token_estimate=62,
+        )
+    )
+    assert "● read_zoom (mod.py, level=L2, symbol=add)" in read_card
+    assert "62 tok" in read_card
+    assert "def add" not in read_card
+
+    ref_card = str(
+        render.render_tool_card(
+            "read_zoom",
+            '{"path":"mod.py","level":"L2","symbol":"add"}',
+            "[REF:f04#L1-120 | unchanged]",
+            token_estimate=62,
+        )
+    )
+    assert "[REF:f04#L1-120 | unchanged]" in ref_card
+
+    patch_card = str(
+        render.render_tool_card(
+            "patch_symbol",
+            '{"path":"mod.py","symbol_name":"add"}',
+            "patched mod.py::add\n-    return a + b\n+    return a * b",
+            token_estimate=38,
+        )
+    )
+    assert "● patch_symbol (mod.py, add)" in patch_card
+    assert "AST ok" in patch_card
+    assert "38 tok" in patch_card
+    assert "output" in patch_card
+    assert "+    return a * b" not in patch_card
 
     path_denied = str(
-        render.render_tool_result_block(
+        render.render_tool_card(
             "write_file",
+            '{"path":"../escape.txt","content":"x"}',
             '{"error":"path_denied","message":"outside workspace"}',
             ok=False,
         )
     )
+    assert "● write_file (../escape.txt)" in path_denied
     assert "path_denied" in path_denied
     assert "Path ditolak" in path_denied
     assert "outside workspace" in path_denied
+    _assert_supported_glyphs(path_denied)
 
     confirmation = str(
-        render.render_tool_result_block(
+        render.render_tool_card(
             "shell",
+            '{"command":"rm -rf ."}',
             '{"error":"confirmation_denied","message":"manual confirmation"}',
             ok=False,
         )
@@ -463,53 +635,102 @@ def test_render_transcript_blocks_safe_markdown_path_denied_diff_and_warnings() 
         "+new = 2",
     ]
     assert render.diff_stats(patch_text) == (1, 1)
-    result = str(render.render_tool_result_block("patch_symbol", patch_text, ok=True))
-    assert "patched a.py::add" in result
-    assert "+new = 2" not in result
-    diff = str(render.render_diff_block(patch_text, "patch_symbol"))
-    assert "DIFF patch_symbol (+1 -1)" in diff
-    assert "-old = 1" in diff
-    assert "+new = 2" in diff
+    diff_card = render.render_diff_card(patch_text)
+    assert diff_card is not None
+    diff_text = str(diff_card)
+    assert "- old = 1" in diff_text
+    assert "+ new = 2" in diff_text
+    assert diff_card.bg == render.DIFF_BG
+    assert render.render_diff_card("patched only") is None
 
-    vault_block = str(render.render_vault_block(["[SEC_1]", "[SEC_2]"]))
-    assert "[Token Vault]" in vault_block
-    assert "2 handle" in vault_block
-    assert "[SEC_1]" in vault_block and "[SEC_2]" in vault_block
+    vault_card = render.render_vault_card(["[SEC_01]", "[SEC_02]"])
+    vault_text = str(vault_card)
+    assert "Token Vault" in vault_text
+    assert "2 nilai sensitif disensor" in vault_text
+    assert "→ [SEC_01] [SEC_02]" in vault_text
+    assert vault_card.bg == render.VAULT_BG
 
     receipt = str(
-        render.render_receipt_block("RCPT-01", "RCPT-01 | big.txt", "read_file")
+        render.render_receipt_card(
+            "RCPT-07",
+            "[RCPT-07] shell: pytest tests/auth -q --tb=short | exit: 1\n"
+            "summary: 2 failed, 14 passed | top_err: http.ReadTimeout@router.py:84\n"
+            "raw_bytes: 8420 | compiled_bytes: 610",
+        )
     )
-    assert "RCPT-01" in receipt and "read_file" in receipt
+    assert "► [RCPT-07]" in receipt
+    assert 'cmd:"pytest tests/auth -q --tb=short"' in receipt
+    assert "exit:1" in receipt
+    assert "(2 failed, 14 passed)" in receipt
+    assert "top_err:" in receipt
+    assert "http.ReadTimeout@router.py:84" in receipt
+    assert "raw:8,420B → tier0:610B" in receipt
+    assert "(-92.8%)" in receipt
+    _assert_supported_glyphs(receipt)
 
-    budget = str(render.render_warning_block("budget", "80% budget terpakai"))
-    assert "[budget]" in budget and "80%" in budget
-    cache = str(render.render_warning_block("cache", "cache hit turun 40 poin"))
-    assert "[cache]" in cache
+    budget = str(render.render_warning_card("budget", "80% budget terpakai"))
+    assert "! budget" in budget and "80%" in budget
+    cache = str(render.render_warning_card("cache", "cache hit turun 40 poin"))
+    assert "! cache" in cache
     loop_guard = str(
-        render.render_warning_block(
+        render.render_warning_card(
             "guard", "Loop Guard: error berulang", level="error"
         )
     )
-    assert "[loop guard]" in loop_guard
+    assert "! loop guard" in loop_guard
     cancelled = str(
-        render.render_warning_block(
+        render.render_warning_card(
             "session", "Turn dibatalkan oleh pengguna (Esc)."
         )
     )
-    assert "[dibatalkan]" in cancelled
+    assert "! dibatalkan" in cancelled
 
     retry = str(render.render_router_block("retry", "Router retry #2 HTTP 503"))
-    assert "[router retry]" in retry and "503" in retry
+    assert "router retry" in retry and "503" in retry
     fallback = str(
         render.render_router_block("fallback", "Router fallback #3 model: m/b")
     )
-    assert "[router fallback]" in fallback and "m/b" in fallback
+    assert "router fallback" in fallback and "m/b" in fallback
 
-    report = str(
-        render.render_report_block("Rincian konteks", "baris satu\nbaris dua")
+    report = render.render_report_card("Rincian konteks", "baris satu\nbaris dua")
+    assert isinstance(report, render.Block)
+    assert "Rincian konteks" in str(report)
+    assert "baris satu" in str(report) and "baris dua" in str(report)
+
+    startup = render.render_startup_error("Session error: boom")
+    assert "boom" in str(startup)
+
+    assert str(render.render_tool_card("shell", '{"command":"ls"}', "", finished=False)).startswith("● shell")
+
+
+def test_block_renders_full_width_rows_with_gap_and_padding() -> None:
+    text = Text("satu dua tiga empat lima enam tujuh delapan sembilan sepuluh")
+    block = render.Block(
+        text,
+        accent=render.GREEN,
+        bg=render.TOOL_BG,
+        bar=2,
+        gap_before=True,
+        pad_bottom=1,
     )
-    assert "[Rincian konteks]" in report
-    assert "baris satu" in report and "baris dua" in report
+    lines = _render_block(block, 20)
+    assert lines[0] == " " * 20
+    assert all(len(line) == 20 for line in lines)
+    assert "▌" in lines[1]
+    assert lines[1].startswith("▌ ")
+    # Wrapped content rows and the explicit bottom padding are all padded.
+    assert len(lines) >= 5
+    assert lines[-1] == " " * 20
+    combined = "\n".join(lines)
+    assert "sepuluh" in combined
+
+    no_bar = render.Block(Text("polos"), accent=None, bg=render.BG, bar=0, gap_before=False)
+    lines = _render_block(no_bar, 12)
+    assert lines == ["polos       "]
+
+    # Literal Rich markup must stay visible as text.
+    literal = render.render_user_block("[bold red]bukan markup[/bold red]")
+    assert "[bold red]bukan markup[/bold red]" in str(literal)
 
 
 def test_render_palette_windows_items_and_marks_selection() -> None:
@@ -520,7 +741,8 @@ def test_render_palette_windows_items_and_marks_selection() -> None:
     assert "/planner" in full
     assert "/learnings" not in full
     assert "9 perintah berikutnya" in full
-    assert full.count("> ") >= 1
+    assert "› /context" in full
+    _assert_supported_glyphs(full)
 
     middle = str(render.render_palette(items, selected_index=7, max_items=5))
     assert "perintah sebelumnya" in middle
@@ -534,7 +756,7 @@ def test_render_palette_windows_items_and_marks_selection() -> None:
     row_count = sum(
         1
         for line in middle.splitlines()
-        if line.startswith(("> ", "  /"))
+        if line.startswith(("› ", "  /"))
     )
     assert row_count == 5
 

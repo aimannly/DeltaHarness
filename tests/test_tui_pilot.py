@@ -68,6 +68,10 @@ def _find_texts(app: CockpitApp) -> str:
     chunks.append(str(app.query_one("#rail-pane").render()))
     chunks.append(str(app.query_one("#inspector-pane").render()))
     chunks.append(str(app.query_one("#stream-live").render()))
+    chunks.append(str(app.query_one("#transcript-footer").render()))
+    chunks.append(str(app.query_one("#composer-head").render()))
+    transcript = app.query_one("#transcript-pane", RichLog)
+    chunks.extend(strip.text for strip in transcript.lines)
     return "\n".join(chunks)
 
 
@@ -169,8 +173,9 @@ def test_pilot_full_turn_streaming_mock_transport_and_scrubbed_secret(
             # Inspector shows capsule/budget/receipt sections.
             inspector = _find_texts(app)
             assert "Kapsul" in inspector
-            assert "File Ledger" in inspector
-            assert "JIT Rules" in inspector
+            assert "ESGL 3-LAYER CAPSULE" in inspector
+            assert "FILE LEDGER" in inspector
+            assert "JIT RULES ACTIVE" in inspector
             composer.value = "/usage 999"
             await pilot.press("enter")
             await _wait_until(
@@ -344,18 +349,21 @@ def test_pilot_layout_switches_when_resized(tmp_path: Path) -> None:
             status_bar = app.query_one("#status-bar")
             rail = app.query_one("#rail-pane")
             assert app.layout_tier == "wide"
-            assert rail.size.width == 24
+            assert rail.size.width == 15
+            assert rail.region.width == 18
+            assert app.query_one("#inspector-pane").region.width == 36
             assert "\n" not in str(top_bar.render())
-            assert len(str(status_bar.render()).splitlines()) == 2
+            assert len(str(status_bar.render()).splitlines()) == 1
             await pilot.resize_terminal(80, 24)
             await pilot.pause(0.2)
             assert app.layout_tier == "compact"
             assert app.query_one("#inspector-pane").display is False
+            assert app.query_one("#rail-strip").display is True
             assert top_bar.size.height == 2
             assert status_bar.size.height == 3
             compact_top = str(top_bar.render())
             assert len(compact_top.splitlines()) == 2
-            assert "9Router:" in compact_top
+            assert "9router:" in compact_top
             assert "epoch" in compact_top
             compact_status = str(status_bar.render())
             assert len(compact_status.splitlines()) == 3
@@ -365,19 +373,22 @@ def test_pilot_layout_switches_when_resized(tmp_path: Path) -> None:
             await pilot.pause(0.2)
             assert app.layout_tier == "minimal"
             assert app.query_one("#rail-pane").display is False
+            assert app.query_one("#rail-strip").display is False
             assert len(str(top_bar.render()).splitlines()) == 2
-            assert "9Router:" in str(top_bar.render())
+            assert "9router:" in str(top_bar.render())
             assert len(str(status_bar.render()).splitlines()) == 3
             await pilot.resize_terminal(130, 30)
             await pilot.pause(0.2)
             assert app.layout_tier == "wide"
             assert app.query_one("#inspector-pane").display is True
             assert app.query_one("#rail-pane").display is True
-            assert rail.size.width == 28
+            assert rail.size.width == 15
+            assert top_bar.region.height == 2
             assert top_bar.size.height == 1
-            assert status_bar.size.height == 2
+            assert status_bar.region.height == 1
+            assert status_bar.size.height == 1
             assert "\n" not in str(top_bar.render())
-            assert len(str(status_bar.render()).splitlines()) == 2
+            assert len(str(status_bar.render()).splitlines()) == 1
 
     asyncio.run(run())
 
@@ -1073,24 +1084,24 @@ def test_pilot_inspector_tabs_toggle_click_and_responsive_overlay(
             assert inspector.display is True
             assert workspace.has_class("inspector-hidden") is False
             for key, tab, marker in (
-                ("ctrl+2", "Ledger", "File Ledger"),
-                ("ctrl+3", "Receipts", "Receipts"),
-                ("ctrl+4", "Usage", "Konteks"),
-                ("ctrl+1", "Kapsul", "Kapsul 3-layer"),
+                ("ctrl+2", "Ledger", "FILE LEDGER"),
+                ("ctrl+3", "Receipts", "RECEIPTS"),
+                ("ctrl+4", "Usage", "USAGE"),
+                ("ctrl+1", "Kapsul", "ESGL 3-LAYER CAPSULE"),
             ):
                 await pilot.press(key)
                 await pilot.pause(0.05)
                 assert app.inspector_tab == tab
                 assert inspector.display is True
                 assert marker in str(inspector.render())
-            # Click the Usage tab on the tab bar row.
+            # Click the Usage tab on the tab bar row (row 1 under the header).
             usage_start = next(
                 start
                 for label, start, _end in render.inspector_tab_layout()
                 if label == "Usage"
             )
             await pilot.click(
-                "#inspector-pane", offset=(2 + usage_start + 1, 1)
+                "#inspector-pane", offset=(2 + usage_start + 1, 2)
             )
             await pilot.pause(0.1)
             assert app.inspector_tab == "Usage"
@@ -1221,8 +1232,11 @@ def test_pilot_escape_cancels_turn_shows_spinner_and_accepts_next_prompt(
             assert app.state.last_turn_ok is False
             assert app.state.turn_status[1] is False
             finished_status = str(app.query_one("#status-bar").render())
-            assert "siap" in finished_status
+            assert "usage:" in finished_status
+            assert "bekerja" not in finished_status
             assert "Esc batalkan" not in finished_status
+            footer = str(app.query_one("#transcript-footer").render())
+            assert "menunggu perintah berikutnya" in footer
             transcript = app.query_one("#transcript-pane", RichLog)
             rendered = "\n".join(strip.text for strip in transcript.lines)
             assert "Turn dibatalkan oleh pengguna (Esc)." in rendered
@@ -1358,17 +1372,25 @@ def test_pilot_path_denied_and_patch_diff_render_clearly(
                     "#transcript-pane", RichLog
                 ).lines
             )
-            assert "[tool error write_file] path_denied" in rendered
+            assert "path_denied" in rendered
             assert "Path ditolak" in rendered
-            assert "DIFF patch_symbol (+1 -1)" in rendered
-            assert "-    return a + b" in rendered
-            assert "+    return a * b" in rendered
+            assert "write_file (../escape.txt)" in rendered
+            assert "patch_symbol (mod.py, add)" in rendered
+            assert "AST ok" in rendered
+            assert "output" in rendered
+            assert "- return a + b" in rendered
+            assert "+ return a * b" in rendered
+            # Raw tool-call JSON and the old verbose result header are gone.
+            assert "[tool call read_zoom]" not in rendered
+            assert '"new_code_or_diff"' not in rendered
             timeline = str(app.query_one("#rail-pane").render())
-            assert "patch mod.py::add (+1 -1)" in timeline
+            assert "path_denied" in timeline
+            assert "patch" in timeline
+            assert "├─ " in timeline or "└─ " in timeline
             status = str(app.query_one("#status-bar").render())
-            assert "Konteks" in status
+            assert "ctx " in status
             assert "cache" in status
-            assert "estimasi Rp" in status
+            assert "est " in status
             assert "usage:" in status
             composer.value = "/exit"
             await pilot.press("enter")
@@ -1424,3 +1446,188 @@ def test_pilot_planner_switch_updates_top_bar_badge(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+
+
+def test_pilot_design_layout_geometry_composer_and_footer(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        return _json_response(body["model"], "ok")
+
+    app = _make_app(tmp_path, handler, session_id="S-pilot-geometry")
+
+    async def run() -> None:
+        async with app.run_test(size=(134, 34)) as pilot:
+            await _wait_until(
+                lambda: app.state.session_id == "S-pilot-geometry", pilot
+            )
+            await pilot.pause(0.2)
+            top_bar = app.query_one("#top-bar")
+            rail = app.query_one("#rail-pane")
+            transcript = app.query_one("#transcript-pane", RichLog)
+            footer = app.query_one("#transcript-footer")
+            inspector = app.query_one("#inspector-pane")
+            composer_shell = app.query_one("#composer-shell")
+            composer_bar = app.query_one("#composer-bar")
+            composer_head = app.query_one("#composer-head")
+            composer = app.query_one("#composer")
+            status_bar = app.query_one("#status-bar")
+            workspace = app.query_one("#workspace")
+
+            assert top_bar.region.height == 2
+            assert top_bar.size.height == 1
+            top_text = str(top_bar.render())
+            assert "Δ DeltaHarness" in top_text
+            assert "EXEC" in top_text
+            assert "9router:20128" in top_text
+
+            assert rail.region.width == 18
+            assert rail.size.width == 15
+            assert inspector.region.width == 36
+            assert inspector.size.width == 33
+            transcript_box = app.query_one("#transcript-box")
+            assert transcript_box.region.width == 80
+            assert transcript.region.x == 18
+            assert transcript.content_region.x == 20
+            assert transcript.content_region.width == 76
+            assert footer.region.width == 80
+            assert footer.content_region.width == 76
+            footer_text = str(footer.render())
+            assert "menunggu perintah berikutnya" in footer_text
+            assert "cache prefix" in footer_text
+
+            # Composer shell is inset 2 columns, 5 rows tall with top/bottom
+            # rules; the cyan bar spans the 3 inner rows and the head/input
+            # share the same left edge.
+            assert composer_shell.region.x == 2
+            assert composer_shell.region.width == 130
+            assert composer_shell.region.height == 5
+            assert composer_bar.region.width == 1
+            assert composer_bar.region.height == 3
+            assert composer_head.region.height == 1
+            assert composer.region.height == 1
+            assert composer.region.x == composer_head.region.x
+            assert composer.region.y == composer_head.region.y + 1
+            head_text = str(composer_head.render())
+            assert "You ›" in head_text
+            assert "[EXEC]" in head_text
+            assert "Shift+Enter" in head_text
+
+            assert status_bar.region.y == 33
+            assert status_bar.region.height == 1
+            assert status_bar.content_region.x == 2
+            status_text = str(status_bar.render())
+            assert "ctx " in status_text
+            assert "usage:" in status_text
+
+            # Ctrl+B hides the inspector and lets the transcript use the space.
+            await pilot.press("ctrl+b")
+            await pilot.pause(0.1)
+            assert inspector.display is False
+            assert workspace.has_class("inspector-hidden") is True
+            assert app.query_one("#transcript-box").region.width == 116
+            await pilot.press("ctrl+b")
+            await pilot.pause(0.1)
+            assert inspector.display is True
+            assert app.query_one("#transcript-box").region.width == 80
+
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
+
+
+def test_pilot_combined_tool_card_and_receipt_card_dedupe(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "mod.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
+    (ws / "big.py").write_text(
+        "".join(f"value_{index} = {index}\n" for index in range(400)),
+        encoding="utf-8",
+    )
+    tool_calls = [
+        [
+            {
+                "id": "call-zoom",
+                "type": "function",
+                "function": {
+                    "name": "read_zoom",
+                    "arguments": json.dumps(
+                        {"path": "mod.py", "level": "L2", "symbol": "add"}
+                    ),
+                },
+            }
+        ],
+        [
+            {
+                "id": "call-big",
+                "type": "function",
+                "function": {
+                    "name": "read_zoom",
+                    "arguments": json.dumps({"path": "big.py", "level": "L3"}),
+                },
+            }
+        ],
+    ]
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-receipt-card"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) <= len(tool_calls):
+            return _json_response(
+                body["model"], "", tool_calls=tool_calls[len(calls) - 1]
+            )
+        return _json_response(body["model"], "selesai")
+
+    app = _make_app(tmp_path, handler, session_id=session_id, workspace=ws)
+
+    async def run() -> None:
+        async with app.run_test(size=(140, 34)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "cek mod.py dan big.py"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and len(calls) >= 3
+                and any(
+                    e.kind == "assistant" and "selesai" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            transcript = app.query_one("#transcript-pane", RichLog)
+            rendered = "\n".join(strip.text for strip in transcript.lines)
+
+            # Combined read_zoom tool card: arguments + result metadata once.
+            assert "● read_zoom (mod.py, level=L2, symbol=add)" in rendered
+            assert "tok" in rendered
+            assert rendered.count("read_zoom (mod.py") == 1
+            assert '{"path"' not in rendered
+            # A large read_zoom result is a receipt pointer, so it renders as
+            # one blue receipt card and the follow-up ReceiptEvent is deduped.
+            assert "[RCPT-" in rendered
+            assert rendered.count("[RCPT-01]") == 1
+            assert rendered.count("► [RCPT-") == 1
+            assert "[RCPT-01] read_zoom" in rendered.replace("\n", " ") or (
+                "read_zoom" in rendered and "big.py" in rendered
+            )
+            assert "exit:0" in rendered.replace(" ", "")
+            assert "raw:" in rendered
+            assert "tier0:" in rendered
+            assert rendered.count("read_zoom (big.py") == 0
+            assert "selesai" in rendered
+
+            receipts = [entry for entry in app.state.rail if entry.kind == "receipt"]
+            assert len(receipts) == 1
+            inspector = str(app.query_one("#inspector-pane").render())
+            assert "RECEIPTS      1 receipt" in inspector
+
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())

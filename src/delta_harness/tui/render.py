@@ -1,78 +1,125 @@
-"""Pure Rich rendering helpers for the Delta Cockpit TUI.
+﻿"""Pure Rich rendering helpers for the Delta Cockpit TUI.
 
-Every function in this module returns a :class:`rich.text.Text` object built
-from already-scrubbed plain strings.  Rich markup is never parsed, so literal
-brackets such as ``[bold red]`` or ``[SEC_1]`` stay visible as text.
+Every function in this module returns a :class:`rich.text.Text` object (or a
+small Rich renderable) built from already-scrubbed plain strings.  Rich markup
+is never parsed, so literal brackets such as ``[bold red]`` or ``[SEC_1]``
+stay visible as text.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from typing import Iterable, Sequence
+from typing import Iterable, Iterator, Sequence
 
+from rich.console import Console, ConsoleOptions, RenderResult
+from rich.measure import Measurement
 from rich.text import Text
 
 from delta_harness.tui.palette import PaletteCommand
 from delta_harness.tui.state import CockpitState, RailEntry
 
 __all__ = [
+    "ACTIVE_TAB_BG",
+    "AMBER",
     "BG",
+    "BLUE",
     "BORDER",
+    "BORDER_SOFT",
+    "CODE_BG",
+    "COMPOSER_BG",
     "CYAN",
+    "DIFF_BG",
+    "DIM",
     "GREEN",
+    "INPUT_BG",
+    "INSPECTOR_TABS",
     "MAGENTA",
     "MUTED",
     "PANEL",
+    "PURPLE",
+    "RECEIPT_BG",
     "RED",
+    "RULE",
     "TEAL",
     "TEXT",
+    "TOOL_BG",
+    "UNKNOWN",
+    "USER_BG",
+    "VAULT_BG",
     "YELLOW",
-    "INSPECTOR_TABS",
-    "extract_diff_lines",
+    "Block",
+    "block_width",
     "diff_stats",
+    "extract_diff_lines",
+    "format_compact_tokens",
     "format_rail_entry",
     "inspector_tab_layout",
+    "lane_badge",
     "normalize_inspector_tab",
+    "parse_tool_error",
     "render_assistant_markdown",
+    "render_composer_header",
     "render_diff_block",
+    "render_diff_card",
+    "render_footer_text",
     "render_inspector",
     "render_override_marker",
     "render_palette",
     "render_rail_strip",
     "render_receipt_block",
+    "render_receipt_card",
     "render_report_block",
+    "render_report_card",
     "render_router_block",
     "render_startup_error",
     "render_status_bar",
+    "render_status_hint",
     "render_stream_live",
     "render_timeline",
     "render_tool_call_block",
+    "render_tool_card",
     "render_tool_result_block",
     "render_top_bar",
     "render_user_block",
+    "render_user_card",
     "render_vault_block",
+    "render_vault_card",
     "render_warning_block",
+    "render_warning_card",
     "top_bar_plain",
+    "warning_label",
 ]
 
 UNKNOWN = "tidak diketahui"
 
-# Dark cockpit palette.
-BG = "#0b1220"
-PANEL = "#0f1b2d"
-BORDER = "#1e3a5f"
-TEXT = "#e2e8f0"
-MUTED = "#7c93ad"
-CYAN = "#22d3ee"
-TEAL = "#2dd4bf"
+# Palette sampled from design/1-utama.png and design/4-tanpa-inspector.png.
+BG = "#0d1117"
+PANEL = "#161b22"
+BORDER = "#29313e"
+RULE = "#2a3240"
+TEXT = "#e6edf3"
+MUTED = "#7d8590"
+CYAN = "#38bdf8"
+TEAL = "#34d399"
 YELLOW = "#fbbf24"
-AMBER = "#f59e0b"
-MAGENTA = "#e879f9"
+AMBER = "#fbbf24"
+MAGENTA = "#f472b6"
+PURPLE = "#a78bfa"
 RED = "#f87171"
-GREEN = "#4ade80"
+GREEN = "#34d399"
 BLUE = "#60a5fa"
-CODE_BG = "#111827"
+CODE_BG = "#121820"
+USER_BG = "#1a2230"
+TOOL_BG = "#161b22"
+VAULT_BG = "#231522"
+RECEIPT_BG = "#141e2e"
+DIFF_BG = "#121820"
+COMPOSER_BG = "#161b22"
+INPUT_BG = "#1f232a"
+ACTIVE_TAB_BG = "#1c232d"
+DIM = "#53585e"
+BORDER_SOFT = "#3b4149"
 
 INSPECTOR_TABS: tuple[str, ...] = ("Kapsul", "Ledger", "Receipts", "Usage")
 
@@ -80,6 +127,131 @@ PATCH_TOOLS = {"patch_symbol", "write_file", "replace_text"}
 PATCH_DIFF_PREFIX = "... diff truncated"
 
 _INTERRUPTED_STREAM_MARK = " [dibatalkan]"
+
+
+# ---------------------------------------------------------------------------
+# Full-width transcript block renderable
+
+
+class Block:
+    """A full-width transcript block rendered into a ``RichLog``.
+
+    The first ``bar`` columns are painted with the accent color (design-style
+    left bar) and the rest of each wrapped line is padded with the block
+    background so every card spans the transcript width.  ``Text``/``Block``
+    objects keep literal markup characters visible because Rich markup is
+    never parsed here.
+    """
+
+    def __init__(
+        self,
+        content: Text | str,
+        *,
+        accent: str | None = None,
+        bg: str = BG,
+        bar: int = 0,
+        bar_text: str = "▌ ",
+        gap_before: bool = True,
+        gap_after: bool = False,
+        pad_left: int = 0,
+        pad_top: int = 0,
+        pad_bottom: int = 0,
+    ) -> None:
+        self.content = (
+            content.copy() if isinstance(content, Text) else Text(str(content))
+        )
+        self.accent = accent
+        self.bg = bg
+        self.bar = max(0, int(bar))
+        self.bar_text = bar_text
+        self.gap_before = bool(gap_before)
+        self.gap_after = bool(gap_after)
+        self.pad_left = max(0, int(pad_left))
+        self.pad_top = max(0, int(pad_top))
+        self.pad_bottom = max(0, int(pad_bottom))
+
+    @property
+    def text(self) -> str:
+        return self.content.plain
+
+    def __str__(self) -> str:
+        return self.content.plain
+
+    def __rich_measure__(self, console: Console, options: ConsoleOptions) -> Measurement:
+        return Measurement(1, 1)
+
+    def _bar_text(self, inner: int) -> str:
+        if self.bar <= 0:
+            return ""
+        if self.bar_text and self.bar_text.strip():
+            value = self.bar_text
+            while len(value) < self.bar:
+                value += " "
+            return value[: self.bar]
+        return " " * self.bar
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> Iterator[Text]:
+        width = max(1, int(options.max_width))
+        bar_width = min(self.bar, max(0, width - 1)) if self.bar else 0
+        left_pad = min(self.pad_left, max(0, width - bar_width - 1))
+        inner = max(1, width - bar_width - left_pad)
+        wrapped = self.content.wrap(console, inner, overflow="fold")
+        rows = [line for line in wrapped]
+        out = Text()
+        bar_style = (
+            f"bold {self.accent} on {self.bg}"
+            if self.accent
+            else f"on {self.bg}"
+        )
+        pad_style = f"on {self.bg}"
+        gap_style = f"on {BG}"
+        emitted_any = False
+
+        def emit_raw(text: Text) -> None:
+            nonlocal emitted_any
+            if emitted_any:
+                out.append("\n")
+            out.append_text(text)
+            emitted_any = True
+
+        def emit_blank() -> None:
+            emit_raw(Text(" " * width, style=pad_style))
+
+        def emit_gap() -> None:
+            emit_raw(Text(" " * width, style=gap_style))
+
+        def emit_row(line: Text) -> None:
+            row = Text(style=pad_style)
+            if bar_width:
+                row.append(self._bar_text(bar_width), style=bar_style)
+            if left_pad:
+                row.append(" " * left_pad, style=pad_style)
+            row.append_text(line)
+            padding = max(0, width - row.cell_len)
+            row.append(" " * padding, style=pad_style)
+            emit_raw(row)
+
+        if self.gap_before and self.content.plain:
+            emit_gap()
+        for _ in range(self.pad_top):
+            emit_blank()
+        if not rows:
+            rows = [Text("")]
+        for line in rows:
+            emit_row(line)
+        for _ in range(self.pad_bottom):
+            emit_blank()
+        if self.gap_after:
+            emit_gap()
+        yield out
+
+
+def block_width(console: Console, renderable: Block, max_width: int | None = None) -> int:
+    """Return the width a :class:`Block` will render at (test helper)."""
+    options = console.options.update_width(max_width or 120)
+    return Measurement.get(console, renderable, options).maximum
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +273,20 @@ def _format_tokens(value: int | None) -> str:
     return f"{int(value):,}"
 
 
+def format_compact_tokens(value: int | None) -> str:
+    """Format token counts compactly like the design (``42.0k``)."""
+    if value is None:
+        return UNKNOWN
+    number = int(value)
+    if abs(number) < 1000:
+        return str(number)
+    if abs(number) < 100_000:
+        return f"{number / 1000:.1f}k"
+    if abs(number) < 1_000_000:
+        return f"{number / 1000:.0f}k"
+    return f"{number / 1_000_000:.1f}M"
+
+
 def _format_cost(state: CockpitState) -> str:
     if state.cost_unknown or state.session_cost_idr is None:
         return f"estimasi Rp {UNKNOWN}"
@@ -112,7 +298,8 @@ def _format_cost(state: CockpitState) -> str:
 def _format_cache(state: CockpitState) -> str:
     if state.cache_ratio is None:
         return f"cache {UNKNOWN}"
-    return f"cache {state.cache_ratio * 100:.1f}%"
+    pct = f"{state.cache_ratio * 100:.1f}".rstrip("0").rstrip(".")
+    return f"cache {pct}%"
 
 
 def _format_usage_status(state: CockpitState) -> str:
@@ -194,83 +381,232 @@ def lane_badge(state: CockpitState) -> str:
     return "EXEC"
 
 
+def _session_segment(state: CockpitState) -> str:
+    raw = str(state.session_id or "").strip()
+    return raw if raw else f"sesi {UNKNOWN}"
+
+
+def _model_segment(state: CockpitState) -> str:
+    raw = str(state.model_id or "").strip()
+    return raw if raw else f"model {UNKNOWN}"
+
+
 def _router_segment(state: CockpitState) -> tuple[str, str]:
     connection = str(state.connection or "").strip().lower()
+    endpoint = str(getattr(state, "gateway_endpoint", "") or "").strip()
+    target = endpoint or UNKNOWN
     if connection == "ok":
-        return "9Router: ok", f"bold {GREEN}"
+        return (f"9router:{target}" if endpoint else "9router: ok"), f"bold {GREEN}"
     if connection == "retry":
-        return "9Router: retry", f"bold {YELLOW}"
+        return (
+            f"9router:{target} retry" if endpoint else "9router: retry",
+            f"bold {YELLOW}",
+        )
     if connection == "error":
-        return "9Router: error", f"bold {RED}"
-    return f"9Router: {UNKNOWN}", MUTED
+        return (
+            f"9router:{target} error" if endpoint else "9router: error",
+            f"bold {RED}",
+        )
+    if endpoint:
+        return f"9router:{endpoint}", MUTED
+    return f"9router: {UNKNOWN}", MUTED
 
 
-def render_top_bar(state: CockpitState, *, width: int | None = None) -> Text:
+def _router_style(state: CockpitState) -> str:
+    connection = str(state.connection or "").strip().lower()
+    if connection == "ok":
+        return f"bold {GREEN}"
+    if connection == "retry":
+        return f"bold {YELLOW}"
+    if connection == "error":
+        return f"bold {RED}"
+    return MUTED
+
+
+def _top_bar_segments(state: CockpitState) -> list[tuple[str, str]]:
     badge = lane_badge(state)
     badge_style = (
         f"bold {BG} on {YELLOW}" if badge == "PLAN" else f"bold {BG} on {CYAN}"
     )
     router_text, router_style = _router_segment(state)
-    if width is not None and int(width) < 120:
-        # Two explicit lines keep every field visible on narrow terminals
-        # instead of clipping the wrapped overflow of a one-line bar.
-        usable = max(24, int(width) - 2)
-        out = Text()
-        out.append(" DeltaHarness ", style=f"bold {CYAN} on {PANEL}")
-        out.append("  ")
-        out.append(f" {badge} ", style=badge_style)
-        out.append("  ")
-        head_width = len(out.plain)
-        epoch_text = f"epoch {_format_epoch(state)}"
-        tail1 = f" | {epoch_text}"
-        session_budget = max(1, usable - head_width - len(tail1))
-        session_text = _clip_text(
-            f"sesi {_format_session(state)}", session_budget
-        )
-        out.append(session_text, style=TEXT)
-        out.append(tail1, style=TEXT)
-        out.append("\n")
-        router_tail = f" | {router_text}"
-        model_budget = max(1, usable - len(router_tail))
-        model_text = _clip_text(
-            f"model {_format_model(state)}", model_budget
-        )
-        out.append(model_text, style=TEXT)
-        out.append(" | ", style=MUTED)
-        out.append(router_text, style=router_style)
-        return out
-    out = Text()
-    out.append(" DeltaHarness ", style=f"bold {CYAN} on {PANEL}")
-    out.append("  ")
-    out.append(f" {badge} ", style=badge_style)
-    out.append("  ")
-    parts: list[tuple[str, str]] = [
-        (f"sesi {_format_session(state)}", TEXT),
-        (f"model {_format_model(state)}", TEXT),
-        (f"epoch {_format_epoch(state)}", TEXT),
+    return [
+        ("brand", " "),
+        ("badge", badge),
+        ("badge_style", badge_style),
+        ("session", _session_segment(state)),
+        ("model", _model_segment(state)),
+        ("epoch", f"epoch {_format_epoch(state)}"),
+        ("router_dot", "●"),
+        ("router", router_text),
+        ("router_style", router_style),
     ]
-    _append_joined(out, parts)
-    out.append("  ", style=MUTED)
-    out.append(router_text, style=router_style)
+
+
+def _top_parts(state: CockpitState) -> dict[str, str]:
+    badge = lane_badge(state)
+    router_text, router_style = _router_segment(state)
+    return {
+        "badge": badge,
+        "badge_style": f"bold {BG} on {YELLOW}" if badge == "PLAN" else f"bold {BG} on {CYAN}",
+        "session": _session_segment(state),
+        "model": _model_segment(state),
+        "epoch": f"epoch {_format_epoch(state)}",
+        "router": router_text,
+        "router_style": router_style,
+    }
+
+
+def _draw_top_line(parts: dict[str, str], *, bg: str, divider: str = "│") -> Text:
+    out = Text(style=f"on {bg}")
+    out.append(" Δ DeltaHarness ", style=f"bold {TEXT} on {bg}")
+    out.append(f" {divider} ", style=f"{MUTED} on {bg}")
+    out.append(f" {parts['badge']} ", style=parts["badge_style"])
+    out.append(f" {divider} ", style=f"{MUTED} on {bg}")
+    out.append(f" {parts['session']} ", style=f"{TEXT} on {bg}")
+    out.append(f" {divider} ", style=f"{MUTED} on {bg}")
+    out.append(f" {parts['model']} ", style=f"{TEXT} on {bg}")
+    out.append(f" {divider} ", style=f"{MUTED} on {bg}")
+    out.append(f" {parts['epoch']} ", style=f"{PURPLE} on {bg}")
+    out.append(f" {divider} ", style=f"{MUTED} on {bg}")
+    out.append(" ● ", style=f"{parts['router_style']} on {bg}")
+    out.append(f"{parts['router']} ", style=f"{parts['router_style']} on {bg}")
     return out
+
+
+def render_top_bar(state: CockpitState, *, width: int | None = None) -> Text:
+    parts = _top_parts(state)
+    if width is not None and int(width) < 120:
+        usable = max(24, int(width) - 2)
+        # Line 1: brand | badge | session | epoch; line 2: model | router.
+        head = (
+            " Δ DeltaHarness "
+            + " │ "
+            + f" {parts['badge']} "
+            + " │ "
+        )
+        tail1 = f" │ {parts['epoch']}"
+        session_budget = max(4, usable - len(head) - len(tail1) - 2)
+        session_text = _clip_text(parts["session"], session_budget)
+        out = Text(style=f"on {PANEL}")
+        out.append(" Δ DeltaHarness ", style=f"bold {TEXT} on {PANEL}")
+        out.append(" │ ", style=f"{MUTED} on {PANEL}")
+        out.append(f" {parts['badge']} ", style=parts["badge_style"])
+        out.append(" │ ", style=f"{MUTED} on {PANEL}")
+        out.append(f" {session_text} ", style=f"{TEXT} on {PANEL}")
+        out.append(tail1, style=f"{PURPLE} on {PANEL}")
+        out.append("\n")
+        router_tail = f" │ ● {parts['router']} "
+        model_budget = max(4, usable - 1 - 3 - len(router_tail) - 2)
+        model_text = _clip_text(parts["model"], model_budget)
+        out.append(" ", style=f"on {PANEL}")
+        out.append(f" {model_text} ", style=f"{TEXT} on {PANEL}")
+        out.append(" │ ", style=f"{MUTED} on {PANEL}")
+        out.append(" ● ", style=f"{parts['router_style']} on {PANEL}")
+        out.append(f"{parts['router']} ", style=f"{parts['router_style']} on {PANEL}")
+        return out
+
+    usable = max(24, int(width) - 2) if width is not None else 1000
+    line = _draw_top_line(parts, bg=PANEL)
+    if len(line.plain) > usable:
+        overflow = len(line.plain) - usable
+        # Trim the model first, then the session id, keeping every field visible.
+        for field in ("model", "session"):
+            if overflow <= 0:
+                break
+            current = str(parts[field])
+            floor = 8
+            if len(current) > floor:
+                cut = min(overflow, len(current) - floor)
+                parts[field] = _clip_text(current, len(current) - cut)
+                overflow -= cut
+        line = _draw_top_line(parts, bg=PANEL)
+        if len(line.plain) > usable:
+            line = Text(_clip_text(line.plain, usable), style=f"on {PANEL}")
+    return line
 
 
 def top_bar_plain(state: CockpitState) -> str:
     return str(render_top_bar(state))
 
 
+def _short_tokens(value: int) -> str:
+    number = int(value)
+    if abs(number) < 1000:
+        return str(number)
+    if abs(number) < 1_000_000:
+        text = f"{number / 1000:.1f}".rstrip("0").rstrip(".")
+        return f"{text}k"
+    text = f"{number / 1_000_000:.1f}".rstrip("0").rstrip(".")
+    return f"{text}M"
+
+
+def _format_idr(value: float) -> str:
+    text = f"{float(value):,.2f}"
+    if text.endswith(".00"):
+        text = text[:-3]
+    return text.replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _status_cost(state: CockpitState) -> tuple[str, str]:
+    if state.cost_unknown or state.session_cost_idr is None:
+        return f"est Rp {UNKNOWN}", MUTED
+    currency = (state.currency or "IDR").strip()
+    symbol = "Rp" if currency.upper() in {"IDR", "RP"} else currency
+    return f"est {symbol} {_format_idr(state.session_cost_idr)}", YELLOW
+
+
+def _context_status(state: CockpitState) -> tuple[Text, float | None]:
+    used = state.context_tokens
+    limit = int(state.context_limit or 0)
+    out = Text()
+    out.append("ctx ", style=MUTED)
+    if used is None:
+        out.append(UNKNOWN, style=MUTED)
+        return out, None
+    used_int = int(used)
+    if limit <= 0:
+        out.append(f"{_short_tokens(used_int)}/limit {UNKNOWN}", style=TEXT)
+        return out, None
+    ratio = max(0.0, used_int / float(limit))
+    color = GREEN if ratio < 0.6 else (YELLOW if ratio < 0.85 else RED)
+    out.append(f"{_short_tokens(used_int)}/{_short_tokens(limit)}", style=f"bold {TEXT}")
+    out.append(f" ({ratio * 100:.0f}%)", style=color)
+    return out, ratio
+
+
 def _context_segment(state: CockpitState) -> tuple[str, str]:
     used = state.context_tokens
     limit = int(state.context_limit or 0)
     if used is None:
-        return f"Konteks {UNKNOWN}", MUTED
+        return f"ctx {UNKNOWN}", MUTED
     used_int = int(used)
     if limit <= 0:
-        return f"Konteks {used_int:,}/limit {UNKNOWN}", MUTED
+        return f"ctx {_short_tokens(used_int)}/limit {UNKNOWN}", MUTED
     ratio = max(0.0, used_int / float(limit))
-    bar = _progress_bar(ratio)
     color = GREEN if ratio < 0.6 else (YELLOW if ratio < 0.85 else RED)
-    return f"Konteks {bar} {used_int:,}/{limit:,} {ratio * 100:.0f}%", color
+    return f"ctx {_short_tokens(used_int)}/{_short_tokens(limit)} ({ratio * 100:.0f}%)", color
+
+
+def _append_status_bar(out: Text, ratio: float | None, *, cells: int = 10) -> None:
+    if ratio is None:
+        return
+    safe = max(0.0, min(1.0, ratio))
+    filled = int(round(safe * cells))
+    if safe > 0 and filled == 0:
+        filled = 1
+    out.append(" ", style=MUTED)
+    out.append("█" * filled, style=f"bold {CYAN}")
+    out.append("░" * (cells - filled), style=PURPLE)
+
+
+def _status_usage(state: CockpitState) -> tuple[str, str]:
+    status = _format_usage_status(state)
+    style = (
+        GREEN
+        if status == "exact"
+        else (YELLOW if status in {"estimated", "partial"} else MUTED)
+    )
+    return f"usage: {status}", style
 
 
 def render_status_bar(
@@ -280,65 +616,98 @@ def render_status_bar(
     elapsed_seconds: float | None = None,
     width: int | None = None,
 ) -> Text:
-    context_text, context_style = _context_segment(state)
     cache_text = _format_cache(state)
-    cache_style = CYAN if state.cache_ratio is not None else MUTED
-    cost_text = _format_cost(state)
-    cost_style = (
-        YELLOW
-        if state.session_cost_idr is not None and not state.cost_unknown
-        else MUTED
-    )
+    cache_style = GREEN if state.cache_ratio is not None else MUTED
+    cost_text, cost_style = _status_cost(state)
     turns = int(state.turns_used or 0)
     max_turns = int(state.max_turns_per_task or 0)
     turn_text = f"turn {turns}/{max_turns}" if max_turns > 0 else f"turn {turns}"
-    status = _format_usage_status(state)
-    status_style = GREEN if status == "exact" else (YELLOW if status in {"estimated", "partial"} else MUTED)
-    usage_text = f"usage: {status}"
+    usage_text, usage_style = _status_usage(state)
+    elapsed = 0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
+    spinner_text = spinner or "|"
 
     out = Text()
     if width is not None and int(width) < 120:
         # Three bounded lines fit 70-column terminals without wrapping, even
-        # when values are still "tidak diketahui".
-        out.append(context_text, style=context_style)
-        out.append("  |  ", style=MUTED)
-        out.append(cache_text, style=cache_style)
+        # when values are still "tidak diketahui" (status bar padding is 2).
+        usable = max(24, int(width) - 4)
+        ctx_text, ratio = _context_status(state)
+        line1 = Text()
+        line1.append_text(ctx_text)
+        if ratio is not None:
+            _append_status_bar(line1, ratio, cells=6)
+        line1.append("  │  ", style=MUTED)
+        line1.append(cache_text, style=cache_style)
+        out.append_text(_restyle_clipped(line1, usable))
         out.append("\n")
-        out.append(cost_text, style=cost_style)
-        out.append("  |  ", style=MUTED)
-        out.append(turn_text, style=TEXT)
-        out.append("  |  ", style=MUTED)
-        out.append(usage_text, style=status_style)
+        line2 = Text()
+        line2.append(cost_text, style=cost_style)
+        line2.append("  │  ", style=MUTED)
+        line2.append(turn_text, style=TEXT)
+        line2.append("  │  ", style=MUTED)
+        line2.append(usage_text, style=usage_style)
+        out.append_text(_restyle_clipped(line2, usable))
         out.append("\n")
         if state.busy:
-            elapsed = 0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
-            out.append(f"{spinner or '|'} bekerja {elapsed:.1f}s", style=f"bold {CYAN}")
-            out.append("  |  Esc batalkan", style=YELLOW)
+            busy_text = f"{spinner_text} bekerja {elapsed:.1f}s  │  Esc batalkan"
+            out.append(_clip_text(busy_text, usable), style=f"bold {CYAN}")
         else:
-            out.append("siap", style=MUTED)
-            out.append(
-                "  |  Enter kirim, Shift+Enter/Ctrl+J baris baru", style=MUTED
-            )
+            hint = "siap  │  Enter kirim · Shift+Enter/Ctrl+J baris baru"
+            out.append(_clip_text(hint, usable), style=MUTED)
         return out
 
-    out.append(context_text, style=context_style)
-    out.append("  |  ", style=MUTED)
-    out.append(cache_text, style=cache_style)
-    out.append("  |  ", style=MUTED)
-    out.append(cost_text, style=cost_style)
-    out.append("\n")
-    out.append(turn_text, style=TEXT)
-    out.append("  |  ", style=MUTED)
-    out.append(usage_text, style=status_style)
-    out.append("  |  ", style=MUTED)
+    ctx_text, ratio = _context_status(state)
+    base = Text()
+    base.append_text(ctx_text)
+    if ratio is not None:
+        _append_status_bar(base, ratio)
+    base.append(" │ ", style=MUTED)
+    base.append(cache_text, style=cache_style)
+    base.append(" │ ", style=MUTED)
+    base.append(cost_text, style=cost_style)
+    base.append(" │ ", style=MUTED)
+    base.append(turn_text, style=TEXT)
+    base.append(" │ ", style=MUTED)
+    base.append(usage_text, style=usage_style)
     if state.busy:
-        elapsed = 0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
-        out.append(f"{spinner or '|'} bekerja {elapsed:.1f}s", style=f"bold {CYAN}")
-        out.append("  |  Esc batalkan", style=YELLOW)
-    else:
-        out.append("siap", style=MUTED)
-        out.append("  |  Enter kirim, Shift+Enter/Ctrl+J baris baru", style=MUTED)
-    return out
+        base.append(" │ ", style=MUTED)
+        base.append(
+            f"{spinner_text} bekerja {elapsed:.1f}s  Esc batalkan",
+            style=f"bold {CYAN}",
+        )
+        return base
+    # Idle: real usage status is shown first, then right-aligned hints when
+    # there is room (design status bar ends with ctrl+b / ctrl+p / esc).
+    hint = Text()
+    hint.append("ctrl+b", style=f"bold {CYAN}")
+    hint.append(" inspector  ", style=MUTED)
+    hint.append("ctrl+p", style=f"bold {CYAN}")
+    hint.append(" cmds  ", style=MUTED)
+    hint.append("esc", style=f"bold {CYAN}")
+    hint.append(" cancel", style=MUTED)
+    usable = max(24, int(width) - 4) if width is not None else 130
+    gap = usable - len(base.plain) - len(hint.plain)
+    if gap >= 2:
+        base.append(" " * gap)
+        base.append_text(hint)
+    elif gap < 0:
+        base = _restyle_clipped(base, usable)
+    return base
+
+
+def _restyle_clipped(text: Text, usable: int) -> Text:
+    """Clip a styled line to *usable* columns while keeping base spans."""
+    if len(text.plain) <= usable:
+        return text
+    plain = _clip_text(text.plain, usable)
+    clipped = Text(plain)
+    for span in text.spans:
+        if span.start >= len(plain):
+            break
+        clipped.spans.append(
+            type(span)(span.start, min(span.end, len(plain)), span.style)
+        )
+    return clipped
 
 
 def render_rail_strip(
@@ -365,7 +734,7 @@ def render_rail_strip(
     out.append(f"T{turn} {status_text}", style=status_style)
     out.append("  |  ", style=MUTED)
     epoch = _format_epoch(state)
-    out.append(f"epoch {epoch}", style=CYAN)
+    out.append(f"epoch {epoch}", style=PURPLE)
     out.append("  |  ", style=MUTED)
     if state.rail:
         last = state.rail[-1]
@@ -432,69 +801,257 @@ def format_rail_entry(entry: RailEntry) -> tuple[str, str]:
     return f"{kind} {label} {detail}".strip(), TEXT
 
 
+def _turn_status_label(state: CockpitState, turn: int, ok: bool | None) -> tuple[str, str]:
+    status = state.turn_status.get(turn, ok)
+    if status is True:
+        return "√", GREEN
+    if status is False:
+        return "×", RED
+    if state.busy:
+        return "...", YELLOW
+    return "·", MUTED
+
+
+def _rail_node_text(entry: RailEntry) -> tuple[str, str]:
+    """Return the compact design-style node label and color for a rail entry.
+
+    Returns an empty label for entries that are represented by their more
+    specific sibling node (e.g. a generic ``tool`` node next to ``zoom``).
+    """
+    kind = str(entry.kind or "").strip().lower()
+    label = str(entry.label or "").strip()
+    detail = " ".join(str(entry.detail or "").split())
+    if kind == "tool":
+        return "", ""
+    if kind == "tool_result":
+        if entry.ok is False:
+            code = entry.error_code or "error"
+            return _clip_text(code, 11), RED
+        return "", ""
+    if kind == "zoom":
+        return "zoom", MUTED
+    if kind == "ref":
+        marker = label or "[REF:]"
+        match = re.match(r"^\[REF:([^\]]+)\]$", marker)
+        body = match.group(1) if match else marker
+        file_part = body.split("#", 1)[0]
+        file_match = re.match(r"^f(\d+)$", file_part)
+        if file_match:
+            number = file_match.group(1)
+            if len(number) < 2:
+                number = number.zfill(2)
+            return f"REF {number}", BLUE
+        display = file_part.strip()
+        if "/" in display or "\\" in display:
+            display = re.split(r"[/\\]", display)[-1]
+        display = display.split(":", 1)[0]
+        if "." in display:
+            display = display.rsplit(".", 1)[0]
+        return f"REF {_clip_text(display or UNKNOWN, 8)}", BLUE
+    if kind == "secret":
+        marker = label or "[SEC_]"
+        match = re.match(r"^\[SEC_(\d+)\]$", marker)
+        if match:
+            return f"SEC_{match.group(1).zfill(2) if len(match.group(1)) < 2 else match.group(1)}", MAGENTA
+        return _clip_text(marker.strip("[]"), 11), MAGENTA
+    if kind == "receipt":
+        rid = label or UNKNOWN
+        match = re.match(r"^RCPT-?0*(\d+)$", rid)
+        if match:
+            return f"RCPT{match.group(1).zfill(2)}", BLUE
+        return _clip_text(rid.replace("-", ""), 10), BLUE
+    if kind == "patch":
+        return "patch", GREEN
+    if kind == "jit":
+        match = re.search(r"aktif\s+(\d+)\s*/\s*tersedia\s+(\d+)", detail)
+        if match:
+            return f"JIT #{match.group(1)}", PURPLE
+        return "JIT", PURPLE
+    if kind == "epoch":
+        return "", ""
+    text, style = format_rail_entry(entry)
+    return _clip_text(text, 11), style
+
+
+def _jit_has_no_active_rules(entry: RailEntry) -> bool:
+    kind = str(entry.kind or "").strip().lower()
+    if kind != "jit":
+        return False
+    detail = " ".join(str(entry.detail or "").split())
+    return re.search(r"aktif\s+0\s*/\s*tersedia", detail) is not None
+
+
 def render_timeline(state: CockpitState) -> Text:
+    """Render the compact hierarchical Delta Rail timeline (design style)."""
     out = Text()
-    out.append("TIMELINE", style=f"bold {CYAN}")
+    out.append("TIMELINE", style=f"bold {MUTED}")
+    out.append("\n")
+    out.append("─" * 14, style=RULE)
     out.append("\n")
     if not state.rail:
         out.append("Belum ada aktivitas.", style=MUTED)
         return out
+    raw_entries = list(state.rail[-80:])
     hidden_entries = max(0, len(state.rail) - 80)
+    entries = [entry for entry in raw_entries if not _jit_has_no_active_rules(entry)]
+    if not entries:
+        out.append("Belum ada aktivitas.", style=MUTED)
+        return out
     if hidden_entries:
         out.append(f"... {hidden_entries} entri lama tidak ditampilkan\n", style=MUTED)
-    current_epoch: int | None = None
-    current_turn: int | None = None
-    first_block = True
-    for entry in state.rail[-80:]:
+
+    sections: list[dict[str, object]] = []
+    pending_nodes: list[RailEntry] = []
+    active_turn_section: dict[str, object] | None = None
+    last_epoch_shown: int = 0
+
+    def append_epoch(epoch_value: int) -> None:
+        nonlocal last_epoch_shown, active_turn_section
+        if epoch_value > 1 and epoch_value != last_epoch_shown:
+            sections.append({"type": "epoch", "epoch": epoch_value})
+            last_epoch_shown = epoch_value
+            active_turn_section = None
+
+    def new_turn_section(turn: int, *, label: str, ok: bool | None, detail: str, synthetic: bool) -> dict[str, object]:
+        nonlocal active_turn_section
+        section: dict[str, object] = {
+            "type": "turn",
+            "turn": turn,
+            "label": label,
+            "ok": ok,
+            "nodes": [],
+            "detail": detail,
+            "synthetic": synthetic,
+        }
+        nodes = section["nodes"]
+        assert isinstance(nodes, list)
+        if pending_nodes:
+            nodes.extend(pending_nodes)
+            pending_nodes.clear()
+        sections.append(section)
+        active_turn_section = section
+        return section
+
+    for entry in entries:
+        kind = str(entry.kind or "").strip().lower()
         entry_epoch = int(entry.epoch or 0)
         entry_turn = int(entry.turn or 0)
-        if entry.kind == "turn":
-            if not first_block:
-                out.append("\n")
-            first_block = False
-            current_turn = entry_turn
-            if entry_epoch > 0 and entry_epoch != current_epoch:
-                out.append(f"Epoch {entry_epoch}\n", style=f"bold {YELLOW}")
-                current_epoch = entry_epoch
-            status = state.turn_status.get(entry_turn, entry.ok)
-            if status is True:
-                status_text, status_style = "ok", GREEN
-            elif status is False:
-                status_text, status_style = "gagal", RED
-            else:
-                status_text, status_style = "berjalan", YELLOW
-            out.append(f"{entry.label or f'T{entry_turn}'} ", style=f"bold {TEXT}")
-            out.append(f"[{status_text}]", style=f"bold {status_style}")
-            if entry.detail:
-                prefix_len = len(f"{entry.label or f'T{entry_turn}'} [{status_text}]  ")
-                detail_budget = max(8, 28 - prefix_len)
-                out.append(
-                    f"  {_clip_text(' '.join(entry.detail.split()), detail_budget)}",
-                    style=MUTED,
+        if kind == "epoch":
+            append_epoch(entry_epoch or last_epoch_shown)
+            continue
+        if kind == "turn":
+            append_epoch(entry_epoch)
+            section = new_turn_section(
+                entry_turn,
+                label=entry.label or f"T{entry_turn}",
+                ok=entry.ok,
+                detail=str(entry.detail or ""),
+                synthetic=False,
+            )
+            del section
+            continue
+        append_epoch(entry_epoch)
+        if entry_turn <= 0 and active_turn_section is None and not sections:
+            pending_nodes.append(entry)
+            continue
+        if active_turn_section is None:
+            if entry_turn <= 0:
+                active_turn_section = new_turn_section(
+                    0,
+                    label="Sesi",
+                    ok=None,
+                    detail="",
+                    synthetic=True,
                 )
-            out.append("\n")
-            continue
-        if entry.kind == "epoch":
-            current_epoch = entry_epoch or current_epoch
-            text, style = format_rail_entry(entry)
-            out.append(f"  {text}\n", style=style)
-            continue
-        if entry_epoch > 0 and entry_epoch != current_epoch:
-            current_epoch = entry_epoch
-            out.append(f"Epoch {current_epoch}\n", style=f"bold {YELLOW}")
-        if entry_turn > 0 and entry_turn != current_turn:
-            current_turn = entry_turn
-            status = state.turn_status.get(entry_turn, entry.ok)
-            if status is True:
-                status_text, status_style = "ok", GREEN
-            elif status is False:
-                status_text, status_style = "gagal", RED
             else:
-                status_text, status_style = "berjalan", YELLOW
-            out.append(f"T{entry_turn} [{status_text}]\n", style=f"bold {status_style}")
-        text, style = format_rail_entry(entry)
-        indent = "  "
-        out.append(f"{indent}{text}\n", style=style)
+                active_turn_section = new_turn_section(
+                    entry_turn,
+                    label=f"T{entry_turn}",
+                    ok=None,
+                    detail="",
+                    synthetic=True,
+                )
+        nodes = active_turn_section["nodes"]
+        assert isinstance(nodes, list)
+        nodes.append(entry)
+
+    if pending_nodes:
+        first_turn = next(
+            (section for section in sections if section["type"] == "turn"), None
+        )
+        if first_turn is not None:
+            nodes = first_turn["nodes"]
+            assert isinstance(nodes, list)
+            first_turn["nodes"] = [*pending_nodes, *nodes]
+        else:
+            sections.insert(
+                0,
+                {
+                    "type": "turn",
+                    "turn": 0,
+                    "label": "Sesi",
+                    "ok": None,
+                    "nodes": list(pending_nodes),
+                    "detail": "",
+                },
+            )
+
+    if not sections:
+        out.append("Belum ada aktivitas.", style=MUTED)
+        return out
+
+    prev_type: str | None = None
+    for section in sections:
+        section_type = str(section["type"])
+        if section_type == "epoch":
+            if prev_type is not None:
+                out.append("\n")
+            out.append(f"Epoch {section['epoch']}", style=PURPLE)
+            out.append("\n")
+            out.append("─" * 14, style=RULE)
+            out.append("\n")
+            prev_type = "epoch"
+            continue
+        if prev_type is not None and prev_type != "epoch":
+            out.append("\n")
+        prev_type = "turn"
+        turn = int(section.get("turn") or 0)
+        label = str(section.get("label") or f"T{turn}")
+        nodes = section.get("nodes") or []
+        assert isinstance(nodes, list)
+        rendered_nodes: list[tuple[str, str]] = []
+        for entry in nodes:
+            text, style = _rail_node_text(entry)
+            if not text:
+                continue
+            if rendered_nodes and rendered_nodes[-1] == (text, style):
+                continue
+            rendered_nodes.append((text, style))
+        if not rendered_nodes:
+            prev_type = None if prev_type == "turn" and not out.plain else prev_type
+            continue
+        symbol, symbol_style = _turn_status_label(state, turn, section.get("ok"))  # type: ignore[arg-type]
+        out.append(f"{label} ", style=f"bold {TEXT}")
+        out.append(symbol, style=symbol_style)
+        out.append("\n")
+        visible = rendered_nodes[:9]
+        for index, (text, style) in enumerate(visible):
+            connector = "└─ " if index == len(visible) - 1 else "├─ "
+            out.append(connector, style=MUTED)
+            out.append(text, style=style)
+            out.append("\n")
+        if len(rendered_nodes) > len(visible):
+            out.append(f"   ... +{len(rendered_nodes) - len(visible)}\n", style=MUTED)
+    if not state.busy and int(state.turn_counter or 0) > 0:
+        next_turn = int(state.turn_counter) + 1
+        if out.plain.endswith("\n") and prev_type != "epoch":
+            out.append("\n")
+        elif not out.plain.endswith("\n"):
+            out.append("\n\n")
+        out.append(f"T{next_turn} ·", style=MUTED)
+        out.append("\n")
+        out.append("  ready", style=MUTED)
+        out.append("\n")
     if out.plain.endswith("\n"):
         out.rstrip()
     return out
@@ -541,77 +1098,161 @@ def _render_inspector_tab_bar(active: str) -> Text:
     for label, _start, _end in inspector_tab_layout():
         token = f" {label} "
         if label == active:
-            line.append(token, style=f"bold {BG} on {CYAN}")
+            line.append(token, style=f"bold {CYAN} on {ACTIVE_TAB_BG}")
         else:
             line.append(token, style=f"{MUTED} on {PANEL}")
     return line
 
 
+def _parse_layer_tokens(value: str, prefix: str, explicit: int | None) -> int | None:
+    if explicit is not None:
+        return int(explicit)
+    match = re.search(rf"{re.escape(prefix)}\s+([\d.,]+)", str(value or ""))
+    if match is None:
+        return None
+    raw = match.group(1).replace(",", "").replace(".", "")
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _capsule_bar(ratio: float, width: int, style: str, bg: str) -> Text:
+    safe = max(0.0, min(1.0, float(ratio)))
+    filled = int(round(safe * width))
+    if safe > 0 and filled == 0:
+        filled = 1
+    if filled > width:
+        filled = width
+    text = Text()
+    text.append("█" * filled, style=style)
+    text.append("░" * (width - filled), style=bg)
+    return text
+
+
 def _inspector_kapsul(state: CockpitState) -> list[Text]:
     lines: list[Text] = []
-    lines.append(Text("Kapsul 3-layer (read-only)", style=f"bold {TEAL}"))
+    lines.append(Text("ESGL 3-LAYER CAPSULE", style=f"bold {TEXT}"))
+    lines.append(Text("─" * 24, style=RULE))
     epoch = _format_epoch(state)
     total = int(state.inspector_total_tokens or 0)
     limit = int(state.context_limit or 0)
+    hash_short = (
+        str(state.pinned_hash or state.pinned_hash_full or "").strip()[:8]
+    )
+    hash_text = hash_short if hash_short else UNKNOWN
+
     if not state.snapshot_received:
-        total_text = UNKNOWN
-        fence = UNKNOWN
+        lines.append(Text("1. Pinned   " + f"hash {hash_text}", style=CYAN))
+        lines.append(Text("   sys + tool schema  " + UNKNOWN, style=MUTED))
+        lines.append(Text(f"   status: {UNKNOWN}", style=MUTED))
+        lines.append(Text(""))
+        lines.append(Text(f"2. Frozen   epoch #{epoch}", style=PURPLE))
+        lines.append(Text("   repo L0 + ledger", style=MUTED))
+        lines.append(Text(f"   fence: {UNKNOWN}", style=MUTED))
+        lines.append(Text(""))
+        lines.append(Text("3. Window   append-only", style=GREEN))
+        lines.append(Text("   turn delta + rcpt", style=MUTED))
+        lines.append(Text(""))
+        lines.append(Text(f"Total: {UNKNOWN} / {_format_tokens(limit) if limit else UNKNOWN}", style=TEXT))
+        lines.append(Text("JIT RULES ACTIVE", style=f"bold {TEXT}"))
+        lines.append(Text(f"  {UNKNOWN}", style=MUTED))
+        return lines
+
+    pinned = _parse_layer_tokens(state.capsule_pinned, "Pinned", state.pinned_tokens)
+    frozen = _parse_layer_tokens(state.capsule_frozen, "Frozen", state.frozen_tokens)
+    window = _parse_layer_tokens(state.capsule_window, "Window", state.window_tokens)
+    pinned_text = format_compact_tokens(pinned) if pinned is not None else UNKNOWN
+    frozen_text = format_compact_tokens(frozen) if frozen is not None else UNKNOWN
+    window_text = format_compact_tokens(window) if window is not None else UNKNOWN
+    fence = int(state.fence_tokens or 0)
+    fence_text = format_compact_tokens(fence) if fence > 0 else UNKNOWN
+
+    lines.append(Text(f"1. Pinned   hash {hash_text}", style=CYAN))
+    lines.append(Text(f"   sys + tool schema  {pinned_text} tok", style=TEXT))
+    lines.append(Text("   status: ", style=MUTED))
+    lines[-1].append("IMMUTABLE √", style=f"bold {GREEN}")
+    lines.append(Text(""))
+    lines.append(Text(f"2. Frozen   epoch #{epoch}", style=PURPLE))
+    lines.append(Text(f"   repo L0 + ledger  {frozen_text} tok", style=TEXT))
+    lines.append(Text(f"   fence: {fence_text} tok", style=MUTED))
+    lines.append(Text(""))
+    lines.append(Text("3. Window   append-only", style=GREEN))
+    lines.append(Text(f"   turn delta + rcpt  {window_text} tok", style=TEXT))
+    lines.append(Text(""))
+
+    total_text = format_compact_tokens(total)
+    limit_text = format_compact_tokens(limit) if limit > 0 else UNKNOWN
+    ratio = (total / float(limit)) if limit > 0 else 0.0
+    pct = f"{max(0.0, ratio) * 100:.0f}%" if limit > 0 else UNKNOWN
+    total_line = Text("Total: ", style=MUTED)
+    total_line.append(f"{total_text} / {limit_text} ({pct})", style=f"bold {TEXT}")
+    lines.append(total_line)
+    if limit > 0:
+        lines.append(_capsule_bar(ratio, 24, f"bold {CYAN}", PURPLE))
+    lines.append(Text(""))
+
+    active_count = state.jit_active_count
+    available_count = state.jit_available_count
+    if active_count is not None and available_count is not None:
+        header = f"JIT RULES ACTIVE ({active_count}/{available_count})"
+    elif state.jit_rules:
+        header = f"JIT RULES ACTIVE ({UNKNOWN})"
     else:
-        if limit > 0:
-            total_text = f"{total:,}/{limit:,}"
-        else:
-            total_text = f"{total:,}/{UNKNOWN}"
-        fence = str(int(state.fence_tokens or 0))
-    lines.append(
-        Text(
-            f"Epoch: {epoch} | total: {total_text} tok | fence: {fence}",
-            style=TEXT,
-        )
-    )
-    lines.append(Text(f"  Pinned: {_safe(state.capsule_pinned)}", style=TEXT))
-    lines.append(Text(f"  Frozen: {_safe(state.capsule_frozen)}", style=TEXT))
-    lines.append(Text(f"  Window: {_safe(state.capsule_window)}", style=TEXT))
-    lines.append(
-        Text(f"  Hash: {_safe(state.pinned_hash) if state.pinned_hash else UNKNOWN}", style=MUTED)
-    )
-    lines.append(Text("Budget:", style=f"bold {YELLOW}"))
-    if state.budget_lines:
-        for entry in state.budget_lines[:10]:
-            lines.append(Text(f"  {entry}", style=TEXT))
+        header = "JIT RULES ACTIVE"
+    lines.append(Text(header, style=f"bold {TEXT}"))
+    lines.append(Text("─" * 24, style=RULE))
+    cards = state.jit_cards or [
+        rule.strip()
+        for rule in state.jit_rules[1:]
+        if rule.strip() and not rule.strip().startswith("(")
+    ]
+    if cards:
+        for index, card in enumerate(cards[:6]):
+            lines.append(Text(f"• {card}", style=YELLOW if index == 0 else PURPLE))
+    elif state.jit_rules and active_count == 0:
+        lines.append(Text(f"  {state.jit_rules[0]}", style=MUTED))
     else:
         lines.append(Text(f"  {UNKNOWN}", style=MUTED))
-    ledger_count = len(state.file_ledger)
-    lines.append(
-        Text(
-            f"File Ledger: {ledger_count} file" if ledger_count else "File Ledger: kosong",
-            style=CYAN,
+
+    lines.append(Text(""))
+    budget_header = Text("BUDGET", style=f"bold {MUTED}")
+    if state.budget_lines:
+        budget_header.append("  " + " · ".join(state.budget_lines[:3]), style=MUTED)
+    lines.append(budget_header)
+    if state.snapshot_received:
+        ledger_count = len(state.file_ledger)
+        ledger_line = Text("FILE LEDGER   ", style=f"bold {MUTED}")
+        ledger_line.append(
+            f"{ledger_count} file" if ledger_count else "kosong",
+            style=CYAN if ledger_count else MUTED,
         )
-    )
-    lines.append(Text(f"JIT Rules: {_jit_summary(state)}", style=CYAN))
-    if state.receipts:
-        lines.append(Text(f"Receipts: {len(state.receipts)} receipt", style=MAGENTA))
-    else:
-        lines.append(Text("Receipts: kosong", style=MUTED))
-    if state.secret_handles:
-        handles = ", ".join(state.secret_handles[:8])
-        lines.append(
-            Text(
-                f"Token Vault: {len(state.secret_handles)} handle ({handles}); "
-                "nilai asli tidak dikirim ke UI",
-                style=MAGENTA,
+        for row in state.file_ledger[:2]:
+            ledger_line.append(
+                f"   {row.path} {row.zoom_level or UNKNOWN}·{row.visible_ranges or UNKNOWN}",
+                style=MUTED,
             )
+        lines.append(ledger_line)
+        receipts_line = Text("RECEIPTS      ", style=f"bold {MUTED}")
+        receipts_line.append(
+            f"{len(state.receipts)} receipt" if state.receipts else "kosong",
+            style=MAGENTA if state.receipts else MUTED,
         )
-    else:
-        lines.append(Text("Token Vault: belum ada handle rahasia", style=MUTED))
-    if state.context_text:
-        lines.append(Text("Konteks terakhir:", style=f"bold {BLUE}"))
-        for entry in state.context_text.splitlines()[:8]:
-            lines.append(Text(f"  {entry}", style=MUTED))
+        lines.append(receipts_line)
+        vault_line = Text("TOKEN VAULT   ", style=f"bold {MUTED}")
+        if state.secret_handles:
+            handles = ", ".join(state.secret_handles[:6])
+            vault_line.append(f"{len(state.secret_handles)} handle ({handles})", style=MAGENTA)
+        else:
+            vault_line.append("belum ada handle rahasia", style=MUTED)
+        lines.append(vault_line)
     return lines
 
 
 def _inspector_ledger(state: CockpitState) -> list[Text]:
-    lines: list[Text] = [Text("File Ledger (read-only)", style=f"bold {TEAL}")]
+    lines: list[Text] = [Text("FILE LEDGER", style=f"bold {TEXT}")]
+    lines.append(Text("─" * 24, style=RULE))
+    lines.append(Text("File Ledger (read-only)", style=f"bold {TEAL}"))
     if not state.file_ledger:
         lines.append(Text("  (kosong)", style=MUTED))
         return lines
@@ -624,7 +1265,9 @@ def _inspector_ledger(state: CockpitState) -> list[Text]:
 
 
 def _inspector_receipts(state: CockpitState) -> list[Text]:
-    lines: list[Text] = [Text("Receipts (read-only)", style=f"bold {TEAL}")]
+    lines: list[Text] = [Text("RECEIPTS", style=f"bold {TEXT}")]
+    lines.append(Text("─" * 24, style=RULE))
+    lines.append(Text("Receipts (read-only)", style=f"bold {TEAL}"))
     receipts = state.receipts
     if not receipts:
         derived = [f"{entry.label} {entry.detail}".strip() for entry in state.rail if entry.kind == "receipt"]
@@ -633,12 +1276,15 @@ def _inspector_receipts(state: CockpitState) -> list[Text]:
         lines.append(Text("  (kosong)", style=MUTED))
         return lines
     for receipt in receipts[:30]:
-        lines.append(Text(f"  {receipt}", style=MAGENTA))
+        for index, part in enumerate(str(receipt).splitlines() or [""]):
+            lines.append(Text(f"  {part}", style=MAGENTA if index == 0 else MUTED))
     return lines
 
 
 def _inspector_usage(state: CockpitState) -> list[Text]:
-    lines: list[Text] = [Text("Usage (read-only)", style=f"bold {TEAL}")]
+    lines: list[Text] = [Text("USAGE", style=f"bold {TEXT}")]
+    lines.append(Text("─" * 24, style=RULE))
+    lines.append(Text("Usage (read-only)", style=f"bold {TEAL}"))
     lines.append(
         Text(
             f"Konteks: {_format_tokens(state.context_tokens)} | "
@@ -660,7 +1306,12 @@ def _inspector_usage(state: CockpitState) -> list[Text]:
 
 def render_inspector(state: CockpitState, active_tab: str = "Kapsul") -> Text:
     active = normalize_inspector_tab(active_tab)
-    out = _render_inspector_tab_bar(active)
+    out = Text("DELTA INSPECTOR", style=f"bold {CYAN}")
+    out.append(" · read-only", style=MUTED)
+    out.append("\n")
+    out.append_text(_render_inspector_tab_bar(active))
+    out.append("\n")
+    out.append("─" * 30, style=RULE)
     out.append("\n")
     if active == "Kapsul":
         lines = _inspector_kapsul(state)
@@ -683,13 +1334,28 @@ def render_inspector(state: CockpitState, active_tab: str = "Kapsul") -> Text:
 
 def render_user_block(text: str) -> Text:
     out = Text()
-    out.append("You> ", style=f"bold {CYAN}")
+    out.append("You › ", style=f"bold {CYAN}")
     out.append(str(text or ""), style=f"bold {TEXT}")
     return out
 
 
+def render_user_card(text: str) -> Block:
+    """Render a user message as the design-style full-width card."""
+    return Block(
+        render_user_block(text),
+        accent=CYAN,
+        bg=USER_BG,
+        bar=2,
+        gap_before=True,
+    )
+
+
 _INLINE_RE = re.compile(
     r"(\*\*.+?\*\*|__.+?__|`[^`\n]+`|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\n]+\))"
+)
+
+_CODE_SPAN_RE = re.compile(
+    r"(`[^`\n]+`|\*\*.+?\*\*|__.+?__|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\n]+\)|\[(?:REF|SEC_|RCPT)[^\]]*\]|\b[A-Za-z_][\w./-]*\.(?:py|js|ts|tsx|jsx|json|md|txt|toml|yml|yaml|sql|ps1)\b|\b(?:pytest|git|uv|python|npm|node|rg)\b(?:\s+[^\s`]+)*)"
 )
 
 
@@ -704,7 +1370,7 @@ def _append_inline(out: Text, text: str, *, base_style: str = TEXT) -> None:
         ):
             out.append(token[2:-2], style=f"bold {TEXT}")
         elif token.startswith("`") and token.endswith("`") and len(token) > 2:
-            out.append(token[1:-1], style=f"{CYAN} on {CODE_BG}")
+            out.append(token[1:-1], style=f"bold {CYAN}")
         elif token.startswith("[") and "](" in token and token.endswith(")"):
             label, url = token[1:-1].split("](", 1)
             out.append(label, style=f"underline {BLUE}")
@@ -721,83 +1387,322 @@ def _append_inline(out: Text, text: str, *, base_style: str = TEXT) -> None:
         out.append(text[position:], style=base_style)
 
 
-def render_assistant_markdown(text: str) -> Text:
+def _append_rich_inline(out: Text, text: str, *, base_style: str = TEXT) -> None:
+    """Inline Markdown plus design-style highlights (code paths, refs)."""
+    position = 0
+    for match in _CODE_SPAN_RE.finditer(text):
+        if match.start() > position:
+            _append_inline(out, text[position : match.start()], base_style=base_style)
+        token = match.group(0)
+        if token.startswith("`") and token.endswith("`") and len(token) > 2:
+            out.append(token[1:-1], style=f"bold {CYAN}")
+        elif token.startswith("[") and token.endswith("]") and "(" not in token:
+            lowered = token.upper()
+            if lowered.startswith("[REF"):
+                out.append(token, style=f"bold {BLUE}")
+            elif lowered.startswith("[SEC_"):
+                out.append(token, style=f"bold {MAGENTA}")
+            else:
+                out.append(token, style=f"bold {MAGENTA}")
+        elif token.startswith("["):
+            _append_inline(out, token, base_style=base_style)
+        elif token.startswith(("**", "__", "*", "_")):
+            _append_inline(out, token, base_style=base_style)
+        else:
+            out.append(token, style=CYAN)
+        position = match.end()
+    if position < len(text):
+        _append_inline(out, text[position:], base_style=base_style)
+
+
+def _assistant_header(out: Text, *, state: CockpitState | None = None, note: str = "") -> None:
+    out.append("Assistant", style=f"bold {TEXT}")
+    if state is None and not note:
+        return
+    turn = int(state.turn_counter or 0) if state is not None else 0
+    model = _format_model(state) if state is not None else ""
+    meta_parts = []
+    if model:
+        meta_parts.append(model)
+    if turn > 0:
+        meta_parts.append(f"T{turn}")
+    if note:
+        meta_parts.append(note)
+    if meta_parts:
+        out.append("  " + " · ".join(meta_parts), style=MUTED)
+
+
+def render_assistant_markdown(text: str, state: CockpitState | None = None) -> Text:
     """Render an assistant answer as safe Markdown-like Rich text.
 
     The renderer never parses Rich markup and never drops literal bracket
     sequences such as ``[bold red]not markup[/bold red]``.
     """
     out = Text()
-    out.append("Assistant> ", style=f"bold {GREEN}")
+    _assistant_header(out, state=state)
     source = str(text or "")
     lines = source.splitlines() or [""]
     in_code = False
-    for index, raw in enumerate(lines):
-        if index > 0:
-            out.append("\n")
+    code_buffer: list[str] = []
+    code_label = "kode"
+    for raw in lines:
         stripped = raw.strip()
         fence = re.match(r"^\s*```(.*)$", raw)
         if fence is not None:
-            in_code = not in_code
-            label = fence.group(1).strip() or "kode"
-            if in_code:
-                out.append(f"  --- {label} ---", style=MUTED)
+            if not in_code:
+                in_code = True
+                code_label = fence.group(1).strip() or "kode"
+                code_buffer = []
             else:
-                out.append("  --- selesai ---", style=MUTED)
+                in_code = False
+                out.append("\n")
+                out.append("  " + "─" * 4, style=MUTED)
+                out.append(f" {code_label} ", style=f"bold {MUTED}")
+                out.append("─" * 3, style=MUTED)
+                for code_line in code_buffer:
+                    out.append("\n  ")
+                    out.append(code_line, style=f"{TEXT}")
+                out.append("\n  ")
+                out.append("─" * 8, style=MUTED)
             continue
         if in_code:
-            out.append(f"  {raw}", style=f"{TEXT} on {CODE_BG}")
+            code_buffer.append(raw)
             continue
+        out.append("\n")
         heading = re.match(r"^\s*(#{1,6})\s+(.*)$", raw)
         if heading is not None:
             level = len(heading.group(1))
             style = f"bold {CYAN}" if level <= 2 else f"bold {TEAL}"
-            out.append("  " if index > 0 else "", style=TEXT)
-            _append_inline(out, heading.group(2), base_style=style)
+            _append_rich_inline(out, heading.group(2), base_style=style)
             continue
         bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", raw)
         if bullet is not None:
-            out.append(f"  {'  ' * (len(bullet.group(1)) // 2)}- ", style=YELLOW)
-            _append_inline(out, bullet.group(2))
+            out.append(f"{'  ' * (len(bullet.group(1)) // 2)}• ", style=PURPLE)
+            _append_rich_inline(out, bullet.group(2))
             continue
         numbered = re.match(r"^(\s*\d+\.)\s+(.*)$", raw)
         if numbered is not None:
-            out.append(f"  {numbered.group(1)} ", style=YELLOW)
-            _append_inline(out, numbered.group(2))
+            out.append(f"{numbered.group(1)} ", style=YELLOW)
+            _append_rich_inline(out, numbered.group(2))
             continue
         quote = re.match(r"^\s*>\s?(.*)$", raw)
         if quote is not None:
-            out.append("  | ", style=MUTED)
-            _append_inline(out, quote.group(1), base_style=f"italic {TEXT}")
+            out.append("▌ ", style=f"bold {MUTED}")
+            _append_rich_inline(out, quote.group(1), base_style=f"italic {TEXT}")
             continue
         if re.fullmatch(r"\s*(-{3,}|\*{3,}|_{3,})\s*", raw):
-            out.append("  " + "-" * 20, style=MUTED)
+            out.append("─" * 20, style=MUTED)
             continue
         if not stripped:
+            out.append("")
             continue
-        if index > 0:
-            out.append("  ", style=TEXT)
-        _append_inline(out, raw)
+        _append_rich_inline(out, raw)
+    if in_code and code_buffer:
+        out.append("\n  " + "─" * 4 + f" {code_label} " + "─" * 3, style=MUTED)
+        for code_line in code_buffer:
+            out.append("\n  ")
+            out.append(code_line, style=TEXT)
     return out
 
 
-def render_stream_live(text: str) -> Text:
+def render_stream_live(text: str, state: CockpitState | None = None) -> Text:
     value = str(text or "")
-    if not value:
-        return Text("")
     out = Text()
-    out.append("Assistant> ", style=f"bold {GREEN}")
-    out.append(value, style=TEXT)
+    _assistant_header(out, state=state)
+    if value:
+        out.append("\n")
+        _append_rich_inline(out, value)
     return out
+
+
+def _format_tool_arguments(tool_name: str, arguments: str) -> str:
+    """Render arguments like the design: positional values in quotes."""
+    payload = _parse_json_object(arguments)
+    if payload is None:
+        return str(arguments or "")
+    if tool_name == "read_zoom":
+        path = payload.get("path")
+        level = payload.get("level")
+        values = [f'{path}' if path not in (None, "") else ""]
+        values = [value for value in values if value]
+        if level not in (None, ""):
+            values.append(f"level={level}")
+        symbol = payload.get("symbol") or payload.get("symbol_name")
+        if symbol not in (None, ""):
+            values.append(f"symbol={symbol}")
+        return ", ".join(values)
+    if tool_name == "patch_symbol":
+        values = [payload.get("path"), payload.get("symbol_name") or payload.get("symbol")]
+        cleaned = [str(v) for v in values if v not in (None, "")]
+        return ", ".join(cleaned)
+    if tool_name == "shell":
+        command = payload.get("command")
+        return f"cmd:{command}" if command not in (None, "") else ""
+    if tool_name in {"write_file", "replace_text", "read_file"}:
+        path = payload.get("path")
+        return str(path) if path not in (None, "") else ""
+    if tool_name == "ripgrep":
+        pattern = payload.get("pattern") or ""
+        path = payload.get("path") or ""
+        parts = []
+        if pattern:
+            parts.append(f"{pattern}")
+        if path:
+            parts.append(f"{path}")
+        return ", ".join(parts)
+    # Generic fallback: quoted values, truncated.
+    parts = []
+    for key, value in payload.items():
+        if key in {"content", "new_text", "new_code_or_diff"}:
+            parts.append(f'"{key}":...')
+            continue
+        rendered = json.dumps(value, ensure_ascii=False)
+        parts.append(f'"{key}":{rendered}')
+    return ", ".join(parts)
+
+
+def _header_suffix(text: str, tool_name: str) -> str:
+    """Extract zoom header metadata: ``L1 path (N lines)``."""
+    del tool_name
+    lines = str(text or "").splitlines()
+    if not lines:
+        return ""
+    first = lines[0].strip()
+    match = re.match(r"^(L[0-3])\s+(.*?)\s*\((\d+)\s+lines?\)$", first)
+    if match:
+        return match.group(1)
+    match = re.match(r"^(L[0-3])\s+", first)
+    if match:
+        return match.group(1)
+    return ""
+
+
+def _ref_marker_from_result(result_text: str) -> str:
+    """Find a ``[REF:...]`` marker returned by a read/patch tool."""
+    match = re.search(r"\[REF:[^\]]+\]", str(result_text or ""))
+    return match.group(0) if match else ""
+
+
+def _token_meta(text: str, token_estimate: int | None) -> str:
+    if token_estimate is None:
+        value = max(1, len(str(text or "")) // 4)
+    else:
+        value = max(0, int(token_estimate))
+    if value <= 0:
+        return ""
+    return f"{format_compact_tokens(value)} tok"
+
+
+def render_tool_card(
+    tool_name: str,
+    arguments: str,
+    result_text: str = "",
+    *,
+    ok: bool = True,
+    error_code: str = "",
+    finished: bool = True,
+    token_estimate: int | None = None,
+) -> Block:
+    """Render one tool call/result as the compact design-style card."""
+    tool = tool_name or UNKNOWN
+    args_text = _format_tool_arguments(tool, arguments)
+    ref_marker = _ref_marker_from_result(result_text)
+    tok_text = _token_meta(result_text, token_estimate)
+    line = Text()
+    if not finished:
+        line.append("● ", style=f"bold {CYAN}")
+        line.append(tool, style=f"bold {CYAN}")
+        line.append(f" ({args_text})", style=TEXT)
+        return Block(line, accent=CYAN, bg=TOOL_BG, bar=2, gap_before=True)
+
+    if tool == "read_zoom" and ok:
+        line.append("● ", style=f"bold {GREEN}")
+        line.append(tool, style=f"bold {GREEN}")
+        line.append(f" ({args_text})", style=TEXT)
+        if tok_text:
+            line.append(f"  {tok_text}", style=f"bold {GREEN}")
+        if ref_marker:
+            line.append(f"   {ref_marker}", style=f"bold {BLUE}")
+        return Block(line, accent=GREEN, bg=TOOL_BG, bar=2, gap_before=True)
+
+    if tool == "patch_symbol" and ok:
+        line.append("● ", style=f"bold {GREEN}")
+        line.append(tool, style=f"bold {GREEN}")
+        line.append(f" ({args_text})", style=TEXT)
+        line.append("  AST ok", style=f"bold {GREEN}")
+        if tok_text:
+            line.append(f"  ·  {tok_text}", style=f"bold {GREEN}")
+        result_lines = str(result_text or "").splitlines()
+        status = result_lines[0].strip() if result_lines else ""
+        if status and not status.startswith("patched "):
+            line.append(f" · {_clip_text(status, 80)}", style=TEXT)
+        if extract_diff_lines(result_text):
+            line.append("\noutput", style=f"bold {GREEN}")
+        return Block(line, accent=GREEN, bg=TOOL_BG, bar=2, gap_before=True)
+
+    if tool in PATCH_TOOLS and ok:
+        result_lines = str(result_text or "").splitlines()
+        header = result_lines[0].strip() if result_lines else ""
+        line.append("● ", style=f"bold {GREEN}")
+        line.append(tool, style=f"bold {GREEN}")
+        line.append(f" ({args_text})", style=TEXT)
+        if header:
+            line.append(f"  {_clip_text(header, 90)}", style=TEXT)
+        if tok_text:
+            line.append(f"  {tok_text}", style=f"bold {GREEN}")
+        return Block(line, accent=GREEN, bg=TOOL_BG, bar=2, gap_before=True)
+
+    if ok:
+        line.append("● ", style=f"bold {GREEN}")
+        line.append(tool, style=f"bold {GREEN}")
+        line.append(f" ({args_text})", style=TEXT)
+        body = _preview_lines(str(result_text or ""), limit=8, chars=900)
+        body_lines = body.splitlines()
+        if body_lines:
+            first, _, rest = body.partition("\n")
+            line.append(f"  {_clip_text(first, 120)}", style=MUTED)
+            if rest:
+                for raw in rest.splitlines():
+                    line.append("\n  ")
+                    line.append(_clip_text(raw.rstrip(), 160), style=MUTED)
+        return Block(line, accent=GREEN, bg=TOOL_BG, bar=2, gap_before=True)
+
+    code, message = parse_tool_error(result_text)
+    code = error_code or code or "tool_error"
+    line.append("● ", style=f"bold {RED}")
+    line.append(tool, style=f"bold {RED}")
+    line.append(f" ({args_text})", style=TEXT)
+    line.append(f"  {code}", style=f"bold {RED}")
+    if code == "path_denied":
+        line.append(
+            "\n  Path ditolak: path berada di luar workspace atau dilindungi oleh path guard (path_denied).",
+            style=RED,
+        )
+    elif code == "confirmation_denied":
+        line.append(
+            "\n  Konfirmasi ditolak: tool tidak dijalankan (confirmation_denied).",
+            style=RED,
+        )
+    if message:
+        preview = _preview_lines(message, limit=6, chars=700)
+        for raw in preview.splitlines():
+            line.append("\n  ")
+            line.append(raw, style=TEXT)
+    elif result_text:
+        for raw in _preview_lines(result_text, limit=6, chars=700).splitlines():
+            line.append("\n  ")
+            line.append(raw, style=TEXT)
+    return Block(line, accent=RED, bg=TOOL_BG, bar=2, gap_before=True)
 
 
 def render_tool_call_block(tool_name: str, arguments: str) -> Text:
+    payload = _parse_json_object(arguments)
     out = Text()
-    out.append(f"[tool call {tool_name or UNKNOWN}]", style=f"bold {CYAN}")
-    args = str(arguments or "")
-    if args:
-        out.append(" ")
-        out.append(args, style=TEXT)
+    out.append(f"{tool_name or UNKNOWN}", style=f"bold {CYAN}")
+    normalized = _format_tool_arguments(tool_name, arguments)
+    out.append(f" ({normalized})", style=TEXT)
+    if payload is None and arguments:
+        out.append(f" {arguments}", style=TEXT)
     return out
 
 
@@ -824,6 +1729,23 @@ def diff_stats(text: str) -> tuple[int, int]:
     return added, removed
 
 
+def render_diff_block_text(text: str, tool_name: str = "") -> Text:
+    lines = extract_diff_lines(text)
+    out = Text()
+    for line in lines:
+        if out.plain:
+            out.append("\n")
+        if line.startswith("+"):
+            out.append(line, style=GREEN)
+        elif line.startswith("-"):
+            out.append(line, style=RED)
+        elif line.startswith("@@"):
+            out.append(line, style=CYAN)
+        else:
+            out.append(line, style=MUTED)
+    return out
+
+
 def render_diff_block(text: str, tool_name: str = "") -> Text:
     lines = extract_diff_lines(text)
     out = Text()
@@ -843,6 +1765,29 @@ def render_diff_block(text: str, tool_name: str = "") -> Text:
         else:
             out.append(line, style=MUTED)
     return out
+
+
+def render_diff_card(text: str) -> Block | None:
+    lines = extract_diff_lines(text)
+    if not lines:
+        return None
+    body = Text()
+    for index, line in enumerate(lines[:40]):
+        if index:
+            body.append("\n")
+        if line.startswith("+"):
+            body.append("+ ", style=GREEN)
+            body.append(line[1:].lstrip(), style=GREEN)
+        elif line.startswith("-"):
+            body.append("- ", style=RED)
+            body.append(line[1:].lstrip(), style=RED)
+        elif line.startswith("@@"):
+            body.append(line, style=CYAN)
+        else:
+            body.append(line, style=MUTED)
+    if len(lines) > 40:
+        body.append(f"\n... +{len(lines) - 40} baris diff", style=MUTED)
+    return Block(body, accent=BLUE, bg=DIFF_BG, bar=1, gap_before=True)
 
 
 def _preview_lines(text: str, *, limit: int = 14, chars: int = 1600) -> str:
@@ -868,7 +1813,7 @@ def render_tool_result_block(
     tool = tool_name or UNKNOWN
     out = Text()
     if ok:
-        out.append(f"[tool result {tool}]", style=f"bold {GREEN}")
+        out.append(f"● {tool}", style=f"bold {GREEN}")
         body = str(text or "")
         if tool in PATCH_TOOLS and extract_diff_lines(body):
             body = "\n".join(
@@ -879,14 +1824,14 @@ def render_tool_result_block(
         if body:
             preview = _preview_lines(body)
             first, _, rest = preview.partition("\n")
-            out.append(f" {first}", style=TEXT)
+            out.append(f"  {first}", style=TEXT)
             if rest:
                 out.append("\n")
                 out.append(rest, style=TEXT)
         return out
     code, message = parse_tool_error(text)
     code = error_code or code or "tool_error"
-    out.append(f"[tool error {tool}] {code}", style=f"bold {RED}")
+    out.append(f"tool error {tool}: {code}", style=f"bold {RED}")
     if code == "path_denied":
         out.append(
             "\n  Path ditolak: path berada di luar workspace atau dilindungi "
@@ -905,10 +1850,70 @@ def render_tool_result_block(
     return out
 
 
+def _parse_receipt_pointer(pointer: str) -> dict[str, str]:
+    info: dict[str, str] = {
+        "receipt_id": "",
+        "tool": "",
+        "cmd": "",
+        "exit": "",
+        "summary": "",
+        "top_err": "",
+        "raw": "",
+        "compiled": "",
+    }
+    lines = [line.strip() for line in str(pointer or "").splitlines() if line.strip()]
+    if not lines:
+        return info
+    header = lines[0]
+    match = re.match(
+        r"^\[?(RCPT-\d+)\]?\s*([\w-]+)?\s*:\s*(.*?)\s*(?:\|\s*exit:\s*(.+))?$",
+        header,
+    )
+    if match:
+        info["receipt_id"] = match.group(1) or ""
+        info["tool"] = match.group(2) or ""
+        info["cmd"] = (match.group(3) or "").strip().rstrip("|").strip()
+        info["exit"] = (match.group(4) or "").strip()
+        if info["cmd"].endswith("| exit:"):
+            info["cmd"] = info["cmd"][: -len("| exit:")].strip()
+    else:
+        header_match = re.search(r"\[(RCPT-\d+)\]", header)
+        if header_match:
+            info["receipt_id"] = header_match.group(1)
+        info["cmd"] = header
+    for line in lines[1:]:
+        parts = [part.strip() for part in line.split("|") if part.strip()]
+        for part in parts:
+            lowered = part.lower()
+            if lowered.startswith("summary:"):
+                info["summary"] = part.split(":", 1)[1].strip()
+            elif lowered.startswith("top_err:"):
+                info["top_err"] = part.split(":", 1)[1].strip()
+            elif lowered.startswith("raw_bytes:"):
+                info["raw"] = part.split(":", 1)[1].strip()
+            elif lowered.startswith("compiled_bytes:"):
+                info["compiled"] = part.split(":", 1)[1].strip()
+    return info
+
+
+def _format_bytes_savings(raw: str, compiled: str) -> tuple[str, str]:
+    try:
+        raw_int = int(raw)
+        compiled_int = int(compiled)
+    except (TypeError, ValueError):
+        return "", ""
+    if raw_int <= 0:
+        return "", ""
+    savings = (1.0 - compiled_int / raw_int) * 100.0
+    return (
+        f"raw:{raw_int:,}B → tier0:{compiled_int:,}B",
+        f"(-{savings:.1f}%)",
+    )
+
+
 def render_receipt_block(receipt_id: str, pointer: str, tool_name: str = "") -> Text:
     out = Text()
-    out.append("[receipt]", style=f"bold {MAGENTA}")
-    out.append(f" {receipt_id}", style=f"bold {MAGENTA}")
+    out.append(f"[recv] {receipt_id}", style=f"bold {BLUE}")
     if tool_name:
         out.append(f" ({tool_name})", style=MUTED)
     body = str(pointer or "").strip()
@@ -917,18 +1922,76 @@ def render_receipt_block(receipt_id: str, pointer: str, tool_name: str = "") -> 
     return out
 
 
+def render_receipt_card(receipt_id: str, pointer: str, tool_name: str = "") -> Block:
+    info = _parse_receipt_pointer(pointer)
+    rid = receipt_id or info["receipt_id"] or "RCPT-??"
+    tool = tool_name or info["tool"] or ""
+    cmd = info["cmd"]
+    if cmd and tool and cmd.startswith(tool + ":"):
+        cmd = cmd[len(tool) + 1 :].strip()
+    exit_code = info["exit"]
+    line = Text()
+    if tool_name in {"shell"} or (cmd and tool == "shell"):
+        line.append("► ", style=f"bold {BLUE}")
+        line.append(f"[{rid}]", style=f"bold {BLUE}")
+        line.append(f" cmd:\"{_clip_text(cmd, 70)}\"", style=f"bold {TEXT}")
+        if exit_code:
+            exit_style = GREEN if exit_code.strip() in {"0"} else RED
+            line.append(f"  exit:{exit_code}", style=f"bold {exit_style}")
+    else:
+        line.append("► ", style=f"bold {BLUE}")
+        line.append(f"[{rid}]", style=f"bold {BLUE}")
+        if tool:
+            line.append(f" {tool}", style=f"bold {BLUE}")
+        if cmd:
+            line.append(f" {_clip_text(cmd, 70)}", style=TEXT)
+        if exit_code:
+            exit_style = GREEN if exit_code.strip() in {"0", "n/a"} else RED
+            line.append(f"  exit:{exit_code}", style=f"bold {exit_style}")
+    summary_text = info["summary"].strip()
+    if summary_text and not summary_text.startswith("("):
+        summary_text = f"({summary_text})"
+    if summary_text:
+        line.append(f"  {_clip_text(summary_text, 60)}", style=TEXT)
+    detail = Text()
+    if info["top_err"]:
+        detail.append("top_err:  ", style=MUTED)
+        detail.append(_clip_text(info["top_err"], 70), style=f"bold {YELLOW}")
+    bytes_text, pct_text = _format_bytes_savings(info["raw"], info["compiled"])
+    if bytes_text:
+        if detail.plain:
+            detail.append("   ", style=MUTED)
+        detail.append(bytes_text + "  ", style=MUTED)
+        detail.append(pct_text, style=f"bold {GREEN}")
+    if detail.plain:
+        line.append("\n")
+        line.append_text(detail)
+    return Block(line, accent=BLUE, bg=RECEIPT_BG, bar=1, gap_before=True)
+
+
 def render_vault_block(markers: Iterable[str]) -> Text:
     items = [str(marker) for marker in markers]
     out = Text()
-    out.append("[Token Vault]", style=f"bold {MAGENTA}")
+    out.append("● ", style=f"bold {MAGENTA}")
+    out.append("Token Vault", style=f"bold {MAGENTA}")
     out.append(
-        f" {len(items)} handle disimpan lokal; nilai asli tidak pernah dikirim ke UI.",
-        style=MUTED,
+        f"  {len(items)} nilai sensitif disensor dari output log sebelum masuk SQLite & 9Router",
+        style=TEXT,
     )
-    for marker in items:
-        out.append("\n  ")
-        out.append(marker, style=f"bold {YELLOW}")
+    if items:
+        out.append("\n→ ", style=MAGENTA)
+        out.append(" ".join(items), style=f"bold {MAGENTA}")
     return out
+
+
+def render_vault_card(markers: Iterable[str]) -> Block:
+    return Block(
+        render_vault_block(markers),
+        accent=MAGENTA,
+        bg=VAULT_BG,
+        bar=1,
+        gap_before=True,
+    )
 
 
 def warning_label(source: str, text: str = "") -> str:
@@ -957,17 +2020,29 @@ def render_warning_block(source: str, text: str, *, level: str = "warning") -> T
     label = warning_label(source, body)
     color = RED if str(level).lower() == "error" or label in {"loop guard", "path_denied"} else YELLOW
     out = Text()
-    out.append(f"[{label}]", style=f"bold {color}")
+    out.append(label, style=f"bold {color}")
     if body:
         out.append(" ")
         out.append(body, style=color if level == "error" else TEXT)
     return out
 
 
+def render_warning_card(source: str, text: str, *, level: str = "warning") -> Block:
+    body = str(text or "")
+    label = warning_label(source, body)
+    is_error = str(level).lower() == "error" or label in {"loop guard", "path_denied"}
+    color = RED if is_error else YELLOW
+    out = Text()
+    out.append(f"! {label}", style=f"bold {color}")
+    if body:
+        out.append("  " + body, style=color if is_error else TEXT)
+    return Block(out, accent=color, bg=PANEL, bar=1, gap_before=True)
+
+
 def render_router_block(kind: str, line: str) -> Text:
     out = Text()
     label = "fallback" if str(kind).lower() == "fallback" else "retry"
-    out.append(f"[router {label}]", style=f"bold {YELLOW}")
+    out.append(f"router {label}", style=f"bold {YELLOW}")
     body = str(line or "").strip()
     if body:
         out.append(" ")
@@ -987,12 +2062,82 @@ def render_report_block(title: str, text: str, *, kind: str = "report") -> Text:
     return out
 
 
+def render_report_card(title: str, text: str, *, kind: str = "report") -> Block:
+    color = BLUE if kind != "usage" else TEAL
+    out = Text()
+    out.append(title or "laporan", style=f"bold {color}")
+    body = str(text or "")
+    if body:
+        for line in body.splitlines():
+            out.append("\n")
+            out.append(line, style=TEXT)
+    return Block(out, accent=color, bg=CODE_BG, bar=1, gap_before=True, pad_left=0)
+
+
 def render_startup_error(text: str) -> Text:
     return Text(str(text or ""), style=f"bold {RED}")
 
 
 def render_override_marker(title: str = "Override") -> Text:
     return Text(title, style=f"bold {YELLOW}")
+
+
+def render_composer_header(state: CockpitState) -> Text:
+    """Render the ``You › [EXEC] ...`` composer header line."""
+    badge = lane_badge(state)
+    badge_style = f"bold {YELLOW}" if badge == "PLAN" else f"bold {CYAN}"
+    out = Text()
+    out.append("You › ", style=f"bold {CYAN}")
+    out.append(f"[{badge}]", style=badge_style)
+    out.append(
+        "  Shift+Enter baris baru · Enter kirim · ketik / untuk command",
+        style=MUTED,
+    )
+    return out
+
+
+def render_footer_text(
+    state: CockpitState,
+    *,
+    spinner: str = "|",
+    elapsed_seconds: float | None = None,
+    width: int | None = None,
+) -> Text:
+    """Render the pinned transcript footer line (idle hint / busy clock)."""
+    out = Text()
+    if state.busy:
+        elapsed = 0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
+        out.append(f"{spinner or '|'} ", style=f"bold {CYAN}")
+        out.append(f"bekerja {elapsed:.1f}s", style=CYAN)
+        out.append("   ·   ", style=MUTED)
+        out.append("Esc batalkan", style=YELLOW)
+        return _restyle_clipped(out, width) if width is not None else out
+    out.append("□ ", style=MUTED)
+    out.append("menunggu perintah berikutnya", style=MUTED)
+    out.append("   ·   ", style=MUTED)
+    hash_value = str(state.pinned_hash or "").strip()
+    if hash_value:
+        suffix = f" (hash {hash_value[:8]})"
+        if width is not None and len(out.plain) + len("cache prefix terkunci") + len(suffix) > int(width):
+            suffix = ""
+        out.append("cache prefix terkunci", style=GREEN)
+        out.append(suffix, style=MUTED)
+    else:
+        out.append("cache prefix belum terkunci", style=MUTED)
+    if width is not None and len(out.plain) > int(width):
+        return _restyle_clipped(out, int(width))
+    return out
+
+
+def render_status_hint(state: CockpitState) -> Block:
+    """Render the transcript footer hint shown under the last answer."""
+    return Block(
+        render_footer_text(state),
+        accent=None,
+        bg=BG,
+        bar=0,
+        gap_before=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1029,10 +2174,10 @@ def render_palette(
         command = items[index]
         out.append("\n")
         selected = index == bounded
-        prefix = "> " if selected else "  "
-        line_style = f"bold {TEXT} on {BORDER}" if selected else TEXT
-        out.append(prefix, style=line_style)
-        out.append(command.usage, style=f"bold {CYAN}" if selected else CYAN)
+        prefix = "› " if selected else "  "
+        line_style = f"bold {TEXT}" if selected else MUTED
+        out.append(prefix, style=f"bold {CYAN}" if selected else MUTED)
+        out.append(command.usage, style=f"bold {CYAN}" if selected else TEXT)
         out.append("  " + command.description, style=line_style if selected else MUTED)
     if end < total:
         out.append(f"\n  ... {total - end} perintah berikutnya", style=MUTED)

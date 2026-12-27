@@ -205,6 +205,11 @@ class CockpitState:
     context_text: str = ""
     usage_text: str = ""
     snapshot_received: bool = False
+    pinned_tokens: int | None = None
+    frozen_tokens: int | None = None
+    window_tokens: int | None = None
+    pinned_hash_full: str = ""
+    gateway_endpoint: str = ""
 
     _seen_markers: set[str] = field(default_factory=set, repr=False)
     _tool_calls: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
@@ -379,6 +384,9 @@ class CockpitState:
             self.role = _text(event.role, field_name="role")
             self.context_limit = int(event.context_limit)
             self.output_limit = int(event.output_limit)
+            endpoint = getattr(event, "gateway_endpoint", None)
+            if endpoint is not None:
+                self.gateway_endpoint = _text(endpoint, field_name="gateway_endpoint")
             return self
 
         if isinstance(event, ev.UserMessageEvent):
@@ -692,6 +700,14 @@ class CockpitState:
             ]
             self.context_text = _text(event.context_text, field_name="context_text")
             self.usage_text = _text(event.usage_text, field_name="usage_text")
+            self.pinned_tokens = event.pinned_tokens
+            self.frozen_tokens = event.frozen_tokens
+            self.window_tokens = event.window_tokens
+            hash_full = getattr(event, "pinned_hash_full", None)
+            if hash_full is not None:
+                self.pinned_hash_full = _text(
+                    hash_full, field_name="pinned_hash_full"
+                )
             self.snapshot_received = True
             return self
 

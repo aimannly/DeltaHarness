@@ -42,6 +42,7 @@ class SessionInfoEvent:
     role: ScrubbedText
     context_limit: int
     output_limit: int
+    gateway_endpoint: ScrubbedText | None = None
 
 
 @dataclass(frozen=True)
@@ -184,6 +185,10 @@ class InspectionSnapshotEvent:
     receipts: tuple[ScrubbedText, ...]
     context_text: ScrubbedText
     usage_text: ScrubbedText
+    pinned_tokens: int | None = None
+    frozen_tokens: int | None = None
+    window_tokens: int | None = None
+    pinned_hash_full: ScrubbedText | None = None
 
 
 UIEvent = Union[
