@@ -57,7 +57,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**735 passed, 4 skipped**.
+**737 passed, 4 skipped**.
 
 ## Menjalankan CLI/TUI
 
@@ -277,7 +277,10 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
 - **Layout responsif**: ≥120 kolom menampilkan Rail + Transcript + Inspector
   berdampingan; 80–119 kolom menyembunyikan Rail/Inspector dengan strip ringkas
   dan Inspector overlay penuh saat dibuka; <80 kolom hanya Transcript/Composer
-  dengan Inspector overlay; perpindahan tier mereset overlay.
+  dengan Inspector overlay; perpindahan tier mereset overlay. Pada lebar <120
+  kolom, top bar dan status bar menjadi 2/3 baris eksplisit agar semua field
+  (termasuk nilai `tidak diketahui`) tetap terlihat tanpa terpotong; mulai 130
+  kolom Rail melebar (32) agar entri patch muat satu baris.
 - **Composer multiline** (`CockpitComposer`): `Enter` mengirim,
   `Shift+Enter`/`Ctrl+J`/`Ctrl+Enter` menambah baris baru. Palet `/` dan `Ctrl+P`
   hanya berisi 14 perintah yang benar-benar ada (`/context`, `/usage`, `/plan`,

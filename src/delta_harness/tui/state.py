@@ -32,6 +32,12 @@ _MARKER_RE = re.compile(r"(\[REF:[^\]]+\]|\[SEC_\d+\])")
 _JIT_HEADER_RE = re.compile(r"aktif\s+(\d+)\s*/\s*tersedia\s+(\d+)")
 _PATCH_TOOLS = {"patch_symbol", "write_file", "replace_text"}
 _PATCH_DIFF_PREFIX = "... diff truncated"
+_TOOL_DETAIL_KEYS: dict[str, tuple[str, ...]] = {
+    "shell": ("command",),
+    "ripgrep": ("pattern", "path"),
+    "inspect_receipt": ("receipt_id",),
+    "rehydrate_ref": ("file_id", "line_range"),
+}
 
 
 def _parse_json_object(text: str) -> dict[str, object] | None:
@@ -52,6 +58,21 @@ def _tool_error_code(text: str) -> str:
 def _tool_arguments(arguments: str) -> dict[str, object]:
     payload = _parse_json_object(arguments)
     return payload or {}
+
+
+def _tool_rail_detail(tool_name: str, arguments: str) -> str:
+    """Return a one-line rail hint; dedicated zoom/patch rows carry details."""
+    if tool_name in {"read_zoom", "patch_symbol"}:
+        return ""
+    args = _tool_arguments(arguments)
+    keys = _TOOL_DETAIL_KEYS.get(
+        tool_name, ("path", "receipt_id", "pattern", "command", "file_id")
+    )
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())[:32]
+    return ""
 
 
 def _diff_counts(text: str) -> tuple[int, int]:
@@ -409,7 +430,9 @@ class CockpitState:
                 tool_name=tool_name,
                 call_id=call_id,
             )
-            self._add_rail("tool", tool_name, f"{call_id} {arguments[:80]}".strip())
+            self._add_rail(
+                "tool", tool_name, _tool_rail_detail(tool_name, arguments)
+            )
             if tool_name == "read_zoom":
                 args = _tool_arguments(arguments)
                 path = str(args.get("path") or "").strip()
@@ -443,7 +466,7 @@ class CockpitState:
             self._add_rail(
                 "tool_result",
                 tool_name,
-                call_id,
+                "",
                 ok=bool(event.ok),
                 error_code=error_code,
             )

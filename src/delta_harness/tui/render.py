@@ -194,12 +194,52 @@ def lane_badge(state: CockpitState) -> str:
     return "EXEC"
 
 
-def render_top_bar(state: CockpitState) -> Text:
-    out = Text()
+def _router_segment(state: CockpitState) -> tuple[str, str]:
+    connection = str(state.connection or "").strip().lower()
+    if connection == "ok":
+        return "9Router: ok", f"bold {GREEN}"
+    if connection == "retry":
+        return "9Router: retry", f"bold {YELLOW}"
+    if connection == "error":
+        return "9Router: error", f"bold {RED}"
+    return f"9Router: {UNKNOWN}", MUTED
+
+
+def render_top_bar(state: CockpitState, *, width: int | None = None) -> Text:
     badge = lane_badge(state)
     badge_style = (
         f"bold {BG} on {YELLOW}" if badge == "PLAN" else f"bold {BG} on {CYAN}"
     )
+    router_text, router_style = _router_segment(state)
+    if width is not None and int(width) < 120:
+        # Two explicit lines keep every field visible on narrow terminals
+        # instead of clipping the wrapped overflow of a one-line bar.
+        usable = max(24, int(width) - 2)
+        out = Text()
+        out.append(" DeltaHarness ", style=f"bold {CYAN} on {PANEL}")
+        out.append("  ")
+        out.append(f" {badge} ", style=badge_style)
+        out.append("  ")
+        head_width = len(out.plain)
+        epoch_text = f"epoch {_format_epoch(state)}"
+        tail1 = f" | {epoch_text}"
+        session_budget = max(1, usable - head_width - len(tail1))
+        session_text = _clip_text(
+            f"sesi {_format_session(state)}", session_budget
+        )
+        out.append(session_text, style=TEXT)
+        out.append(tail1, style=TEXT)
+        out.append("\n")
+        router_tail = f" | {router_text}"
+        model_budget = max(1, usable - len(router_tail))
+        model_text = _clip_text(
+            f"model {_format_model(state)}", model_budget
+        )
+        out.append(model_text, style=TEXT)
+        out.append(" | ", style=MUTED)
+        out.append(router_text, style=router_style)
+        return out
+    out = Text()
     out.append(" DeltaHarness ", style=f"bold {CYAN} on {PANEL}")
     out.append("  ")
     out.append(f" {badge} ", style=badge_style)
@@ -211,15 +251,6 @@ def render_top_bar(state: CockpitState) -> Text:
     ]
     _append_joined(out, parts)
     out.append("  ", style=MUTED)
-    connection = str(state.connection or "").strip().lower()
-    if connection == "ok":
-        router_text, router_style = "9Router: ok", f"bold {GREEN}"
-    elif connection == "retry":
-        router_text, router_style = "9Router: retry", f"bold {YELLOW}"
-    elif connection == "error":
-        router_text, router_style = "9Router: error", f"bold {RED}"
-    else:
-        router_text, router_style = f"9Router: {UNKNOWN}", MUTED
     out.append(router_text, style=router_style)
     return out
 
@@ -247,24 +278,58 @@ def render_status_bar(
     *,
     spinner: str = "|",
     elapsed_seconds: float | None = None,
+    width: int | None = None,
 ) -> Text:
-    out = Text()
     context_text, context_style = _context_segment(state)
-    out.append(context_text, style=context_style)
-    out.append("  |  ", style=MUTED)
-    out.append(_format_cache(state), style=CYAN if state.cache_ratio is not None else MUTED)
-    out.append("  |  ", style=MUTED)
-    out.append(_format_cost(state), style=YELLOW if state.session_cost_idr is not None and not state.cost_unknown else MUTED)
-    out.append("\n")
-
+    cache_text = _format_cache(state)
+    cache_style = CYAN if state.cache_ratio is not None else MUTED
+    cost_text = _format_cost(state)
+    cost_style = (
+        YELLOW
+        if state.session_cost_idr is not None and not state.cost_unknown
+        else MUTED
+    )
     turns = int(state.turns_used or 0)
     max_turns = int(state.max_turns_per_task or 0)
     turn_text = f"turn {turns}/{max_turns}" if max_turns > 0 else f"turn {turns}"
-    out.append(turn_text, style=TEXT)
-    out.append("  |  ", style=MUTED)
     status = _format_usage_status(state)
     status_style = GREEN if status == "exact" else (YELLOW if status in {"estimated", "partial"} else MUTED)
-    out.append(f"usage: {status}", style=status_style)
+    usage_text = f"usage: {status}"
+
+    out = Text()
+    if width is not None and int(width) < 120:
+        # Three bounded lines fit 70-column terminals without wrapping, even
+        # when values are still "tidak diketahui".
+        out.append(context_text, style=context_style)
+        out.append("  |  ", style=MUTED)
+        out.append(cache_text, style=cache_style)
+        out.append("\n")
+        out.append(cost_text, style=cost_style)
+        out.append("  |  ", style=MUTED)
+        out.append(turn_text, style=TEXT)
+        out.append("  |  ", style=MUTED)
+        out.append(usage_text, style=status_style)
+        out.append("\n")
+        if state.busy:
+            elapsed = 0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
+            out.append(f"{spinner or '|'} bekerja {elapsed:.1f}s", style=f"bold {CYAN}")
+            out.append("  |  Esc batalkan", style=YELLOW)
+        else:
+            out.append("siap", style=MUTED)
+            out.append(
+                "  |  Enter kirim, Shift+Enter/Ctrl+J baris baru", style=MUTED
+            )
+        return out
+
+    out.append(context_text, style=context_style)
+    out.append("  |  ", style=MUTED)
+    out.append(cache_text, style=cache_style)
+    out.append("  |  ", style=MUTED)
+    out.append(cost_text, style=cost_style)
+    out.append("\n")
+    out.append(turn_text, style=TEXT)
+    out.append("  |  ", style=MUTED)
+    out.append(usage_text, style=status_style)
     out.append("  |  ", style=MUTED)
     if state.busy:
         elapsed = 0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
@@ -347,6 +412,12 @@ def format_rail_entry(entry: RailEntry) -> tuple[str, str]:
         return f"{kind} {label} {detail}".strip(), YELLOW
     if kind == "jit":
         prefix = f"jit {label}" if label and label.upper() != "JIT" else "jit"
+        match = re.search(r"aktif\s+(\d+)\s*/\s*tersedia\s+(\d+)", detail)
+        if match is not None:
+            return (
+                f"{prefix} aktif {match.group(1)}/tersedia {match.group(2)}",
+                CYAN,
+            )
         return f"{prefix} {detail}".strip(), CYAN
     if kind == "epoch":
         return f"{label or 'epoch'} {detail}".strip(), YELLOW
@@ -395,7 +466,12 @@ def render_timeline(state: CockpitState) -> Text:
             out.append(f"{entry.label or f'T{entry_turn}'} ", style=f"bold {TEXT}")
             out.append(f"[{status_text}]", style=f"bold {status_style}")
             if entry.detail:
-                out.append(f"  {_clip_text(' '.join(entry.detail.split()), 64)}", style=MUTED)
+                prefix_len = len(f"{entry.label or f'T{entry_turn}'} [{status_text}]  ")
+                detail_budget = max(8, 28 - prefix_len)
+                out.append(
+                    f"  {_clip_text(' '.join(entry.detail.split()), detail_budget)}",
+                    style=MUTED,
+                )
             out.append("\n")
             continue
         if entry.kind == "epoch":
@@ -417,7 +493,7 @@ def render_timeline(state: CockpitState) -> Text:
                 status_text, status_style = "berjalan", YELLOW
             out.append(f"T{entry_turn} [{status_text}]\n", style=f"bold {status_style}")
         text, style = format_rail_entry(entry)
-        indent = "    " if (current_turn or 0) > 0 else "  "
+        indent = "  "
         out.append(f"{indent}{text}\n", style=style)
     if out.plain.endswith("\n"):
         out.rstrip()

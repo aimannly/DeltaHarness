@@ -340,20 +340,44 @@ def test_pilot_layout_switches_when_resized(tmp_path: Path) -> None:
             await _wait_until(
                 lambda: app.state.session_id == "S-pilot-resize", pilot
             )
+            top_bar = app.query_one("#top-bar")
+            status_bar = app.query_one("#status-bar")
+            rail = app.query_one("#rail-pane")
             assert app.layout_tier == "wide"
+            assert rail.size.width == 24
+            assert "\n" not in str(top_bar.render())
+            assert len(str(status_bar.render()).splitlines()) == 2
             await pilot.resize_terminal(80, 24)
             await pilot.pause(0.2)
             assert app.layout_tier == "compact"
             assert app.query_one("#inspector-pane").display is False
+            assert top_bar.size.height == 2
+            assert status_bar.size.height == 3
+            compact_top = str(top_bar.render())
+            assert len(compact_top.splitlines()) == 2
+            assert "9Router:" in compact_top
+            assert "epoch" in compact_top
+            compact_status = str(status_bar.render())
+            assert len(compact_status.splitlines()) == 3
+            assert "usage:" in compact_status
+            assert "siap" in compact_status
             await pilot.resize_terminal(70, 24)
             await pilot.pause(0.2)
             assert app.layout_tier == "minimal"
             assert app.query_one("#rail-pane").display is False
+            assert len(str(top_bar.render()).splitlines()) == 2
+            assert "9Router:" in str(top_bar.render())
+            assert len(str(status_bar.render()).splitlines()) == 3
             await pilot.resize_terminal(130, 30)
             await pilot.pause(0.2)
             assert app.layout_tier == "wide"
             assert app.query_one("#inspector-pane").display is True
             assert app.query_one("#rail-pane").display is True
+            assert rail.size.width == 28
+            assert top_bar.size.height == 1
+            assert status_bar.size.height == 2
+            assert "\n" not in str(top_bar.render())
+            assert len(str(status_bar.render()).splitlines()) == 2
 
     asyncio.run(run())
 

@@ -134,6 +134,76 @@ def test_render_status_bar_shows_context_cache_cost_turn_usage_and_busy_clock() 
     assert "belum ada aktivitas" in empty_strip
 
 
+def test_render_narrow_top_and_status_bars_fit_columns() -> None:
+    state = CockpitState()
+    for width in (70, 60):
+        usable = width - 2
+        top = str(render.render_top_bar(state, width=width))
+        lines = top.splitlines()
+        assert len(lines) == 2
+        assert all(len(line) <= usable for line in lines)
+        for token in (
+            "DeltaHarness",
+            "EXEC",
+            "sesi",
+            "model",
+            "epoch",
+            "9Router: tidak diketahui",
+        ):
+            assert token in top
+        assert top.isascii()
+
+    state.session_id = "S-demo-cockpit"
+    state.model_id = "kenari/muse-ember-1-1"
+    state.epoch_number = 1
+    state.connection = "ok"
+    top = str(render.render_top_bar(state, width=70))
+    lines = top.splitlines()
+    assert len(lines) == 2
+    assert all(len(line) <= 68 for line in lines)
+    assert "sesi S-demo-cockpit" in top
+    assert "model kenari/muse-ember-1-1" in top
+    assert "epoch 1" in top
+    assert "9Router: ok" in top
+
+    state.context_tokens = 62_000
+    state.context_limit = 120_000
+    state.cache_ratio = 0.71
+    state.session_cost_idr = 93.87
+    state.usage_status = "exact"
+    state.turns_used = 3
+    state.max_turns_per_task = 30
+    status = str(render.render_status_bar(state, width=70))
+    lines = status.splitlines()
+    assert len(lines) == 3
+    assert all(len(line) <= 68 for line in lines)
+    for token in (
+        "Konteks",
+        "cache 71.0%",
+        "estimasi Rp 93.87",
+        "turn 3/30",
+        "usage: exact",
+        "siap",
+        "Shift+Enter/Ctrl+J",
+    ):
+        assert token in status
+
+    state.busy = True
+    unknown_busy_state = CockpitState(busy=True)
+    for busy_state in (state, unknown_busy_state):
+        busy = str(
+            render.render_status_bar(
+                busy_state, spinner="\\", elapsed_seconds=1.25, width=70
+            )
+        )
+        lines = busy.splitlines()
+        assert len(lines) == 3
+        assert all(len(line) <= 68 for line in lines)
+        assert "\\ bekerja 1.2s" in busy
+        assert "Esc batalkan" in busy
+        assert "siap" not in busy
+
+
 def test_render_timeline_contains_turn_epoch_markers_zoom_patch_and_jit() -> None:
     vault = make_vault()
     state = CockpitState()
@@ -223,12 +293,15 @@ def test_render_timeline_contains_turn_epoch_markers_zoom_patch_and_jit() -> Non
     assert timeline.isascii()
     assert "T1" in timeline
     assert "Epoch 2" in timeline
+    assert "tool read_zoom" in timeline
+    assert "ok read_zoom" in timeline
     assert "zoom src/app.py L1" in timeline
     assert "[REF:src/app.py:1-5]" in timeline
     assert "[SEC_1]" in timeline
     assert "receipt RCPT-01" in timeline
     assert "patch src/app.py::add (+1 -1)" in timeline
-    assert "jit aktif 1 / tersedia 3: python-safe-edit" in timeline
+    assert "jit aktif 1/tersedia 3" in timeline
+    assert "python-safe-edit" not in timeline
     # Turn header precedes the markers belonging to that turn.
     assert timeline.index("T1") < timeline.index("[REF:src/app.py:1-5]")
 
@@ -243,6 +316,24 @@ def test_render_timeline_contains_turn_epoch_markers_zoom_patch_and_jit() -> Non
         )
     clipped = str(render.render_timeline(state))
     assert "entri lama tidak ditampilkan" in clipped
+
+
+def test_render_timeline_turn_detail_fits_single_rail_line() -> None:
+    vault = make_vault()
+    state = CockpitState()
+    reduce_event(
+        state,
+        ev.UserMessageEvent(
+            text=vault.scrub(
+                "Audit mod.py lalu perbaiki fungsi add; token uji rahasia: [SEC_01]"
+            ),
+            lane=vault.scrub("executor"),
+        ),
+    )
+    state.turn_status[1] = True
+    lines = str(render.render_timeline(state)).splitlines()
+    assert lines[1].startswith("T1 [ok]")
+    assert len(lines[1]) <= 28
 
 
 def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:

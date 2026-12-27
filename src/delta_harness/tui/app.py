@@ -752,6 +752,9 @@ if _TEXTUAL_AVAILABLE:
             background: #0f1b2d;
             color: #e2e8f0;
         }
+        Screen.roomy #rail-pane {
+            width: 32;
+        }
         Screen.compact #rail-pane {
             display: none;
         }
@@ -772,6 +775,18 @@ if _TEXTUAL_AVAILABLE:
         }
         Screen.minimal #inspector-pane {
             display: none;
+        }
+        Screen.compact #top-bar {
+            height: 2;
+        }
+        Screen.minimal #top-bar {
+            height: 2;
+        }
+        Screen.compact #status-bar {
+            height: 3;
+        }
+        Screen.minimal #status-bar {
+            height: 3;
         }
         #workspace.inspector-hidden #inspector-pane {
             display: none;
@@ -834,6 +849,7 @@ if _TEXTUAL_AVAILABLE:
             self.last_error: str | None = None
 
             self.layout_tier = "wide"
+            self._layout_width = 120
             self._tier: str | None = None
             self._inspector_tab = "Kapsul"
             self._inspector_wide_open = True
@@ -978,19 +994,27 @@ if _TEXTUAL_AVAILABLE:
             else:
                 tier = "minimal"
             previous = self._tier
-            if previous is not None and tier != previous:
+            changed = previous is not None and tier != previous
+            if changed:
                 self._inspector_overlay_open = False
                 if tier == "wide":
                     self._inspector_wide_open = True
             self._tier = tier
             self.layout_tier = tier
+            self._layout_width = int(width)
             try:
                 screen = self.screen
                 screen.set_class(tier == "compact", "compact")
                 screen.set_class(tier == "minimal", "minimal")
+                screen.set_class(tier == "wide" and width >= 130, "roomy")
             except Exception:
                 pass
             self._refresh_layout_classes()
+            if changed and self._widget_ready:
+                try:
+                    self._render_state_widgets()
+                except NoMatches:
+                    pass
 
         def _refresh_layout_classes(self) -> None:
             try:
@@ -1312,7 +1336,10 @@ if _TEXTUAL_AVAILABLE:
             elapsed = self._elapsed_seconds()
             self.query_one("#status-bar", Static).update(
                 render.render_status_bar(
-                    state, spinner=spinner, elapsed_seconds=elapsed
+                    state,
+                    spinner=spinner,
+                    elapsed_seconds=elapsed,
+                    width=self._current_width(),
                 )
             )
             self.query_one("#rail-strip", Static).update(
@@ -1524,12 +1551,17 @@ if _TEXTUAL_AVAILABLE:
             except NoMatches:
                 pass
 
+        def _current_width(self) -> int:
+            width = int(self._layout_width or 0)
+            return width if width > 0 else 120
+
         def _render_state_widgets(self) -> None:
             state = self.state
             spinner = self._spinner_frame()
             elapsed = self._elapsed_seconds()
+            width = self._current_width()
             self.query_one("#top-bar", Static).update(
-                render.render_top_bar(state)
+                render.render_top_bar(state, width=width)
             )
             self.query_one("#rail-pane", Static).update(
                 render.render_timeline(state)
@@ -1544,14 +1576,19 @@ if _TEXTUAL_AVAILABLE:
             )
             self.query_one("#status-bar", Static).update(
                 render.render_status_bar(
-                    state, spinner=spinner, elapsed_seconds=elapsed
+                    state,
+                    spinner=spinner,
+                    elapsed_seconds=elapsed,
+                    width=width,
                 )
             )
             self._update_palette_widget()
 
         # --- text builders (pure, testable) ------------------------------
         def _top_bar_text(self) -> str:
-            return str(render.render_top_bar(self.state))
+            return str(
+                render.render_top_bar(self.state, width=self._current_width())
+            )
 
         def _rail_text(self) -> str:
             return str(render.render_timeline(self.state))
@@ -1574,6 +1611,7 @@ if _TEXTUAL_AVAILABLE:
                     self.state,
                     spinner=self._spinner_frame(),
                     elapsed_seconds=self._elapsed_seconds(),
+                    width=self._current_width(),
                 )
             )
 
