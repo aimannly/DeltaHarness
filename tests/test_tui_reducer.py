@@ -652,15 +652,18 @@ def test_reducer_snapshot_layer_tokens_and_gateway_endpoint() -> None:
             frozen_tokens=200,
             window_tokens=300,
             pinned_hash_full=vault.scrub("hash-full-12345678"),
+            tool_schema_tokens=50,
+            tool_schema_count=4,
         ),
     )
     assert state.pinned_tokens == 100
     assert state.frozen_tokens == 200
     assert state.window_tokens == 300
     assert state.pinned_hash_full == "hash-full-12345678"
+    assert state.tool_schema_tokens == 50
     kapsul = str(render.render_inspector(state, "Kapsul"))
     assert "hash hash-ful" in kapsul
-    assert "sys + tool schema  100 tok" in kapsul
+    assert "sys + tool schema dikirim (4 schema)  150 tok" in kapsul
     assert "repo L0 + ledger  200 tok" in kapsul
     assert "turn delta + rcpt  300 tok" in kapsul
     assert "Total: 600 / 120k (0%)" in kapsul

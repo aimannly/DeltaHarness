@@ -24,6 +24,7 @@ __all__ = [
     "collect_inspector_snapshot",
     "extract_receipt_markers",
     "make_epoch_flush_event",
+    "make_plan_event",
     "make_receipt_events",
     "make_report_event",
     "make_router_attempt_event",
@@ -338,6 +339,38 @@ def make_turn_result_event(
     )
 
 
+def make_plan_event(
+    vault: LocalTokenVault,
+    plan: Mapping[str, Any],
+    *,
+    require_plan_approval: bool = True,
+) -> ev.PlanEvent:
+    status = str(plan.get("status") or "draft")
+    raw_targets = plan.get("target_files") or ()
+    if not isinstance(raw_targets, (list, tuple)):
+        raw_targets = ()
+    try:
+        version = int(plan.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    try:
+        token_estimate = int(plan.get("token_estimate") or 0)
+    except (TypeError, ValueError):
+        token_estimate = 0
+    return ev.PlanEvent(
+        plan_id=_scrub(vault, plan.get("plan_id") or "PLAN-00"),
+        version=version,
+        status=_scrub(vault, status),
+        plan_markdown=_scrub(vault, plan.get("plan_markdown") or ""),
+        target_files=tuple(
+            _scrub(vault, str(item)) for item in raw_targets if str(item).strip()
+        ),
+        token_estimate=token_estimate,
+        awaiting_approval=status == "draft" and bool(require_plan_approval),
+        require_plan_approval=bool(require_plan_approval),
+    )
+
+
 def make_report_event(
     vault: LocalTokenVault,
     *,
@@ -471,6 +504,20 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
     except Exception as exc:
         usage_text = _scrub(vault, f"Usage error: {exc}")
 
+    tool_schema_tokens: int | None = None
+    tool_schema_count: int | None = None
+    try:
+        schemas = list(getattr(session, "tool_schemas", ()) or ())
+        tool_schema_count = len(schemas)
+        tool_schema_tokens = (
+            0
+            if not schemas
+            else max(1, (len(json.dumps(schemas)) + 3) // 4)
+        )
+    except Exception:
+        tool_schema_tokens = None
+        tool_schema_count = None
+
     return ev.InspectionSnapshotEvent(
         capsule_pinned=_scrub(vault, pinned),
         capsule_frozen=_scrub(vault, frozen),
@@ -492,4 +539,6 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
         pinned_hash_full=_scrub(vault, pinned_hash_full)
         if pinned_hash_full
         else None,
+        tool_schema_tokens=tool_schema_tokens,
+        tool_schema_count=tool_schema_count,
     )

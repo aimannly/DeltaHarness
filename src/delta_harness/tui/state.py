@@ -210,6 +210,16 @@ class CockpitState:
     window_tokens: int | None = None
     pinned_hash_full: str = ""
     gateway_endpoint: str = ""
+    tool_schema_tokens: int | None = None
+    tool_schema_count: int | None = None
+    plan_id: str = ""
+    plan_version: int = 0
+    plan_status: str = ""
+    plan_markdown: str = ""
+    plan_target_files: list[str] = field(default_factory=list)
+    plan_token_estimate: int = 0
+    plan_awaiting_approval: bool = False
+    plan_require_plan_approval: bool = True
 
     _seen_markers: set[str] = field(default_factory=set, repr=False)
     _tool_calls: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
@@ -657,6 +667,45 @@ class CockpitState:
             self.task_id = _optional_text(event.task_id, field_name="task_id")
             return self
 
+        if isinstance(event, ev.PlanEvent):
+            plan_id = _text(event.plan_id, field_name="plan_id")
+            status = _text(event.status, field_name="status")
+            markdown = _text(event.plan_markdown, field_name="plan_markdown")
+            targets = [
+                _text(item, field_name="target_files")
+                for item in event.target_files
+            ]
+            version = int(event.version)
+            is_new = (
+                plan_id != self.plan_id
+                or version != self.plan_version
+                or status == "draft"
+            )
+            self.plan_id = plan_id
+            self.plan_version = version
+            self.plan_status = status
+            self.plan_markdown = markdown
+            self.plan_target_files = targets
+            self.plan_token_estimate = int(event.token_estimate)
+            self.plan_awaiting_approval = bool(event.awaiting_approval)
+            self.plan_require_plan_approval = bool(event.require_plan_approval)
+            if is_new:
+                self._add_transcript(
+                    "plan",
+                    markdown or f"{plan_id} v{version} {status}",
+                    title=f"{plan_id} v{version} {status}",
+                )
+                self._add_rail(
+                    "plan",
+                    plan_id,
+                    f"v{version} {status}",
+                    ok=status == "draft",
+                )
+            self._add_markers(markdown)
+            for target in targets:
+                self._add_markers(target)
+            return self
+
         if isinstance(event, ev.ReportEvent):
             title = _text(event.title, field_name="title")
             text = _text(event.text, field_name="text")
@@ -703,6 +752,8 @@ class CockpitState:
             self.pinned_tokens = event.pinned_tokens
             self.frozen_tokens = event.frozen_tokens
             self.window_tokens = event.window_tokens
+            self.tool_schema_tokens = event.tool_schema_tokens
+            self.tool_schema_count = event.tool_schema_count
             hash_full = getattr(event, "pinned_hash_full", None)
             if hash_full is not None:
                 self.pinned_hash_full = _text(

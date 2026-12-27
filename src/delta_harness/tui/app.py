@@ -10,6 +10,7 @@ stage.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import queue
 import re
 import threading
@@ -26,6 +27,12 @@ from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
 from delta_harness.tui import palette as palette_mod
 from delta_harness.tui import render
+from delta_harness.tui.confirmation import (
+    CONFIRM_KIND_PROTECTED_PATH,
+    CONFIRM_KIND_SHELL,
+    ConfirmationRequest,
+    parse_confirmation_request,
+)
 from delta_harness.tui.palette import (
     COMMANDS,
     PaletteCommand,
@@ -63,20 +70,24 @@ try:  # Textual is an optional dependency.
     from textual import events as textual_events
     from textual.app import App, ComposeResult
     from textual.binding import Binding
-    from textual.containers import Container, Horizontal
+    from textual.containers import Container, Horizontal, VerticalScroll
     from textual.css.query import NoMatches
-    from textual.widgets import RichLog, Static, TextArea
+    from textual.screen import ModalScreen
+    from textual.widgets import Button, RichLog, Static, TextArea
 
     _TEXTUAL_AVAILABLE = True
 except Exception:  # pragma: no cover - exercised only without the extra
     App = object  # type: ignore[assignment,misc]
     ComposeResult = Any  # type: ignore[misc,assignment]
     Binding = Any  # type: ignore[assignment,misc]
+    Button = object  # type: ignore[assignment,misc]
     Container = object  # type: ignore[assignment,misc]
     Horizontal = object  # type: ignore[assignment,misc]
+    ModalScreen = object  # type: ignore[assignment,misc]
     RichLog = object  # type: ignore[assignment,misc]
     Static = object  # type: ignore[assignment,misc]
     TextArea = object  # type: ignore[assignment,misc]
+    VerticalScroll = object  # type: ignore[assignment,misc]
     textual_events = Any  # type: ignore[assignment,misc]
     NoMatches = LookupError  # type: ignore[assignment,misc]
     _TEXTUAL_AVAILABLE = False
@@ -131,6 +142,14 @@ def _deny_confirm(_prompt: str) -> bool:
     return False
 
 
+@dataclasses.dataclass
+class _PendingConfirmation:
+    request: ConfirmationRequest
+    event: threading.Event = dataclasses.field(default_factory=threading.Event)
+    decision: bool = False
+    answered: bool = False
+
+
 class _SessionWorker:
     """Own one HarnessSession on a dedicated thread for its whole lifetime."""
 
@@ -145,6 +164,8 @@ class _SessionWorker:
         adapter: tui_adapter.EventAdapter,
         ledger_path: Path | None = None,
         usage_db_path: Path | None = None,
+        confirm_handler: Callable[[str], bool] | None = None,
+        confirm_cancel: Callable[[], None] | None = None,
     ) -> None:
         self.config_path = Path(config_path).resolve()
         self.workspace = workspace
@@ -154,6 +175,8 @@ class _SessionWorker:
         self.adapter = adapter
         self.ledger_path = ledger_path
         self.usage_db_path = usage_db_path
+        self._confirm_handler = confirm_handler
+        self._confirm_cancel = confirm_cancel
 
         self._requests: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         self._ready = threading.Event()
@@ -175,6 +198,15 @@ class _SessionWorker:
     def startup_error(self) -> str | None:
         return self._startup_error
 
+    def _confirm(self, prompt: str) -> bool:
+        handler = self._confirm_handler
+        if handler is None or self._closing:
+            return False
+        try:
+            return bool(handler(prompt))
+        except Exception:
+            return False
+
     def _run(self) -> None:
         from delta_harness.cli import HarnessSession
 
@@ -187,8 +219,8 @@ class _SessionWorker:
                 model_override=self.model_override,
                 client=self.client,
                 console=_safe_console(),
-                confirm_fn=_deny_confirm,
-                interactive=False,
+                confirm_fn=self._confirm,
+                interactive=True,
                 session_id=self.session_id,
                 ledger_path=self.ledger_path,
                 usage_db_path=self.usage_db_path,
@@ -229,9 +261,18 @@ class _SessionWorker:
                 except queue.Empty:
                     break
                 if kind == "call":
-                    fn, result = payload
+                    if len(payload) == 3:
+                        fn, result, use_thread = payload
+                    else:
+                        fn, result = payload
+                        use_thread = False
                     try:
-                        result.put((True, fn()))
+                        value = (
+                            await asyncio.to_thread(fn)
+                            if use_thread
+                            else fn()
+                        )
+                        result.put((True, value))
                     except BaseException as exc:
                         result.put((False, exc))
                 elif kind == "prompt":
@@ -378,6 +419,12 @@ class _SessionWorker:
 
     def cancel_current_turn(self) -> None:
         """Cancel the active prompt/command task without closing the session."""
+        cancel = getattr(self, "_confirm_cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
         loop = self._loop
         if loop is None:
             return
@@ -387,16 +434,25 @@ class _SessionWorker:
             pass
 
     # --- called from UI thread; all session access stays on worker ---------
-    def _call(self, fn: Callable[[], Any]) -> Any:
+    def _call(
+        self,
+        fn: Callable[[], Any],
+        *,
+        timeout: float = 30.0,
+        use_thread: bool = False,
+    ) -> Any:
         if self._startup_error is not None or not self._thread.is_alive():
             raise RuntimeError(
                 self._startup_error or "session worker is not running"
             )
         result: queue.SimpleQueue[tuple[bool, Any]] = queue.SimpleQueue()
-        self._requests.put(("call", (fn, result)))
+        payload: tuple[Any, ...] = (
+            (fn, result, True) if use_thread else (fn, result)
+        )
+        self._requests.put(("call", payload))
         self._wake()
         try:
-            ok, value = result.get(timeout=30.0)
+            ok, value = result.get(timeout=timeout)
         except queue.Empty as exc:
             raise RuntimeError("session worker did not answer in time") from exc
         if ok:
@@ -416,7 +472,9 @@ class _SessionWorker:
         self._wake()
 
     def snapshot(self) -> ev.InspectionSnapshotEvent:
-        return self._call(lambda: tui_adapter.collect_inspector_snapshot(self.session))
+        return self._call(
+            lambda: tui_adapter.collect_inspector_snapshot(self.session)
+        )
 
     def context_report(self) -> tuple[bool, str]:
         def run() -> tuple[bool, str]:
@@ -565,6 +623,19 @@ class _SessionWorker:
 
     def close(self) -> None:
         self._closing = True
+        cancel = self._confirm_cancel
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+        handler = self._confirm_handler
+        cancel_handler = getattr(handler, "cancel_all", None)
+        if callable(cancel_handler):
+            try:
+                cancel_handler()
+            except Exception:
+                pass
         self._request_stop()
         if (
             self._thread.is_alive()
@@ -645,8 +716,190 @@ if _TEXTUAL_AVAILABLE:
                 app.handle_inspector_click(offset.y, offset.x)
             event.stop()
 
+    class ConfirmationModal(ModalScreen[bool]):
+        """Default-deny confirmation modal for shell/protected-path tools."""
+
+        BINDINGS = [
+            Binding("escape", "deny", "Tolak", priority=True),
+            Binding("enter", "submit_enter", "Tolak", show=False, priority=True),
+        ]
+
+        def __init__(
+            self,
+            request: ConfirmationRequest,
+            *,
+            header: Text | None = None,
+            detail: Text | None = None,
+            meta: Text | None = None,
+        ) -> None:
+            super().__init__()
+            self.request = request
+            self._header = header
+            self._detail = detail
+            self._meta = meta
+            self._decided = False
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            header = (
+                self._header
+                if self._header is not None
+                else render.render_confirmation_header(self.request)
+            )
+            detail = (
+                self._detail
+                if self._detail is not None
+                else render.render_confirmation_detail(self.request)
+            )
+            meta = (
+                self._meta
+                if self._meta is not None
+                else render.render_confirmation_meta(self.request)
+            )
+            with Container(id="confirm-modal"):
+                yield Static(header, id="confirm-header", markup=False)
+                with VerticalScroll(id="confirm-scroll"):
+                    yield Static(detail, id="confirm-detail", markup=False)
+                yield Static(meta, id="confirm-meta", markup=False)
+                with Horizontal(id="confirm-actions"):
+                    yield Button(
+                        "Tolak (Esc)",
+                        id="confirm-deny",
+                        variant="error",
+                    )
+                    yield Button(
+                        "Izinkan sekali",
+                        id="confirm-allow",
+                        variant="default",
+                    )
+
+        def on_mount(self) -> None:
+            # Default TOLAK: focus the deny button before any key arrives.
+            try:
+                self.set_focus(self.query_one("#confirm-deny", Button))
+            except Exception:
+                pass
+            try:
+                app = self.app
+                if hasattr(app, "_on_modal_mounted"):
+                    app._on_modal_mounted(self)
+            except Exception:
+                pass
+
+        def _decide(self, approved: bool) -> None:
+            if self._decided:
+                return
+            try:
+                app = self.app
+                if hasattr(app, "handle_modal_decision"):
+                    app.handle_modal_decision(
+                        self.request.request_id, bool(approved)
+                    )
+                    return
+            except Exception:
+                pass
+            if self._decided:
+                return
+            self._decided = True
+            try:
+                self.dismiss(bool(approved))
+            except Exception:
+                pass
+
+        def action_deny(self) -> None:
+            self._decide(False)
+
+        def action_submit_enter(self) -> None:
+            # Spontaneous Enter lands on the default Tolak button; approval
+            # requires deliberately moving focus to "Izinkan sekali" (or a
+            # direct click) and the app-side ready check.
+            allow_focused = False
+            try:
+                allow_focused = (
+                    self.focused is self.query_one("#confirm-allow", Button)
+                )
+            except Exception:
+                allow_focused = False
+            self._decide(allow_focused)
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            self._decide(button_id == "confirm-allow")
+
+    class PlanCard(Container):
+        """Inline plan action bar with default-disabled buttons when stale."""
+
+        def __init__(
+            self,
+            *,
+            plan_id: str,
+            version: int,
+            status: str,
+            enabled: bool = True,
+        ) -> None:
+            super().__init__(id="plan-card")
+            self.plan_id = plan_id
+            self.version = int(version)
+            self.status = status
+            self.enabled = bool(enabled)
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(
+                render.render_plan_action_status(
+                    self.plan_id,
+                    self.version,
+                    self.status,
+                    enabled=self.enabled,
+                ),
+                id="plan-status",
+                markup=False,
+            )
+            with Horizontal(id="plan-buttons"):
+                yield Button(
+                    "Approve (/build)",
+                    id="plan-approve",
+                    variant="primary",
+                    disabled=not self.enabled,
+                )
+                yield Button(
+                    "Revisi (/revise)",
+                    id="plan-revise",
+                    variant="default",
+                    disabled=not self.enabled,
+                )
+                yield Button(
+                    "Batal (/cancel)",
+                    id="plan-cancel",
+                    variant="error",
+                    disabled=not self.enabled,
+                )
+
+        def set_plan_state(
+            self,
+            *,
+            plan_id: str,
+            version: int,
+            status: str,
+            enabled: bool,
+        ) -> None:
+            self.plan_id = plan_id
+            self.version = int(version)
+            self.status = status
+            self.enabled = bool(enabled)
+            try:
+                self.query_one("#plan-status", Static).update(
+                    render.render_plan_action_status(
+                        plan_id, version, status, enabled=enabled
+                    )
+                )
+                self.query_one("#plan-approve", Button).disabled = not enabled
+                self.query_one("#plan-revise", Button).disabled = not enabled
+                self.query_one("#plan-cancel", Button).disabled = not enabled
+            except Exception:
+                pass
+
     class CockpitApp(App[None]):
-        """Delta Cockpit TUI (Tahap A)."""
+        """Delta Cockpit TUI (Tahap B)."""
 
         MAX_STREAM_BUFFER_CHARS = 20_000
         MAX_EVENTS_PER_PUMP = 200
@@ -835,6 +1088,82 @@ if _TEXTUAL_AVAILABLE:
             width: 100%;
             border-left: none;
         }
+        #plan-card-slot {
+            display: none;
+            height: auto;
+            padding: 0 2;
+            background: #0d1117;
+        }
+        #plan-card-slot.has-plan {
+            display: block;
+        }
+        #plan-card {
+            height: auto;
+            width: 100%;
+            layout: vertical;
+            background: #0d1117;
+        }
+        #plan-status {
+            height: 1;
+            background: #0d1117;
+            color: #e6edf3;
+        }
+        #plan-buttons {
+            height: auto;
+            layout: horizontal;
+            background: #0d1117;
+        }
+        #plan-buttons Button {
+            height: 3;
+            min-width: 0;
+            width: auto;
+            margin: 0 1 0 0;
+        }
+        ConfirmationModal {
+            align: center middle;
+        }
+        #confirm-modal {
+            width: 88;
+            max-width: 92%;
+            height: auto;
+            max-height: 90%;
+            background: #161b22;
+            border: solid #f87171;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #confirm-header {
+            height: auto;
+            width: 100%;
+        }
+        #confirm-scroll {
+            height: auto;
+            max-height: 10;
+            border: solid #2a3240;
+            background: #0d1117;
+            padding: 0 1;
+            margin: 1 0;
+            overflow-y: auto;
+            scrollbar-size-vertical: 1;
+        }
+        #confirm-detail {
+            height: auto;
+            width: 100%;
+        }
+        #confirm-meta {
+            height: auto;
+            width: 100%;
+            margin-bottom: 1;
+        }
+        #confirm-actions {
+            height: auto;
+            width: 100%;
+            layout: horizontal;
+            align-horizontal: right;
+        }
+        #confirm-actions Button {
+            margin-left: 1;
+        }
         """
 
         BINDINGS = [
@@ -885,6 +1214,16 @@ if _TEXTUAL_AVAILABLE:
             self._widget_ready = False
             self.last_error: str | None = None
 
+            self._confirm_lock = threading.Lock()
+            self._confirm_seq = 0
+            self._pending_confirmations: dict[int, _PendingConfirmation] = {}
+            self._active_modal: Any | None = None
+            self._modal_ready_seq = 0
+            self._modal_modal_ready = False
+            self._modal_pending_request: ConfirmationRequest | None = None
+            self._modal_dismiss_guard = False
+            self._ui_shutdown = False
+
             self.layout_tier = "wide"
             self._layout_width = 120
             self._tier: str | None = None
@@ -898,6 +1237,8 @@ if _TEXTUAL_AVAILABLE:
             self._shown_receipts: set[str] = set()
             self._spinner_index = 0
             self._busy_started_at: float | None = None
+            self._shown_plan_signature: tuple[str, int, str] | None = None
+            self._plan_action_mode = False
 
             self.palette_visible = False
             self.palette_items: list[PaletteCommand] = []
@@ -922,6 +1263,7 @@ if _TEXTUAL_AVAILABLE:
                         highlight=False,
                     )
                     yield Static("", id="stream-live", markup=False)
+                    yield Container(id="plan-card-slot")
                     yield Static("", id="transcript-footer", markup=False)
                 yield InspectorPane("", id="inspector-pane", markup=False)
             yield Static("", id="rail-strip", markup=False)
@@ -961,6 +1303,8 @@ if _TEXTUAL_AVAILABLE:
                 adapter=self.adapter,
                 ledger_path=self._ledger_path,
                 usage_db_path=self._usage_db_path,
+                confirm_handler=self._request_confirmation,
+                confirm_cancel=self._cancel_all_confirmations,
             )
             self.worker = worker
             worker.start()
@@ -994,12 +1338,16 @@ if _TEXTUAL_AVAILABLE:
             self.adapter(snapshot)
 
         def _shutdown_worker(self) -> None:
+            self._ui_shutdown = True
+            self._cancel_all_confirmations()
+            self._dismiss_modal_quietly()
             worker = self.worker
             if worker is not None:
                 worker.close()
 
         def on_unmount(self) -> None:
             self._unmounting = True
+            self._ui_shutdown = True
             self._widget_ready = False
             for timer in (self._pump_timer, self._tick_timer):
                 if timer is not None:
@@ -1009,11 +1357,42 @@ if _TEXTUAL_AVAILABLE:
                         pass
             self._pump_timer = None
             self._tick_timer = None
+            self._cancel_all_confirmations()
             # Consume queued events into state only; widgets are already gone.
             for event in self.adapter.drain():
                 reduce_event(self.state, event)
                 self._processed_events.append(event)
             self._shutdown_worker()
+
+        def on_exception(self, event: Any) -> None:
+            self.last_error = _scrub(
+                self._state_vault, f"UI error: {getattr(event, 'error', event)}"
+            ).text
+            self._ui_shutdown = True
+            self._fail_closed_confirmations()
+
+        def _handle_exception(self, error: Exception) -> None:
+            # Any unhandled UI failure must never leave a worker stuck inside
+            # a confirmation prompt: fail closed (deny) before Textual exits.
+            try:
+                self.last_error = _scrub(
+                    self._state_vault, f"UI error: {error}"
+                ).text
+                self._ui_shutdown = True
+                self._cancel_all_confirmations()
+                self._dismiss_modal_quietly()
+                self._shutdown_worker()
+            except Exception:
+                pass
+            try:
+                super()._handle_exception(error)
+            except Exception:
+                # Preserve fail-closed behavior even if the base handler fails.
+                self.exit(1)
+
+        def _fail_closed_confirmations(self) -> None:
+            self._cancel_all_confirmations()
+            self._dismiss_modal_quietly()
 
         async def action_quit(self) -> None:
             self._shutdown_worker()
@@ -1070,6 +1449,313 @@ if _TEXTUAL_AVAILABLE:
             workspace.set_class(
                 (not wide) and self._inspector_overlay_open, "inspector-overlay"
             )
+
+        # --- confirmation modal bridge (worker thread <-> UI) ------------
+        def _request_confirmation(self, prompt: str) -> bool:
+            """Blocking confirm_fn: runs on a worker thread, default-deny."""
+            if self._ui_shutdown or self._unmounting:
+                return False
+            cwd = ""
+            worker = self.worker
+            session = getattr(worker, "session", None)
+            workspace = getattr(session, "workspace", None)
+            if workspace is not None:
+                try:
+                    cwd = str(Path(workspace))
+                except Exception:
+                    cwd = str(workspace)
+            elif self._workspace is not None:
+                cwd = str(self._workspace)
+            try:
+                vault = getattr(session, "vault", None) or self._state_vault
+                safe_prompt = vault.scrub(str(prompt)).text
+                cwd = vault.scrub(cwd).text
+            except Exception:
+                safe_prompt = self._state_vault.scrub(str(prompt)).text
+                cwd = self._state_vault.scrub(cwd).text
+            with self._confirm_lock:
+                self._confirm_seq += 1
+                request_id = self._confirm_seq
+                parsed = parse_confirmation_request(
+                    safe_prompt, cwd=cwd, request_id=request_id
+                )
+                pending = _PendingConfirmation(request=parsed)
+                self._pending_confirmations[request_id] = pending
+            if self._ui_shutdown:
+                self._resolve_confirmation(request_id, False)
+                return False
+            while True:
+                if pending.event.wait(timeout=0.05):
+                    break
+                if self._ui_shutdown or self._unmounting:
+                    self._resolve_confirmation(request_id, False)
+                    return False
+            with self._confirm_lock:
+                self._pending_confirmations.pop(request_id, None)
+                decision = bool(pending.decision) if pending.answered else False
+            return decision
+
+        def _resolve_confirmation(self, request_id: int, approved: bool) -> bool:
+            with self._confirm_lock:
+                pending = self._pending_confirmations.pop(int(request_id), None)
+                if pending is None or pending.answered:
+                    return False
+                pending.decision = bool(approved)
+                pending.answered = True
+            pending.event.set()
+            return True
+
+        def _cancel_all_confirmations(self) -> None:
+            with self._confirm_lock:
+                pending_items = list(self._pending_confirmations.values())
+                self._pending_confirmations.clear()
+                for pending in pending_items:
+                    if not pending.answered:
+                        pending.decision = False
+                        pending.answered = True
+            for pending in pending_items:
+                pending.event.set()
+
+        def _dismiss_modal_quietly(self) -> None:
+            modal = self._active_modal
+            self._active_modal = None
+            self._modal_pending_request = None
+            self._modal_ready_seq = 0
+            if modal is not None:
+                try:
+                    if modal.is_attached:
+                        modal.dismiss(False)
+                except Exception:
+                    pass
+
+        def _show_next_confirmation(self) -> None:
+            if self._ui_shutdown or self._unmounting or not self._widget_ready:
+                return
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            with self._confirm_lock:
+                items = [
+                    pending
+                    for _request_id, pending in sorted(
+                        self._pending_confirmations.items()
+                    )
+                    if not pending.answered
+                ]
+            if not items:
+                return
+            pending = items[0]
+            self._modal_pending_request = pending.request
+            try:
+                header = render.render_confirmation_header(pending.request)
+                detail = render.render_confirmation_detail(pending.request)
+                meta = render.render_confirmation_meta(pending.request)
+                modal = ConfirmationModal(
+                    pending.request,
+                    header=header,
+                    detail=detail,
+                    meta=meta,
+                )
+                self._active_modal = modal
+                self.push_screen(modal, callback=self._on_confirmation_dismissed)
+            except Exception:
+                self._active_modal = None
+                self._modal_pending_request = None
+                self._resolve_confirmation(pending.request.request_id, False)
+                self.last_error = _scrub(
+                    self._state_vault, "UI error: gagal menampilkan modal konfirmasi"
+                ).text
+                self._fail_closed_confirmations()
+
+        def _on_modal_mounted(self, modal: Any) -> None:
+            if modal is not self._active_modal:
+                return
+            request = self._modal_pending_request
+            if request is None:
+                return
+            self._modal_ready_seq = request.request_id
+            self._modal_modal_ready = True
+            # Keep focus on deny; a stray Enter right after mount must deny.
+            try:
+                modal.set_focus(modal.query_one("#confirm-deny", Button))
+            except Exception:
+                pass
+
+        def _on_confirmation_dismissed(self, result: Any) -> None:
+            modal = self._active_modal
+            request = self._modal_pending_request
+            self._active_modal = None
+            self._modal_pending_request = None
+            self._modal_ready_seq = 0
+            self._modal_modal_ready = False
+            approved = result is True
+            if modal is not None and not bool(getattr(modal, "_decided", False)):
+                approved = False
+            if request is not None:
+                self._resolve_confirmation(request.request_id, approved)
+            self._focus_composer()
+            self._show_next_confirmation()
+
+        def handle_modal_decision(self, request_id: int, approved: bool) -> None:
+            """Called by a modal button; stale/not-ready modals always deny."""
+            request = self._modal_pending_request
+            modal = self._active_modal
+            if request is None or modal is None:
+                return
+            if request.request_id != int(request_id):
+                return
+            if not self._modal_modal_ready:
+                approved = False
+            elif approved and self._modal_ready_seq != request.request_id:
+                approved = False
+            decided = bool(getattr(modal, "_decided", False))
+            if decided:
+                return
+            try:
+                modal._decided = True
+            except Exception:
+                pass
+            try:
+                if getattr(modal, "is_attached", False):
+                    modal.dismiss(bool(approved))
+                else:
+                    self._on_confirmation_dismissed(bool(approved))
+            except Exception:
+                self._on_confirmation_dismissed(False)
+
+        def handle_confirmation_key(self, key: str) -> bool:
+            """Modal key handling; Esc or Enter without a deliberate choice denies."""
+            modal = self._active_modal
+            request = self._modal_pending_request
+            if modal is None or request is None:
+                return False
+            normalized = str(key or "").lower()
+            if normalized in {"escape", "enter"}:
+                self.handle_modal_decision(request.request_id, False)
+                return True
+            if normalized in {"left", "right", "up", "down", "tab", "shift+tab"}:
+                try:
+                    if normalized in {"left", "up", "shift+tab"}:
+                        modal.focus_previous()
+                    else:
+                        modal.focus_next()
+                except Exception:
+                    pass
+                return True
+            return False
+
+        # --- plan card actions --------------------------------------------
+        def _plan_enabled(self) -> bool:
+            state = self.state
+            return bool(
+                state.plan_id
+                and str(state.plan_status or "").lower() == "draft"
+                and state.plan_awaiting_approval
+                and not self._plan_action_mode
+            )
+
+        def _render_plan_card(self) -> None:
+            try:
+                slot = self.query_one("#plan-card-slot")
+            except NoMatches:
+                return
+            state = self.state
+            if not state.plan_id:
+                slot.set_class(False, "has-plan")
+                return
+            signature = (
+                str(state.plan_id),
+                int(state.plan_version),
+                str(state.plan_status),
+            )
+            enabled = self._plan_enabled()
+            try:
+                existing = slot.query_one(PlanCard)
+            except NoMatches:
+                existing = None
+            if existing is None:
+                slot.remove_children()
+                slot.mount(
+                    PlanCard(
+                        plan_id=state.plan_id,
+                        version=state.plan_version,
+                        status=state.plan_status,
+                        enabled=enabled,
+                    )
+                )
+            else:
+                existing.set_plan_state(
+                    plan_id=state.plan_id,
+                    version=state.plan_version,
+                    status=state.plan_status,
+                    enabled=enabled,
+                )
+            slot.set_class(True, "has-plan")
+            self._shown_plan_signature = signature
+
+        def handle_plan_action(self, action: str) -> bool:
+            if not self._plan_enabled():
+                return False
+            normalized = str(action or "").strip().lower()
+            if normalized == "build":
+                self._plan_action_mode = True
+                self._render_plan_card()
+                worker = self.worker
+                if worker is not None:
+                    worker.command("/build")
+                self._focus_composer()
+                return True
+            if normalized == "cancel":
+                self._plan_action_mode = True
+                self._render_plan_card()
+                worker = self.worker
+                if worker is not None:
+                    worker.command("/cancel")
+                self._focus_composer()
+                return True
+            if normalized == "revise":
+                try:
+                    composer = self._composer_widget()
+                    existing = str(composer.text or "").strip()
+                    if existing and not existing.startswith("/"):
+                        composer.value = f"/revise {existing}"
+                    elif existing.lower().startswith("/revise"):
+                        composer.value = existing + (
+                            "" if existing.endswith(" ") else " "
+                        )
+                    else:
+                        composer.value = "/revise "
+                    composer.focus()
+                    try:
+                        composer.move_cursor(composer.document.end)
+                    except Exception:
+                        pass
+                except Exception:
+                    return False
+                return True
+            return False
+
+        def on_button_pressed(self, event: Any) -> None:
+            button_id = str(getattr(event.button, "id", "") or "")
+            if button_id in {"plan-approve", "plan-revise", "plan-cancel"}:
+                event.stop()
+                mapping = {
+                    "plan-approve": "build",
+                    "plan-revise": "revise",
+                    "plan-cancel": "cancel",
+                }
+                self.handle_plan_action(mapping[button_id])
+                return
+            if button_id in {"confirm-allow", "confirm-deny"}:
+                event.stop()
+                request = self._modal_pending_request
+                if request is None:
+                    return
+                approved = (
+                    button_id == "confirm-allow"
+                    and self._modal_modal_ready
+                    and self._modal_ready_seq == request.request_id
+                )
+                self.handle_modal_decision(request.request_id, approved)
 
         # --- inspector tabs ----------------------------------------------
         @property
@@ -1256,6 +1942,11 @@ if _TEXTUAL_AVAILABLE:
             return False
 
         def handle_composer_enter(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                request = self._modal_pending_request
+                if request is not None:
+                    self.handle_modal_decision(request.request_id, False)
+                return
             self._sync_palette()
             text = self._composer_text()
             if (
@@ -1286,6 +1977,13 @@ if _TEXTUAL_AVAILABLE:
             self._focus_composer()
 
         def action_dismiss_or_cancel(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                request = self._modal_pending_request
+                if request is not None:
+                    self.handle_modal_decision(request.request_id, False)
+                else:
+                    self._dismiss_modal_quietly()
+                return
             if self._close_palette():
                 return
             worker = self.worker
@@ -1328,20 +2026,32 @@ if _TEXTUAL_AVAILABLE:
             if self._unmounting:
                 return
             events = self.adapter.drain(self.MAX_EVENTS_PER_PUMP)
-            if not events:
-                return
-            for event in events:
-                reduce_event(self.state, event)
-                self._processed_events.append(event)
-            self._sync_busy_clock()
-            try:
+            if events:
                 for event in events:
-                    self._render_event(event)
-                self._render_state_widgets()
-            except NoMatches:
-                # The screen may finish unmounting between a timer tick and
-                # its callback during shutdown.
-                self._unmounting = True
+                    reduce_event(self.state, event)
+                    self._processed_events.append(event)
+                self._sync_busy_clock()
+                try:
+                    for event in events:
+                        self._render_event(event)
+                    self._render_state_widgets()
+                except NoMatches:
+                    # The screen may finish unmounting between a timer tick and
+                    # its callback during shutdown.
+                    self._unmounting = True
+                    self._fail_closed_confirmations()
+                    return
+                except Exception:
+                    self._fail_closed_confirmations()
+                    self._unmounting = True
+                    raise
+            try:
+                self._show_next_confirmation()
+            except Exception:
+                self.last_error = _scrub(
+                    self._state_vault, "UI error: gagal menampilkan modal konfirmasi"
+                ).text
+                self._fail_closed_confirmations()
 
         def _sync_busy_clock(self) -> None:
             if self.state.busy:
@@ -1430,7 +2140,9 @@ if _TEXTUAL_AVAILABLE:
                 )
             )
 
-        def _emit_new_vault_markers(self, text: str) -> None:
+        def _emit_new_vault_markers(
+            self, text: str, *, source: str = "generic"
+        ) -> None:
             if not text:
                 return
             new_markers: list[str] = []
@@ -1441,7 +2153,9 @@ if _TEXTUAL_AVAILABLE:
                 self._shown_vault_markers.add(marker)
                 new_markers.append(marker)
             if new_markers:
-                self._write_block(render.render_vault_card(new_markers))
+                self._write_block(
+                    render.render_vault_card(new_markers, source=source)
+                )
 
         def _stream_live_text(self) -> str:
             return self._stream_buffer
@@ -1481,7 +2195,7 @@ if _TEXTUAL_AVAILABLE:
             self._update_stream_live()
             if text:
                 self._write_assistant(text)
-                self._emit_new_vault_markers(text)
+                self._emit_new_vault_markers(text, source="assistant")
                 return True
             return False
 
@@ -1519,7 +2233,9 @@ if _TEXTUAL_AVAILABLE:
                         finished=False,
                     )
                 )
-                self._emit_new_vault_markers(event.arguments.text)
+                self._emit_new_vault_markers(
+                    event.arguments.text, source="tool_call"
+                )
             self._pending_tool_order.clear()
 
         def _render_receipt(
@@ -1538,7 +2254,7 @@ if _TEXTUAL_AVAILABLE:
             self._write_block(
                 render.render_receipt_card(rid, pointer, tool_name)
             )
-            self._emit_new_vault_markers(pointer)
+            self._emit_new_vault_markers(pointer, source="receipt")
             return True
 
         def _render_tool_result(self, event: ev.ToolResultEvent) -> None:
@@ -1547,12 +2263,14 @@ if _TEXTUAL_AVAILABLE:
             call = self._pop_tool_call(str(event.call_id.text))
             arguments = call.arguments.text if call is not None else ""
             if call is not None:
-                self._emit_new_vault_markers(arguments)
+                self._emit_new_vault_markers(
+                    arguments, source="tool_call"
+                )
             pointers = tui_adapter.extract_receipt_markers(text)
             if pointers:
                 for rid, pointer in pointers:
                     self._render_receipt(rid, pointer, tool_name)
-                self._emit_new_vault_markers(text)
+                self._emit_new_vault_markers(text, source="tool")
                 return
             error_code = ""
             if not event.ok:
@@ -1572,9 +2290,61 @@ if _TEXTUAL_AVAILABLE:
                 diff_card = render.render_diff_card(text)
                 if diff_card is not None:
                     self._write_block(diff_card)
-            self._emit_new_vault_markers(text)
+            self._emit_new_vault_markers(text, source="tool")
+
+        def _render_plan_event(self, event: ev.PlanEvent) -> None:
+            plan_id = event.plan_id.text
+            version = int(event.version)
+            status = event.status.text
+            markdown = event.plan_markdown.text
+            targets = [item.text for item in event.target_files]
+            self._plan_action_mode = False
+            # The Planner response is usually the plan markdown itself.  Drop
+            # the buffered live copy so the plan card is rendered exactly once.
+            if self._stream_buffer:
+                buffer = self._stream_buffer.strip()
+                md = markdown.strip()
+                if md and (buffer == md or md in buffer or buffer in md):
+                    self._stream_buffer = ""
+                    self._update_stream_live()
+                else:
+                    self._flush_stream_buffer()
+            previous = self._shown_plan_signature
+            new_signature = (plan_id, version, status)
+            if (
+                previous is not None
+                and previous[0] == plan_id
+                and previous[1] == version
+            ):
+                if previous[2] != status:
+                    self._write_block(
+                        render.render_warning_card(
+                            "plan",
+                            f"{plan_id} v{version} status: {status}",
+                        )
+                    )
+                self._shown_plan_signature = new_signature
+            else:
+                self._shown_plan_signature = new_signature
+                self._write_block(
+                    render.render_plan_card(
+                        plan_id,
+                        version,
+                        status,
+                        markdown,
+                        targets,
+                        require_plan_approval=event.require_plan_approval,
+                        token_estimate=event.token_estimate,
+                        awaiting_approval=event.awaiting_approval,
+                    )
+                )
+                self._emit_new_vault_markers(markdown, source="plan")
+            self._render_plan_card()
 
         def _render_event(self, event: ev.UIEvent) -> None:
+            if isinstance(event, ev.PlanEvent):
+                self._render_plan_event(event)
+                return
             if (
                 self._stream_buffer
                 and isinstance(
@@ -1596,7 +2366,7 @@ if _TEXTUAL_AVAILABLE:
                 self._flush_pending_tool_calls()
                 self._streamed_text = ""
                 self._write_block(render.render_user_card(event.text.text))
-                self._emit_new_vault_markers(event.text.text)
+                self._emit_new_vault_markers(event.text.text, source="user")
             elif isinstance(event, ev.StreamDeltaEvent):
                 self._append_stream_delta(event.text.text)
                 self._update_stream_live()
@@ -1623,7 +2393,7 @@ if _TEXTUAL_AVAILABLE:
                         event.source, event.text.text, level=event.level
                     )
                 )
-                self._emit_new_vault_markers(event.text.text)
+                self._emit_new_vault_markers(event.text.text, source="warning")
             elif isinstance(event, ev.RouterAttemptEvent):
                 self._write_block(
                     render.Block(
@@ -1636,7 +2406,7 @@ if _TEXTUAL_AVAILABLE:
                         gap_before=True,
                     )
                 )
-                self._emit_new_vault_markers(event.line.text)
+                self._emit_new_vault_markers(event.line.text, source="router")
             elif isinstance(event, ev.ReportEvent):
                 self._flush_stream_buffer()
                 if event.kind in {"context", "usage"}:
@@ -1647,7 +2417,9 @@ if _TEXTUAL_AVAILABLE:
                             kind=event.kind,
                         )
                     )
-                    self._emit_new_vault_markers(event.text.text)
+                    self._emit_new_vault_markers(
+                        event.text.text, source="report"
+                    )
             elif isinstance(event, ev.TurnResultEvent):
                 self._flush_pending_tool_calls()
                 text = event.text.text
@@ -1666,7 +2438,7 @@ if _TEXTUAL_AVAILABLE:
                                 source, text, level="error"
                             )
                         )
-                        self._emit_new_vault_markers(text)
+                        self._emit_new_vault_markers(text, source="warning")
                 elif event.streamed:
                     if self._stream_buffer:
                         self._flush_stream_buffer(text)
@@ -1685,7 +2457,7 @@ if _TEXTUAL_AVAILABLE:
                         self._flush_stream_buffer(text or None)
                     elif text and text != self._streamed_text:
                         self._write_assistant(text)
-                        self._emit_new_vault_markers(text)
+                        self._emit_new_vault_markers(text, source="assistant")
                     self._streamed_text = ""
             elif isinstance(event, ev.StartupErrorEvent):
                 self._write_block(
@@ -1749,6 +2521,7 @@ if _TEXTUAL_AVAILABLE:
                 )
             )
             self._update_palette_widget()
+            self._render_plan_card()
 
         # --- text builders (pure, testable) ------------------------------
         def _top_bar_text(self) -> str:

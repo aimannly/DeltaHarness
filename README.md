@@ -244,7 +244,7 @@ uv run delta-harness usage --days 1 --today 2026-12-24 --rate 16000
   `LocalTokenVault` sebagai kandidat redaksi dengan perlindungan write-back
   origin-aware; file hilang atau regex/TOML invalid diabaikan.
 
-## Delta Cockpit TUI (FR-32, Tahap A)
+## Delta Cockpit TUI (FR-32, Tahap A + B)
 
 Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif.
 `delta-harness tui` menjalankan shell Textual read-only di `src/delta_harness/tui/`:
@@ -293,20 +293,25 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   berikutnya tetap bisa dikirim.
 - **Keamanan**: semua teks dinamis di-escape (Textual `Text`, `markup=False`,
   ASCII-safe), streaming melewati scrub/drain yang mencegah secret terpotong
-  antar-chunk, dan konfirmasi shell/path terproteksi selalu **ditolak** di tahap
-  ini.
-- **Belum ada (Tahap B)**: modal konfirmasi/approve shell & path terproteksi
-  (default Tolak) dan kartu rencana (Approve `/build`, Revisi `/revise`, Batal
-  `/cancel`).
+  antar-chunk, dan teks prompt konfirmasi di-scrub sebelum masuk modal.
+- **Modal konfirmasi (Tahap B)**: shell memakai modal perintah penuh yang bisa
+  di-scroll, cwd, timeout, dan penanda "tanpa sandbox OS" (tanpa daftar path
+  tersentuh); penulisan path terproteksi memakai modal serupa. Fokus awal
+  selalu di **Tolak**; `Esc`, `/exit`, `Ctrl+C`, atau error UI = tolak; izin
+  hanya berlaku untuk satu panggilan tool. `confirm_fn` menunggu jawaban UI dari
+  worker thread tanpa deadlock dan selalu selesai sebagai tolak saat keluar.
+- **Kartu rencana (Tahap B)**: `PLAN-XX` menampilkan status/approval dan tombol
+  Approve (`/build`), Revisi (`/revise`, mengisi composer), serta Batal
+  (`/cancel`); tombol otomatis nonaktif saat status rencana berubah.
+- **Belum ada**: detail receipt interaktif, dan fitur di luar FR-32/v0.4.
 
 ## Belum diimplementasikan / batasan
 
 - **FR-25 — License Gate & BYOK Isolation**: berstatus **Ditunda** di PRD dan
   memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
 - Fitur `v0.5` (`/mode`, Workflow Runner) dan `v0.6` (multi-agent blackboard,
-  file mutex lock) belum ada; **Delta Cockpit TUI** baru Tahap A (lihat bagian
-  di atas), Tahap B (modal konfirmasi/approval dan kartu rencana) belum
-  diimplementasikan.
+  file mutex lock) belum ada; **Delta Cockpit TUI** sudah mencakup Tahap A + B
+  (lihat bagian di atas).
 - Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
   versi dependency belum diotomatiskan.
 - Gate benchmark live `v0.1`–`v0.4` belum tercatat lolos; benchmark mock selalu

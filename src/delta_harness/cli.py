@@ -1033,6 +1033,8 @@ class HarnessSession:
             self._pending_tier0_saved_tokens_est = 0
             self._pending_rehydration_count = 0
             self._emit_session_info_event()
+            if self._active_plan is not None:
+                self._emit_plan_event(self._active_plan)
         except BaseException:
             try:
                 self.conn.close()
@@ -1087,6 +1089,23 @@ class HarnessSession:
             self._emit_ui_event(
                 tui_adapter.make_warning_event(
                     self.vault, text, source=source, level=level
+                )
+            )
+        except Exception:
+            pass
+
+    def _emit_plan_event(self, plan: Mapping[str, Any] | None = None) -> None:
+        if getattr(self, "_event_hook", None) is None:
+            return
+        active = plan if plan is not None else self._active_plan
+        if not isinstance(active, Mapping):
+            return
+        try:
+            self._emit_ui_event(
+                tui_adapter.make_plan_event(
+                    self.vault,
+                    active,
+                    require_plan_approval=self._require_plan_approval(),
                 )
             )
         except Exception:
@@ -1695,6 +1714,7 @@ class HarnessSession:
                 kind="report",
             )
         )
+        self._emit_plan_event(plan)
 
     def _plan_target_excerpts(self, target_files: Sequence[str]) -> str:
         chunks: list[str] = []
@@ -1781,6 +1801,7 @@ class HarnessSession:
         )
         self.conn.commit()
         self._active_plan["status"] = status
+        self._emit_plan_event(self._active_plan)
 
     def _approve_active_plan(self) -> bool:
         if not self._active_plan:

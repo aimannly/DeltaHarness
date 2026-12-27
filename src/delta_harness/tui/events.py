@@ -17,6 +17,7 @@ __all__ = [
     "EpochFlushEvent",
     "FileLedgerRow",
     "InspectionSnapshotEvent",
+    "PlanEvent",
     "ReceiptEvent",
     "ReportEvent",
     "RouterAttemptEvent",
@@ -156,6 +157,18 @@ class BusyEvent:
 
 
 @dataclass(frozen=True)
+class PlanEvent:
+    plan_id: ScrubbedText
+    version: int
+    status: ScrubbedText
+    plan_markdown: ScrubbedText
+    target_files: tuple[ScrubbedText, ...] = ()
+    token_estimate: int = 0
+    awaiting_approval: bool = False
+    require_plan_approval: bool = True
+
+
+@dataclass(frozen=True)
 class ReportEvent:
     title: ScrubbedText
     text: ScrubbedText
@@ -189,6 +202,8 @@ class InspectionSnapshotEvent:
     frozen_tokens: int | None = None
     window_tokens: int | None = None
     pinned_hash_full: ScrubbedText | None = None
+    tool_schema_tokens: int | None = None
+    tool_schema_count: int | None = None
 
 
 UIEvent = Union[
@@ -206,6 +221,7 @@ UIEvent = Union[
     RouterAttemptEvent,
     TurnResultEvent,
     BusyEvent,
+    PlanEvent,
     ReportEvent,
     InspectionSnapshotEvent,
 ]

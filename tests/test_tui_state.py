@@ -485,6 +485,9 @@ def test_inspector_snapshot_collects_read_only_state(tmp_path: Path) -> None:
     assert snapshot.window_tokens is not None and snapshot.window_tokens > 0
     assert snapshot.pinned_hash_full is not None
     assert len(snapshot.pinned_hash_full.text) >= 8
+    assert snapshot.tool_schema_tokens is not None
+    assert snapshot.tool_schema_tokens > 0
+    assert snapshot.tool_schema_count == len(session.tool_schemas)
     assert any("a.py" in row.path.text for row in snapshot.file_ledger)
     assert "Rincian konteks" in snapshot.context_text.text
     assert snapshot.usage_text.text.startswith("Usage") or "Usage:" in snapshot.usage_text.text

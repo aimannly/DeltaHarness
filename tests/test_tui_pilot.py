@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
-from textual.widgets import RichLog
+from textual.widgets import Button, RichLog, Static
 
 from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.config import load_config
@@ -253,6 +253,15 @@ def test_pilot_confirmation_always_denied_for_shell_and_protected_path(
             composer = app.query_one("#composer")
             composer.value = "jalankan shell dan tulis file terproteksi"
             await pilot.press("enter")
+            # Two manual-confirmation modals appear (shell + AGENTS.md); both
+            # default to Tolak and Escape denies without executing anything.
+            for _ in range(2):
+                await _wait_until(lambda: app._active_modal is not None, pilot)
+                await _wait_until(lambda: app._modal_modal_ready, pilot)
+                await pilot.pause(0.05)
+                modal = app._active_modal
+                await pilot.press("escape")
+                await _wait_until(lambda: app._active_modal is not modal, pilot)
             await _wait_until(
                 lambda: app.state.busy is False
                 and len(calls) >= 2
@@ -669,6 +678,534 @@ def test_run_tui_raises_clear_error_when_textual_is_missing(
     monkeypatch.setattr(builtins, "__import__", fake_import)
     with pytest.raises(app_mod.TuiUnavailableError, match="extra opsional"):
         app_mod.run_tui(config_path=CONFIG_PATH)
+
+
+def _find_modal_text(modal: Any) -> str:
+    chunks: list[str] = []
+    for selector in (
+        "#confirm-header",
+        "#confirm-detail",
+        "#confirm-meta",
+    ):
+        try:
+            widget = modal.query_one(selector, Static)
+        except Exception:
+            continue
+        chunks.append(str(widget.render()))
+    return "\n".join(chunks)
+
+
+def test_pilot_shell_modal_full_long_command_meta_scrub_and_default_enter_denies(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    marker = ws / "should_not_run.txt"
+    tail = "LONG-COMMAND-TAIL-END-98765"
+    command = (
+        f"New-Item -ItemType File -Path {marker.name} -Force; "
+        f"Write-Output '{GHP}'; Write-Output '" + ("x" * 400) + f"'; Write-Output '{tail}'"
+    )
+    tool_calls = [
+        {
+            "id": "call-long-shell",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json.dumps({"command": command, "timeout_sec": 75}),
+            },
+        }
+    ]
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-shell-modal"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return _json_response(body["model"], "", tool_calls=tool_calls)
+        return _json_response(body["model"], "selesai setelah tolak")
+
+    app = _make_app(tmp_path, handler, session_id=session_id, workspace=ws)
+
+    async def run() -> None:
+        async with app.run_test(size=(110, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "jalankan perintah panjang"
+            await pilot.press("enter")
+            await _wait_until(lambda: app._active_modal is not None, pilot)
+            await _wait_until(lambda: app._modal_modal_ready, pilot)
+            await pilot.pause(0.05)
+            modal = app._active_modal
+            assert modal.request.kind == "shell"
+            assert modal.request.timeout_sec == 75
+            assert str(modal.request.cwd) == str(ws.resolve())
+            modal_text = _find_modal_text(modal)
+            assert "Konfirmasi Perintah Shell" in modal_text
+            assert "default: TOLAK" in modal_text
+            assert "tanpa sandbox OS" in modal_text
+            assert f"cwd={ws.resolve()}" in modal_text
+            assert "timeout: 75s" in modal_text
+            # The full long command is rendered (not truncated) and scrollable.
+            assert tail in modal_text
+            assert modal.request.command.endswith(f"Write-Output '{tail}'")
+            assert "Path tersentuh" not in modal_text
+            assert "Vault:" in modal_text
+            # Secrets are scrubbed before reaching the modal.
+            assert GHP not in modal_text
+            assert "[SEC_" in modal_text
+            detail_widget = modal.query_one("#confirm-detail", Static)
+            assert str(detail_widget.render()) == modal.request.command
+            assert modal.query_one("#confirm-scroll").display is True
+            # Default focus is Tolak; an immediate Enter must deny.
+            deny = modal.query_one("#confirm-deny", Button)
+            assert modal.focused is deny
+            assert deny.label is not None
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and len(calls) >= 2
+                and any(
+                    e.kind == "assistant" and "selesai" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert not marker.exists()
+            results = [
+                e
+                for e in app._processed_events
+                if isinstance(e, ev.ToolResultEvent)
+            ]
+            assert len(results) == 1
+            assert results[0].ok is False
+            assert "confirmation_denied" in results[0].text.text
+
+    asyncio.run(run())
+
+
+def test_pilot_shell_allow_once_runs_exactly_one_call_and_prompts_again(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    marker_one = ws / "first.txt"
+    marker_two = ws / "second.txt"
+    tool_calls = [
+        {
+            "id": "call-shell-1",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json.dumps(
+                    {
+                        "command": (
+                            f"New-Item -ItemType File -Path {marker_one.name} -Force"
+                        )
+                    }
+                ),
+            },
+        },
+        {
+            "id": "call-shell-2",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json.dumps(
+                    {
+                        "command": (
+                            f"New-Item -ItemType File -Path {marker_two.name} -Force"
+                        )
+                    }
+                ),
+            },
+        },
+    ]
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-shell-allow-once"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return _json_response(body["model"], "", tool_calls=tool_calls)
+        return _json_response(body["model"], "selesai izin sekali")
+
+    app = _make_app(tmp_path, handler, session_id=session_id, workspace=ws)
+
+    async def run() -> None:
+        async with app.run_test(size=(110, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "dua perintah shell"
+            await pilot.press("enter")
+            await _wait_until(lambda: app._active_modal is not None, pilot)
+            await _wait_until(lambda: app._modal_modal_ready, pilot)
+            await pilot.pause(0.05)
+            first_modal = app._active_modal
+            assert marker_one.name in first_modal.request.command
+            allow = first_modal.query_one("#confirm-allow", Button)
+            await pilot.click(allow)
+            # The first call runs, then the second call prompts again (no
+            # blanket or cached permission).
+            await _wait_until(
+                lambda: app._active_modal is not None
+                and app._active_modal is not first_modal,
+                pilot,
+            )
+            await _wait_until(lambda: app._modal_modal_ready, pilot)
+            await pilot.pause(0.05)
+            second_modal = app._active_modal
+            assert marker_two.name in second_modal.request.command
+            assert marker_one.exists()
+            assert not marker_two.exists()
+            await pilot.click(second_modal.query_one("#confirm-deny", Button))
+            await _wait_until(
+                lambda: app.state.busy is False
+                and len(calls) >= 2
+                and any(
+                    e.kind == "assistant" and "selesai izin sekali" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert marker_one.exists()
+            assert not marker_two.exists()
+            results = [
+                e
+                for e in app._processed_events
+                if isinstance(e, ev.ToolResultEvent)
+            ]
+            assert [r.ok for r in results] == [True, False]
+            assert "confirmation_denied" in results[1].text.text
+
+    asyncio.run(run())
+
+
+def test_pilot_protected_path_modal_allows_one_write_and_denies_default(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    agents = ws / "AGENTS.md"
+    agents.write_text("KEEP_AGENTS\n", encoding="utf-8")
+    tool_calls = [
+        {
+            "id": "call-agents",
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "arguments": json.dumps(
+                    {"path": "AGENTS.md", "content": "UPDATED_AGENTS\n"}
+                ),
+            },
+        }
+    ]
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-path-modal"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return _json_response(body["model"], "", tool_calls=tool_calls)
+        return _json_response(body["model"], "selesai path")
+
+    app = _make_app(tmp_path, handler, session_id=session_id, workspace=ws)
+
+    async def run() -> None:
+        async with app.run_test(size=(110, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "tulis AGENTS.md"
+            await pilot.press("enter")
+            await _wait_until(lambda: app._active_modal is not None, pilot)
+            await _wait_until(lambda: app._modal_modal_ready, pilot)
+            await pilot.pause(0.05)
+            modal = app._active_modal
+            assert modal.request.kind == "protected_path"
+            modal_text = _find_modal_text(modal)
+            assert "Konfirmasi Penulisan Path Terproteksi" in modal_text
+            assert "default: TOLAK" in modal_text
+            assert "AGENTS.md" in modal_text
+            assert "write" in modal_text.lower()
+            assert modal.focused is modal.query_one("#confirm-deny", Button)
+            await pilot.click(modal.query_one("#confirm-allow", Button))
+            await _wait_until(
+                lambda: app.state.busy is False
+                and len(calls) >= 2
+                and any(
+                    e.kind == "assistant" and "selesai path" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert agents.read_text(encoding="utf-8") == "UPDATED_AGENTS\n"
+            results = [
+                e
+                for e in app._processed_events
+                if isinstance(e, ev.ToolResultEvent)
+            ]
+            assert len(results) == 1
+            assert results[0].ok is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("exit_mode", ["ctrl_c", "exit_command", "unmount"])
+def test_pilot_exit_while_confirmation_modal_open_denies_without_hanging(
+    tmp_path: Path, exit_mode: str
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    marker = ws / "exit_should_not_run.txt"
+    tool_calls = [
+        {
+            "id": "call-exit-shell",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json.dumps(
+                    {
+                        "command": (
+                            f"New-Item -ItemType File -Path {marker.name} -Force"
+                        )
+                    }
+                ),
+            },
+        }
+    ]
+    calls: list[dict[str, Any]] = []
+    session_id = f"S-pilot-exit-modal-{exit_mode}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return _json_response(body["model"], "", tool_calls=tool_calls)
+        return _json_response(body["model"], "tidak dipanggil")
+
+    app = _make_app(tmp_path, handler, session_id=session_id, workspace=ws)
+
+    async def run() -> None:
+        async with app.run_test(size=(110, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "shell lalu keluar"
+            await pilot.press("enter")
+            await _wait_until(lambda: app._active_modal is not None, pilot)
+            await _wait_until(lambda: app._modal_modal_ready, pilot)
+            await pilot.pause(0.05)
+            started = time.monotonic()
+            if exit_mode == "ctrl_c":
+                await pilot.press("ctrl+c")
+            elif exit_mode == "exit_command":
+                app.submit_composer_text("/exit")
+            else:
+                await app.workers.wait_for_complete()
+                app._shutdown_worker()
+            await _wait_until(
+                lambda: app.worker is not None
+                and not app.worker._thread.is_alive(),
+                pilot,
+                timeout=1.9,
+            )
+            assert time.monotonic() - started < 2.0
+            assert not marker.exists()
+
+    asyncio.run(run())
+    assert app.worker is not None
+    assert not app.worker._thread.is_alive()
+
+
+def test_pilot_confirmation_ui_error_fails_closed_deny(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    marker = ws / "ui_error_should_not_run.txt"
+    tool_calls = [
+        {
+            "id": "call-ui-error",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json.dumps(
+                    {
+                        "command": (
+                            f"New-Item -ItemType File -Path {marker.name} -Force"
+                        )
+                    }
+                ),
+            },
+        }
+    ]
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-ui-error"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return _json_response(body["model"], "", tool_calls=tool_calls)
+        return _json_response(body["model"], "selesai ui error")
+
+    app = _make_app(tmp_path, handler, session_id=session_id, workspace=ws)
+
+    async def run() -> None:
+        async with app.run_test(size=(110, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+
+            def boom() -> None:
+                raise RuntimeError("ui modal exploded")
+
+            monkeypatch.setattr(app, "_show_next_confirmation", boom)
+            composer = app.query_one("#composer")
+            composer.value = "shell dengan UI rusak"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and len(calls) >= 2
+                and any(
+                    e.kind == "assistant" and "selesai ui error" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert not marker.exists()
+            results = [
+                e
+                for e in app._processed_events
+                if isinstance(e, ev.ToolResultEvent)
+            ]
+            assert len(results) == 1
+            assert results[0].ok is False
+            assert "confirmation_denied" in results[0].text.text
+
+    asyncio.run(run())
+
+
+def test_pilot_plan_card_approve_revise_cancel_and_disabled_after_status_change(
+    tmp_path: Path,
+) -> None:
+    plan_one = (
+        "PLAN-01\n"
+        "Tujuan: ubah target\n"
+        "Target files: app.py\n"
+        "Langkah:\n1. edit target\n"
+        "Risiko: rendah"
+    )
+    plan_two = (
+        "PLAN-02\n"
+        "Tujuan: ubah target kedua\n"
+        "Target files: app.py\n"
+        "Langkah:\n1. edit lagi\n"
+        "Risiko: rendah"
+    )
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-plan-card"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return _json_response(body["model"], plan_one)
+        if len(calls) == 2:
+            return _json_response(body["model"], "executor selesai")
+        if len(calls) == 3:
+            return _json_response(body["model"], plan_two)
+        return _json_response(body["model"], "tidak dipanggil")
+
+    app = _make_app(tmp_path, handler, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(130, 34)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "/plan ubah target"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.plan_id == "PLAN-01"
+                and app.state.plan_status == "draft"
+                and app.state.busy is False,
+                pilot,
+            )
+            await pilot.pause(0.2)
+            rendered = "\n".join(
+                strip.text
+                for strip in app.query_one(
+                    "#transcript-pane", RichLog
+                ).lines
+            )
+            assert "PLAN-01" in rendered
+            assert "DRAFT" in rendered
+            assert "MENUNGGU APPROVAL" in rendered
+            assert "Approve (/build)" in rendered
+            assert "Revisi (/revise)" in rendered
+            assert "Batal (/cancel)" in rendered
+            card = app.query_one("#plan-card")
+            approve = card.query_one("#plan-approve", Button)
+            revise = card.query_one("#plan-revise", Button)
+            cancel = card.query_one("#plan-cancel", Button)
+            assert "Approve (/build)" in str(approve.label)
+            assert "Revisi (/revise)" in str(revise.label)
+            assert "Batal (/cancel)" in str(cancel.label)
+            assert approve.disabled is False
+            assert cancel.disabled is False
+            await pilot.click(approve)
+            await _wait_until(
+                lambda: app.state.plan_status == "completed"
+                and app.state.busy is False
+                and len(calls) == 2
+                and any(
+                    e.kind == "assistant" and "executor selesai" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert approve.disabled is True
+            assert revise.disabled is True
+            assert cancel.disabled is True
+            assert len(calls) == 2
+
+            # A new plan arrives as draft; Revisi prepares /revise and Batal
+            # cancels without calling the executor.
+            composer.value = "/plan ubah target kedua"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.plan_id == "PLAN-02"
+                and app.state.plan_status == "draft"
+                and app.state.busy is False,
+                pilot,
+            )
+            await pilot.pause(0.2)
+            card = app.query_one("#plan-card")
+            approve = card.query_one("#plan-approve", Button)
+            revise = card.query_one("#plan-revise", Button)
+            cancel = card.query_one("#plan-cancel", Button)
+            assert approve.disabled is False
+            await pilot.click(revise)
+            await pilot.pause(0.05)
+            assert composer.text == "/revise "
+            await pilot.click(cancel)
+            await _wait_until(
+                lambda: app.state.plan_status == "cancelled"
+                and app.state.busy is False,
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert len(calls) == 3
+            assert approve.disabled is True
+            assert revise.disabled is True
+            assert cancel.disabled is True
+
+    asyncio.run(run())
 
 
 def test_cockpit_worker_denies_confirmations_explicitly() -> None:

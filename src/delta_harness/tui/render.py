@@ -16,6 +16,12 @@ from rich.console import Console, ConsoleOptions, RenderResult
 from rich.measure import Measurement
 from rich.text import Text
 
+from delta_harness.tui.confirmation import (
+    CONFIRM_KIND_GENERIC,
+    CONFIRM_KIND_PROTECTED_PATH,
+    CONFIRM_KIND_SHELL,
+    ConfirmationRequest,
+)
 from delta_harness.tui.palette import PaletteCommand
 from delta_harness.tui.state import CockpitState, RailEntry
 
@@ -37,6 +43,7 @@ __all__ = [
     "MAGENTA",
     "MUTED",
     "PANEL",
+    "PLAN_BG",
     "PURPLE",
     "RECEIPT_BG",
     "RED",
@@ -60,12 +67,19 @@ __all__ = [
     "parse_tool_error",
     "render_assistant_markdown",
     "render_composer_header",
+    "render_confirmation_body",
+    "render_confirmation_detail",
+    "render_confirmation_header",
+    "render_confirmation_meta",
     "render_diff_block",
     "render_diff_card",
     "render_footer_text",
     "render_inspector",
     "render_override_marker",
     "render_palette",
+    "render_plan_action_status",
+    "render_plan_block",
+    "render_plan_card",
     "render_rail_strip",
     "render_receipt_block",
     "render_receipt_card",
@@ -118,6 +132,7 @@ DIFF_BG = "#121820"
 COMPOSER_BG = "#161b22"
 INPUT_BG = "#1f232a"
 ACTIVE_TAB_BG = "#1c232d"
+PLAN_BG = "#1a1626"
 DIM = "#53585e"
 BORDER_SOFT = "#3b4149"
 
@@ -1144,7 +1159,7 @@ def _inspector_kapsul(state: CockpitState) -> list[Text]:
 
     if not state.snapshot_received:
         lines.append(Text("1. Pinned   " + f"hash {hash_text}", style=CYAN))
-        lines.append(Text("   sys + tool schema  " + UNKNOWN, style=MUTED))
+        lines.append(Text("   sys prefix + schema tool  " + UNKNOWN, style=MUTED))
         lines.append(Text(f"   status: {UNKNOWN}", style=MUTED))
         lines.append(Text(""))
         lines.append(Text(f"2. Frozen   epoch #{epoch}", style=PURPLE))
@@ -1167,9 +1182,26 @@ def _inspector_kapsul(state: CockpitState) -> list[Text]:
     window_text = format_compact_tokens(window) if window is not None else UNKNOWN
     fence = int(state.fence_tokens or 0)
     fence_text = format_compact_tokens(fence) if fence > 0 else UNKNOWN
+    schema_tokens = state.tool_schema_tokens
+    if pinned is not None and schema_tokens is not None:
+        # The capsule pinned layer only carries the system prompt + prefix
+        # metadata; the request also sends the full JSON tool schemas.  Show
+        # the honest sum of what is actually sent.
+        pinned_total = int(pinned) + max(0, int(schema_tokens))
+        pinned_text = format_compact_tokens(pinned_total)
+        count_suffix = (
+            f" ({int(state.tool_schema_count)} schema)"
+            if state.tool_schema_count is not None
+            else ""
+        )
+        pinned_label = f"sys + tool schema dikirim{count_suffix}"
+    elif pinned is not None:
+        pinned_label = "sys prefix (schema tidak dihitung)"
+    else:
+        pinned_label = "sys + tool schema dikirim"
 
     lines.append(Text(f"1. Pinned   hash {hash_text}", style=CYAN))
-    lines.append(Text(f"   sys + tool schema  {pinned_text} tok", style=TEXT))
+    lines.append(Text(f"   {pinned_label}  {pinned_text} tok", style=TEXT))
     lines.append(Text("   status: ", style=MUTED))
     lines[-1].append("IMMUTABLE √", style=f"bold {GREEN}")
     lines.append(Text(""))
@@ -1969,13 +2001,31 @@ def render_receipt_card(receipt_id: str, pointer: str, tool_name: str = "") -> B
     return Block(line, accent=BLUE, bg=RECEIPT_BG, bar=1, gap_before=True)
 
 
-def render_vault_block(markers: Iterable[str]) -> Text:
+_VAULT_SOURCE_PHRASES: dict[str, str] = {
+    "user": "dari input pengguna sebelum dikirim ke LLM & SQLite",
+    "assistant": "dari jawaban model sebelum masuk SQLite & UI",
+    "tool": "dari output tool sebelum masuk SQLite & 9Router",
+    "tool_call": "dari argumen tool sebelum masuk SQLite & 9Router",
+    "receipt": "dari pointer receipt sebelum masuk SQLite & UI",
+    "warning": "dari pesan peringatan sebelum masuk SQLite & UI",
+    "report": "dari laporan sebelum masuk SQLite & UI",
+    "plan": "dari rencana sebelum masuk SQLite & UI",
+    "router": "dari log router sebelum masuk SQLite & UI",
+    "log": "dari output log sebelum masuk SQLite & 9Router",
+}
+
+
+def render_vault_block(markers: Iterable[str], *, source: str = "generic") -> Text:
     items = [str(marker) for marker in markers]
     out = Text()
     out.append("● ", style=f"bold {MAGENTA}")
     out.append("Token Vault", style=f"bold {MAGENTA}")
+    phrase = _VAULT_SOURCE_PHRASES.get(
+        str(source or "").strip().lower(),
+        "sebelum masuk SQLite & 9Router",
+    )
     out.append(
-        f"  {len(items)} nilai sensitif disensor dari output log sebelum masuk SQLite & 9Router",
+        f"  {len(items)} nilai sensitif disensor {phrase}",
         style=TEXT,
     )
     if items:
@@ -1984,9 +2034,11 @@ def render_vault_block(markers: Iterable[str]) -> Text:
     return out
 
 
-def render_vault_card(markers: Iterable[str]) -> Block:
+def render_vault_card(
+    markers: Iterable[str], *, source: str = "generic"
+) -> Block:
     return Block(
-        render_vault_block(markers),
+        render_vault_block(markers, source=source),
         accent=MAGENTA,
         bg=VAULT_BG,
         bar=1,
@@ -2082,6 +2134,243 @@ def render_override_marker(title: str = "Override") -> Text:
     return Text(title, style=f"bold {YELLOW}")
 
 
+# ---------------------------------------------------------------------------
+# Confirmation modals and plan card
+
+
+def render_confirmation_header(request: ConfirmationRequest) -> Text:
+    out = Text()
+    if request.kind == CONFIRM_KIND_SHELL:
+        title = "Konfirmasi Perintah Shell"
+        reason = (
+            "Alasan: Sandbox OS belum aktif (tanpa sandbox OS; PRD §3.6). "
+            "Periksa perintah penuh di bawah."
+        )
+    elif request.kind == CONFIRM_KIND_PROTECTED_PATH:
+        title = "Konfirmasi Penulisan Path Terproteksi"
+        reason = (
+            "Alasan: Path terlindungi membutuhkan konfirmasi manual sebelum "
+            "ditulis."
+        )
+    else:
+        title = "Konfirmasi Tool"
+        reason = "Alasan: Tool membutuhkan konfirmasi manual."
+    out.append(title, style=f"bold {RED}")
+    out.append("  ·  default: TOLAK", style=f"bold {YELLOW}")
+    out.append("\n")
+    out.append(reason, style=TEXT)
+    if request.vault_markers:
+        handles = " ".join(request.vault_markers)
+        out.append(
+            "\nVault: Token sensitif sudah diganti handle "
+            f"{handles} sebelum dikirim ke UI / LLM.",
+            style=MAGENTA,
+        )
+    else:
+        out.append(
+            "\nVault: Token sensitif sudah diganti handle sebelum dikirim "
+            "ke UI / LLM.",
+            style=MAGENTA,
+        )
+    return out
+
+
+def render_confirmation_detail(request: ConfirmationRequest) -> Text:
+    """Render the full scrollable detail (never truncated)."""
+    if request.kind == CONFIRM_KIND_SHELL:
+        body = request.command
+    elif request.kind == CONFIRM_KIND_PROTECTED_PATH:
+        if request.path or request.summary:
+            body = (
+                f"path: {request.path or UNKNOWN}\n"
+                f"summary: {request.summary or UNKNOWN}"
+            )
+        else:
+            body = request.prompt
+    else:
+        body = request.command or request.prompt
+    return Text(str(body or ""), style=TEXT)
+
+
+def render_confirmation_meta(request: ConfirmationRequest) -> Text:
+    out = Text()
+    if request.kind == CONFIRM_KIND_SHELL:
+        timeout_text = (
+            f"{int(request.timeout_sec)}s"
+            if request.timeout_sec is not None
+            else UNKNOWN
+        )
+        cwd_text = request.cwd or UNKNOWN
+        out.append(
+            f"cwd={cwd_text}  ·  timeout: {timeout_text}  ·  "
+            "tanpa sandbox OS  ·  env bersih · PYTHONUTF8=1",
+            style=MUTED,
+        )
+        out.append(
+            "\nrunner: powershell.exe -NoProfile -NonInteractive -Command",
+            style=MUTED,
+        )
+    elif request.kind == CONFIRM_KIND_PROTECTED_PATH:
+        out.append(f"cwd={request.cwd or UNKNOWN}", style=MUTED)
+    else:
+        if request.cwd:
+            out.append(f"cwd={request.cwd}", style=MUTED)
+    return out
+
+
+def render_confirmation_body(request: ConfirmationRequest) -> Text:
+    """Return the complete modal text (useful for headless tests)."""
+    out = Text()
+    out.append_text(render_confirmation_header(request))
+    out.append("\n\n")
+    out.append_text(render_confirmation_detail(request))
+    meta = render_confirmation_meta(request)
+    if meta.plain:
+        out.append("\n")
+        out.append_text(meta)
+    return out
+
+
+_PLAN_STATUS_LABELS: dict[str, str] = {
+    "draft": "DRAFT",
+    "approved": "APPROVED",
+    "executing": "EXECUTING",
+    "superseded": "SUPERSEDED",
+    "completed": "COMPLETED",
+    "cancelled": "CANCELLED",
+}
+
+
+def _plan_status_suffix(
+    status: str, *, awaiting_approval: bool, require_plan_approval: bool
+) -> str:
+    value = str(status or "").strip().lower()
+    if value == "draft":
+        if require_plan_approval:
+            return "MENUNGGU APPROVAL (require_plan_approval: true)"
+        return "AUTO-BUILD (require_plan_approval: false)"
+    if value == "approved":
+        return "disetujui"
+    if value == "executing":
+        return "berjalan"
+    if value == "superseded":
+        return "digantikan versi baru"
+    if value == "completed":
+        return "selesai"
+    if value == "cancelled":
+        return "dibatalkan"
+    return "menunggu approval" if awaiting_approval else ""
+
+
+def render_plan_block(
+    plan_id: str,
+    version: int,
+    status: str,
+    plan_markdown: str = "",
+    target_files: Iterable[str] = (),
+    *,
+    require_plan_approval: bool = True,
+    token_estimate: int = 0,
+    awaiting_approval: bool | None = None,
+) -> Text:
+    plan = str(plan_id or "PLAN-00")
+    raw_status = str(status or "draft").strip().lower()
+    waiting = (
+        raw_status == "draft" and bool(require_plan_approval)
+        if awaiting_approval is None
+        else bool(awaiting_approval)
+    )
+    out = Text()
+    out.append(f"{plan}  ·  v{int(version)}  ·  ", style=f"bold {TEXT}")
+    out.append(
+        _PLAN_STATUS_LABELS.get(raw_status, raw_status.upper() or UNKNOWN),
+        style=f"bold {PURPLE}",
+    )
+    suffix = _plan_status_suffix(
+        raw_status,
+        awaiting_approval=waiting,
+        require_plan_approval=bool(require_plan_approval),
+    )
+    if suffix:
+        out.append(f"  ·  {suffix}", style=f"bold {YELLOW}")
+    if token_estimate:
+        out.append(
+            f"  ·  est. {format_compact_tokens(int(token_estimate))} tok",
+            style=MUTED,
+        )
+    markdown = str(plan_markdown or "").strip()
+    targets = [str(item) for item in target_files if str(item).strip()]
+    if markdown:
+        for raw in markdown.splitlines():
+            out.append("\n")
+            heading = re.match(r"^\s*([A-Za-z][A-Za-z /_-]{1,32}):\s*(.*)$", raw)
+            if heading is not None and not raw.lstrip().startswith(("-", "*")):
+                out.append(heading.group(1) + ":", style=f"bold {CYAN}")
+                if heading.group(2):
+                    out.append(" ")
+                    _append_rich_inline(out, heading.group(2))
+            else:
+                _append_rich_inline(out, raw)
+    if targets and "target" not in markdown.lower():
+        out.append("\nTarget:", style=f"bold {CYAN}")
+        out.append(" " + ", ".join(targets), style=TEAL)
+    action_style = f"bold {PURPLE}" if waiting else MUTED
+    out.append(
+        "\nApprove (/build)  ·  Revisi (/revise)  ·  Batal (/cancel)",
+        style=action_style,
+    )
+    return out
+
+
+def render_plan_card(
+    plan_id: str,
+    version: int,
+    status: str,
+    plan_markdown: str = "",
+    target_files: Iterable[str] = (),
+    *,
+    require_plan_approval: bool = True,
+    token_estimate: int = 0,
+    awaiting_approval: bool | None = None,
+) -> Block:
+    return Block(
+        render_plan_block(
+            plan_id,
+            version,
+            status,
+            plan_markdown,
+            target_files,
+            require_plan_approval=require_plan_approval,
+            token_estimate=token_estimate,
+            awaiting_approval=awaiting_approval,
+        ),
+        accent=PURPLE,
+        bg=PLAN_BG,
+        bar=2,
+        gap_before=True,
+    )
+
+
+def render_plan_action_status(
+    plan_id: str,
+    version: int,
+    status: str,
+    *,
+    enabled: bool,
+) -> Text:
+    out = Text()
+    out.append(f"{plan_id or 'PLAN-00'} v{int(version)}", style=f"bold {PURPLE}")
+    out.append("  ·  status: ", style=MUTED)
+    raw_status = str(status or "").strip().lower() or UNKNOWN
+    color = YELLOW if enabled else MUTED
+    out.append(raw_status, style=f"bold {color}")
+    if enabled:
+        out.append("  ·  pilih aksi di bawah", style=MUTED)
+    else:
+        out.append("  ·  tombol nonaktif", style=MUTED)
+    return out
+
+
 def render_composer_header(state: CockpitState) -> Text:
     """Render the ``You › [EXEC] ...`` composer header line."""
     badge = lane_badge(state)
@@ -2090,7 +2379,7 @@ def render_composer_header(state: CockpitState) -> Text:
     out.append("You › ", style=f"bold {CYAN}")
     out.append(f"[{badge}]", style=badge_style)
     out.append(
-        "  Shift+Enter baris baru · Enter kirim · ketik / untuk command",
+        "  Shift+Enter / Ctrl+J baris baru · Enter kirim · ketik / untuk command",
         style=MUTED,
     )
     return out

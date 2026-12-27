@@ -204,6 +204,7 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
     assert "You ›" in header
     assert "[EXEC]" in header
     assert "Shift+Enter" in header
+    assert "Ctrl+J" in header
     assert "ketik / untuk command" in header
     _assert_supported_glyphs(header)
     state.lane = "planner"
@@ -451,6 +452,8 @@ def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:
     state.fence_tokens = 15_800
     state.pinned_hash = "abcdef12"
     state.pinned_tokens = 4200
+    state.tool_schema_tokens = 1000
+    state.tool_schema_count = 9
     state.frozen_tokens = 11_600
     state.window_tokens = 26_200
     state.budget_lines = ["Cache hit: 40.0%"]
@@ -468,7 +471,7 @@ def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:
 
     kapsul = str(render.render_inspector(state, "Kapsul"))
     assert "1. Pinned   hash abcdef12" in kapsul
-    assert "sys + tool schema  4.2k tok" in kapsul
+    assert "sys + tool schema dikirim (9 schema)  5.2k tok" in kapsul
     assert "status: IMMUTABLE √" in kapsul
     assert "2. Frozen   epoch #2" in kapsul
     assert "repo L0 + ledger  11.6k tok" in kapsul
@@ -649,6 +652,14 @@ def test_render_transcript_cards_safe_markdown_errors_diff_and_receipts() -> Non
     assert "2 nilai sensitif disensor" in vault_text
     assert "→ [SEC_01] [SEC_02]" in vault_text
     assert vault_card.bg == render.VAULT_BG
+    user_vault = str(render.render_vault_block(["[SEC_01]"], source="user"))
+    assert "input pengguna" in user_vault
+    assert "output log" not in user_vault
+    answer_vault = str(
+        render.render_vault_block(["[SEC_01]"], source="assistant")
+    )
+    assert "jawaban model" in answer_vault
+    assert "output log" not in answer_vault
 
     receipt = str(
         render.render_receipt_card(
