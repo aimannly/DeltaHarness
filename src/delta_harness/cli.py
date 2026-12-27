@@ -41,6 +41,7 @@ from delta_harness.router import (
     api_key_issue,
     resolve_model_binding,
 )
+from delta_harness.slash_commands import parse_slash_command
 from delta_harness.tools import (
     LOCKED_TOOL_NAMES,
     PLANNER_ALLOWED_LEVELS,
@@ -979,6 +980,8 @@ class HarnessSession:
             )
             if hasattr(self.client, "on_attempt_event"):
                 self.client.on_attempt_event = self._on_router_attempt
+            if resumed is not None:
+                self._clean_orphan_tool_history()
             for lane_name in ("executor", "planner"):
                 lane_state = self._lane_states[lane_name]
                 if resumed is not None:
@@ -2502,12 +2505,11 @@ class HarnessSession:
     async def handle_slash_command(self, command: str) -> str | None:
         """Handle a recognized slash command; return output or None if unknown."""
         stripped = str(command or "").strip()
-        if not stripped.startswith("/"):
+        parsed = parse_slash_command(stripped)
+        if parsed is None:
             return None
         self.last_response_streamed = False
-        parts = stripped.split(None, 1)
-        name = parts[0].lower()
-        args = parts[1].strip() if len(parts) > 1 else ""
+        name, args = parsed
         if name == "/plan":
             self.activate_planner()
             if not args:
@@ -2570,7 +2572,7 @@ class HarnessSession:
             return await self.explore(args)
         if name == "/learnings":
             return self.process_learnings_command(args)
-        return None
+        return f"perintah tidak dikenal: {name}"
 
     def process_command(self, command: str) -> str | None:
         seq_before = self._turn_result_seq
@@ -2805,7 +2807,103 @@ class HarnessSession:
         )
         return scrubbed_user
 
+    def _prune_orphan_transcript(self, lane: str) -> bool:
+        """Remove unmatched tool calls/results from a lane's transcript rows."""
+        rows = self.conn.execute(
+            "SELECT turn_id, role, content_scrubbed, "
+            "tool_calls_json_scrubbed, tool_call_id "
+            "FROM execution_transcript "
+            "WHERE session_id = ? AND lane = ? "
+            "ORDER BY turn_id ASC",
+            (self.session_id, lane),
+        ).fetchall()
+        if not rows:
+            return False
+        result_positions: dict[str, list[int]] = {}
+        for index, row in enumerate(rows):
+            if str(row["role"]) == "tool" and row["tool_call_id"]:
+                result_positions.setdefault(
+                    str(row["tool_call_id"]), []
+                ).append(index)
+        emitted_call_ids: set[str] = set()
+        deletions: list[int] = []
+        updates: list[tuple[str | None, int]] = []
+        for index, row in enumerate(rows):
+            role = str(row["role"])
+            if role == "assistant" and row["tool_calls_json_scrubbed"]:
+                try:
+                    calls = json.loads(str(row["tool_calls_json_scrubbed"]))
+                except (TypeError, ValueError):
+                    calls = []
+                if not isinstance(calls, list):
+                    calls = []
+                valid_calls: list[dict[str, Any]] = []
+                for call in calls:
+                    if not isinstance(call, Mapping) or call.get("id") is None:
+                        continue
+                    call_id = str(call["id"])
+                    if any(
+                        position > index
+                        for position in result_positions.get(call_id, [])
+                    ):
+                        valid_calls.append(dict(call))
+                        emitted_call_ids.add(call_id)
+                if valid_calls:
+                    if len(valid_calls) != len(calls):
+                        updates.append(
+                            (
+                                json.dumps(
+                                    valid_calls,
+                                    ensure_ascii=False,
+                                    sort_keys=True,
+                                ),
+                                int(row["turn_id"]),
+                            )
+                        )
+                elif row["content_scrubbed"] in (None, ""):
+                    deletions.append(int(row["turn_id"]))
+                else:
+                    updates.append((None, int(row["turn_id"])))
+            elif role == "tool":
+                call_id = str(row["tool_call_id"] or "")
+                if not call_id or call_id not in emitted_call_ids:
+                    deletions.append(int(row["turn_id"]))
+        if not deletions and not updates:
+            return False
+        for turn_id in deletions:
+            self.conn.execute(
+                "DELETE FROM execution_transcript WHERE turn_id = ?",
+                (turn_id,),
+            )
+        for tool_calls_json, turn_id in updates:
+            self.conn.execute(
+                "UPDATE execution_transcript "
+                "SET tool_calls_json_scrubbed = ? WHERE turn_id = ?",
+                (tool_calls_json, turn_id),
+            )
+        self.conn.commit()
+        return True
+
+    def _clean_orphan_tool_history(self) -> None:
+        """Sanitize persisted and in-memory tool-call/result pairing."""
+        for lane_name in ("planner", "executor"):
+            self._prune_orphan_transcript(lane_name)
+        for lane_name in ("planner", "executor"):
+            state = self._lane_states.get(lane_name)
+            if state is None:
+                continue
+            cleaned = capsule.sanitize_tool_calls(state.messages)
+            if cleaned != state.messages:
+                state.messages = cleaned
+        if getattr(self, "_active_lane", None) in self._lane_states:
+            self._sync_active_lane_properties()
+
     def _finish_task(self, status: str) -> None:
+        if status == "cancelled":
+            try:
+                self._clean_orphan_tool_history()
+            except Exception:
+                pass
         if self.task_id is None:
             return
         db.update_task(
@@ -3966,27 +4064,33 @@ def run_session(
                 if not user_input.strip():
                     continue
                 command = user_input.strip()
-                if command.lower() == "/context":
-                    session.print_context()
-                    continue
-                if command.lower().startswith("/usage"):
-                    parts = command.split()
-                    usage_days = 1
-                    if len(parts) > 1:
-                        try:
-                            usage_days = int(parts[1].removesuffix("d"))
-                        except ValueError:
-                            usage_days = -1
-                    if usage_days not in usage_mod.SUPPORTED_USAGE_DAYS:
-                        console.print(
-                            "Format: /usage [1|7|14|30]",
-                            markup=False,
-                            highlight=False,
-                        )
+                parsed = parse_slash_command(command)
+                if parsed is not None:
+                    name, args = parsed
+                    if name == "/context":
+                        session.print_context()
                         continue
-                    session.print_usage(usage_days)
-                    continue
-                if command.startswith("/"):
+                    if name == "/usage":
+                        usage_parts = args.split()
+                        usage_days = 1
+                        if len(usage_parts) > 1:
+                            usage_days = -1
+                        elif usage_parts:
+                            try:
+                                usage_days = int(
+                                    usage_parts[0].removesuffix("d")
+                                )
+                            except ValueError:
+                                usage_days = -1
+                        if usage_days not in usage_mod.SUPPORTED_USAGE_DAYS:
+                            console.print(
+                                "Format: /usage [1|7|14|30]",
+                                markup=False,
+                                highlight=False,
+                            )
+                            continue
+                        session.print_usage(usage_days)
+                        continue
                     handled = session.process_command(command)
                     if handled is not None:
                         if session.last_turn_failed:

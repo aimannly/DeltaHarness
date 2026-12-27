@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from textual.widgets import RichLog
 
 from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.config import load_config
@@ -633,5 +636,240 @@ def test_cockpit_worker_denies_confirmations_explicitly() -> None:
     from delta_harness.tui.app import _deny_confirm
 
     assert _deny_confirm("Shell command requires manual confirmation") is False
+
+
+def _make_app_with_client(
+    tmp_path: Path, client: Any, *, session_id: str
+) -> CockpitApp:
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    return CockpitApp(
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=client,
+        session_id=session_id,
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+
+
+class _SlowClient:
+    """Async client that blocks until its request task is cancelled."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.started = threading.Event()
+        self.cancelled = threading.Event()
+        self.close_calls = 0
+
+    async def chat(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        self.started.set()
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        raise AssertionError("slow request unexpectedly completed")
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+@pytest.mark.parametrize("size", [(70, 24), (140, 30)])
+def test_pilot_transcript_wraps_long_lines_at_70_and_140_columns(
+    tmp_path: Path, size: tuple[int, int]
+) -> None:
+    long_line = "LONGSTART-" + "abcdefghij" * 40 + "-LONGEND"
+    session_id = f"S-pilot-wrap-{size[0]}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        return _json_response(body["model"], long_line)
+
+    app = _make_app(tmp_path, handler, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=size) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            transcript = app.query_one("#transcript-pane", RichLog)
+            assert transcript.wrap is True
+            assert transcript.min_width == 1
+            composer = app.query_one("#composer")
+            composer.value = "baris panjang"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and any(
+                    e.kind == "assistant" and "LONGSTART" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            transcript = app.query_one("#transcript-pane", RichLog)
+            rendered = [strip.text for strip in transcript.lines]
+            assert any("LONGSTART" in line for line in rendered)
+            assert any("LONGEND" in line for line in rendered)
+            content_width = transcript.scrollable_content_region.width
+            assert content_width > 0
+            assert max(strip.cell_length for strip in transcript.lines) <= content_width
+            assert len([line for line in rendered if "abcdefghij" in line]) > 1
+
+    asyncio.run(run())
+
+
+def test_pilot_unknown_slash_command_not_sent_to_model(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-unknown-cmd"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        return _json_response(body["model"], "jawaban untuk path")
+
+    app = _make_app(tmp_path, handler, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "/tidak-ada argumen"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: any(
+                    "perintah tidak dikenal" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert calls == []
+            composer.value = "/etc/hosts isinya apa?"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and any(
+                    e.kind == "assistant" and "jawaban untuk path" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert len(calls) == 1
+            user_messages = [
+                message.get("content")
+                for message in calls[0]["messages"]
+                if message.get("role") == "user"
+            ]
+            assert any(
+                "/etc/hosts isinya apa?" in str(content)
+                for content in user_messages
+            )
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
+
+
+def test_pilot_exit_during_request_cancels_worker_and_closes_session(
+    tmp_path: Path,
+) -> None:
+    slow = _SlowClient()
+    session_id = "S-pilot-cancel-exit"
+    app = _make_app_with_client(tmp_path, slow, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "tolong kerjakan"
+            await pilot.press("enter")
+            await _wait_until(lambda: slow.started.is_set(), pilot)
+            assert app.state.busy is True
+            started = time.monotonic()
+            composer.value = "/exit"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.worker is not None
+                and not app.worker._thread.is_alive(),
+                pilot,
+                timeout=1.9,
+            )
+            elapsed = time.monotonic() - started
+            assert elapsed < 2.0
+            assert slow.cancelled.is_set()
+            assert slow.close_calls == 0
+            conn = sqlite3.connect(tmp_path / "ledger.db")
+            try:
+                session_status = conn.execute(
+                    "SELECT status FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()[0]
+                task_statuses = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT status FROM tasks WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+            assert session_status == "completed"
+            assert "cancelled" in task_statuses
+
+    asyncio.run(run())
+    assert app.worker is not None
+    assert not app.worker._thread.is_alive()
+
+
+def test_pilot_ctrl_c_during_request_cancels_worker_and_closes_session(
+    tmp_path: Path,
+) -> None:
+    slow = _SlowClient()
+    session_id = "S-pilot-cancel-ctrlc"
+    app = _make_app_with_client(tmp_path, slow, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "tolong kerjakan"
+            await pilot.press("enter")
+            await _wait_until(lambda: slow.started.is_set(), pilot)
+            assert app.state.busy is True
+            started = time.monotonic()
+            await pilot.press("ctrl+c")
+            await _wait_until(
+                lambda: app.worker is not None
+                and not app.worker._thread.is_alive(),
+                pilot,
+                timeout=1.9,
+            )
+            elapsed = time.monotonic() - started
+            assert elapsed < 2.0
+            assert slow.cancelled.is_set()
+            assert slow.close_calls == 0
+            conn = sqlite3.connect(tmp_path / "ledger.db")
+            try:
+                session_status = conn.execute(
+                    "SELECT status FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()[0]
+                task_statuses = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT status FROM tasks WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+            assert session_status == "completed"
+            assert "cancelled" in task_statuses
+
+    asyncio.run(run())
+    assert app.worker is not None
+    assert not app.worker._thread.is_alive()
 
 

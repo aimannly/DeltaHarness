@@ -19,6 +19,7 @@ from rich.text import Text
 
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import load_config
+from delta_harness.slash_commands import parse_slash_command
 from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
 from delta_harness.tui.state import CockpitState, reduce_event
@@ -146,6 +147,7 @@ class _SessionWorker:
         self.session: Any | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake_event: asyncio.Event | None = None
+        self._current_task: asyncio.Task[Any] | None = None
         self._closing = False
 
     def start(self) -> None:
@@ -204,7 +206,7 @@ class _SessionWorker:
         """Single consumer for all session work, running on the worker loop."""
         assert self._wake_event is not None
         while not self._closing:
-            while True:
+            while not self._closing:
                 try:
                     kind, payload = self._requests.get_nowait()
                 except queue.Empty:
@@ -216,62 +218,84 @@ class _SessionWorker:
                     except BaseException as exc:
                         result.put((False, exc))
                 elif kind == "prompt":
-                    if self.session is not None:
-                        try:
-                            await self.session.handle_user_message(payload)
-                        except BaseException as exc:  # pragma: no cover
-                            self.session._emit_warning_event(
-                                f"session error: {exc}",
-                                source="session",
-                                level="error",
-                            )
-                        try:
-                            self.adapter(
-                                tui_adapter.collect_inspector_snapshot(self.session)
-                            )
-                        except Exception:
-                            pass
+                    await self._run_active(self._process_prompt(payload))
                 elif kind == "command":
-                    await self._handle_command(payload)
-                    if self.session is not None:
-                        try:
-                            self.adapter(
-                                tui_adapter.collect_inspector_snapshot(self.session)
-                            )
-                        except Exception:
-                            pass
+                    await self._run_active(self._process_command(payload))
                 elif kind == "snapshot":
-                    if self.session is not None:
-                        try:
-                            self.adapter(
-                                tui_adapter.collect_inspector_snapshot(self.session)
-                            )
-                        except Exception:
-                            pass
+                    self._emit_snapshot()
+            if self._closing:
+                break
             self._wake_event.clear()
-            if not self._requests.empty() or self._closing:
+            if self._closing:
+                break
+            if not self._requests.empty():
                 continue
             try:
                 await asyncio.wait_for(self._wake_event.wait(), timeout=0.1)
             except asyncio.TimeoutError:
                 pass
 
-    async def _handle_command(self, payload: str) -> None:
+    def _emit_snapshot(self) -> None:
         session = self.session
         if session is None:
             return
         try:
-            seq_before = getattr(session, "_turn_result_seq", 0)
-            result = await session.handle_slash_command(payload)
-            if result is None:
-                await session.handle_user_message(payload)
-                return
-            if getattr(session, "_turn_result_seq", 0) == seq_before:
-                session._emit_turn_result(result)
+            self.adapter(tui_adapter.collect_inspector_snapshot(session))
+        except Exception:
+            pass
+
+    def _emit_session_error(self, message: str) -> None:
+        session = self.session
+        if session is None:
+            return
+        try:
+            session._emit_warning_event(
+                f"session error: {message}",
+                source="session",
+                level="error",
+            )
+        except Exception:
+            pass
+
+    async def _run_active(self, coro: Any) -> None:
+        """Run one prompt/command as a cancellable child task on the loop."""
+        task = asyncio.create_task(coro)
+        self._current_task = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not self._closing:
+                self._emit_session_error("cancelled")
+        except BaseException as exc:  # pragma: no cover - defensive
+            self._emit_session_error(str(exc))
+        finally:
+            if self._current_task is task:
+                self._current_task = None
+
+    async def _process_prompt(self, payload: str) -> None:
+        session = self.session
+        if session is None:
+            return
+        try:
+            await session.handle_user_message(payload)
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:  # pragma: no cover - defensive
             session._emit_warning_event(
                 f"session error: {exc}", source="session", level="error"
             )
+        if not self._closing:
+            self._emit_snapshot()
+
+    async def _process_command(self, payload: str) -> None:
+        try:
+            await self._handle_command(payload)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # pragma: no cover - defensive
+            self._emit_session_error(str(exc))
+        if not self._closing:
+            self._emit_snapshot()
 
     def _wake(self) -> None:
         loop = self._loop
@@ -282,6 +306,23 @@ class _SessionWorker:
             loop.call_soon_threadsafe(wake.set)
         except RuntimeError:
             pass
+
+    def _request_stop(self) -> None:
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._stop_on_loop)
+        except RuntimeError:
+            pass
+
+    def _stop_on_loop(self) -> None:
+        wake = self._wake_event
+        if wake is not None:
+            wake.set()
+        task = self._current_task
+        if task is not None and not task.done():
+            task.cancel()
 
     # --- called from UI thread; all session access stays on worker ---------
     def _call(self, fn: Callable[[], Any]) -> Any:
@@ -413,12 +454,27 @@ class _SessionWorker:
         self._wake()
 
     async def _handle_command(self, raw: str) -> None:
-        text = raw.strip()
-        lower = text.lower()
-        if lower == "/context":
+        text = str(raw or "").strip()
+        parsed = parse_slash_command(text)
+        session = self.session
+        if parsed is None:
+            if session is not None:
+                try:
+                    await session.handle_user_message(text)
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:  # pragma: no cover - defensive
+                    session._emit_warning_event(
+                        f"session error: {exc}",
+                        source="session",
+                        level="error",
+                    )
+            return
+        name, _args = parsed
+        if name == "/context":
             self._emit_context_event()
             return
-        if lower == "/usage" or lower.startswith("/usage "):
+        if name == "/usage":
             if _has_invalid_usage_suffix(text):
                 self._emit_local_notice("Format: /usage [1|7|14|30]")
                 return
@@ -428,7 +484,6 @@ class _SessionWorker:
                 return
             self._emit_usage_event(days)
             return
-        session = self.session
         if session is None:
             return
         try:
@@ -439,6 +494,8 @@ class _SessionWorker:
                 return
             if getattr(session, "_turn_result_seq", 0) == seq_before:
                 session._emit_turn_result(result)
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:  # pragma: no cover - defensive
             session._emit_warning_event(
                 f"session error: {exc}", source="session", level="error"
@@ -446,9 +503,12 @@ class _SessionWorker:
 
     def close(self) -> None:
         self._closing = True
-        self._wake()
-        if self._thread.is_alive():
-            self._thread.join(timeout=15.0)
+        self._request_stop()
+        if (
+            self._thread.is_alive()
+            and threading.current_thread() is not self._thread
+        ):
+            self._thread.join(timeout=2.0)
 
 
 if _TEXTUAL_AVAILABLE:
@@ -595,6 +655,8 @@ if _TEXTUAL_AVAILABLE:
                     yield RichLog(
                         id="transcript-pane",
                         max_lines=4000,
+                        min_width=1,
+                        wrap=True,
                         auto_scroll=True,
                         markup=False,
                         highlight=False,
@@ -661,6 +723,11 @@ if _TEXTUAL_AVAILABLE:
                 return
             self.adapter(snapshot)
 
+        def _shutdown_worker(self) -> None:
+            worker = self.worker
+            if worker is not None:
+                worker.close()
+
         def on_unmount(self) -> None:
             self._unmounting = True
             if self._pump_timer is not None:
@@ -673,9 +740,11 @@ if _TEXTUAL_AVAILABLE:
             for event in self.adapter.drain():
                 reduce_event(self.state, event)
                 self._processed_events.append(event)
-            worker = self.worker
-            if worker is not None:
-                worker.close()
+            self._shutdown_worker()
+
+        async def action_quit(self) -> None:
+            self._shutdown_worker()
+            self.exit()
 
         def action_refresh_inspector(self) -> None:
             worker = self.worker
@@ -949,14 +1018,19 @@ if _TEXTUAL_AVAILABLE:
             input_widget.value = ""
             if not raw:
                 return
-            lower = raw.lower()
-            if lower in {"/exit", "/quit"}:
+            parsed = parse_slash_command(raw)
+            if (
+                parsed is not None
+                and parsed[0] in {"/exit", "/quit"}
+                and not parsed[1]
+            ):
+                self._shutdown_worker()
                 self.exit()
                 return
             worker = self.worker
             if worker is None:
                 return
-            if raw.startswith("/"):
+            if parsed is not None:
                 worker.command(raw)
             else:
                 worker.prompt(raw)

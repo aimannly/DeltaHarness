@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -2623,3 +2624,151 @@ def test_base_exception_cancels_task_and_propagates(
     task = task_row(tmp_path / "ledger.db", session.task_id or "")
     assert task["status"] == "cancelled"
     session.close()
+
+
+def test_unknown_slash_command_returns_notice_without_model_call(
+    tmp_path: Path,
+) -> None:
+    fake = FakeClient([])
+    session, _, _ = make_session(tmp_path, fake)
+    try:
+        response = session.process_message("/tidak-dikenal argumen")
+        assert "perintah tidak dikenal" in response
+        assert fake.calls == []
+    finally:
+        session.close()
+
+
+def test_repl_unknown_slash_command_not_sent_to_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    fake = FakeClient([])
+    console, stream = make_console()
+    inputs = iter(["/tidak-dikenal", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    code, output = run_session(
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=fake,
+        console=console,
+        session_id="S-repl-unknown",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 0
+    assert fake.calls == []
+    assert "perintah tidak dikenal" in output
+    assert "perintah tidak dikenal" in stream.getvalue()
+
+
+def test_repl_path_like_prompt_is_sent_to_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    fake = FakeClient([make_result("jawaban path")])
+    console, _ = make_console()
+    inputs = iter(["/etc/hosts isinya apa?", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    code, output = run_session(
+        config_path=CONFIG_PATH,
+        workspace=ws,
+        client=fake,
+        console=console,
+        session_id="S-repl-path-prompt",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+    assert code == 0
+    assert len(fake.calls) == 1
+    assert "jawaban path" in output
+    user_messages = [
+        message.get("content")
+        for message in fake.calls[0]["messages"]
+        if message.get("role") == "user"
+    ]
+    assert any(
+        "/etc/hosts isinya apa?" in str(content)
+        for content in user_messages
+    )
+
+
+def test_cancelled_turn_with_pending_tool_call_leaves_clean_history_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "note.txt").write_text("hello\n", encoding="utf-8")
+    tool_call = make_tool_call("call-cancel-1", "read_file", {"path": "note.txt"})
+    client1 = FakeClient(
+        [
+            make_result("first answer"),
+            make_result(tool_calls=[tool_call]),
+        ]
+    )
+    session1, _, _ = make_session(
+        tmp_path, client1, workspace=ws, session_id="S-cancel-resume"
+    )
+    try:
+        assert session1.process_message("first") == "first answer"
+
+        def interrupt(_calls: Any) -> None:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(session1, "_process_tool_calls", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            session1.process_message("read note")
+        rows = transcript_rows(tmp_path / "ledger.db", "S-cancel-resume")
+        call_ids = {
+            call["id"]
+            for row in rows
+            if row["tool_calls_json_scrubbed"]
+            for call in json.loads(row["tool_calls_json_scrubbed"])
+        }
+        result_ids = {
+            row["tool_call_id"]
+            for row in rows
+            if row["role"] == "tool" and row["tool_call_id"]
+        }
+        assert call_ids <= result_ids
+        memory_call_ids = {
+            call["id"]
+            for message in session1.messages
+            if message.get("role") == "assistant"
+            for call in (message.get("tool_calls") or [])
+        }
+        memory_result_ids = {
+            message.get("tool_call_id")
+            for message in session1.messages
+            if message.get("role") == "tool"
+        }
+        assert memory_call_ids <= memory_result_ids
+    finally:
+        session1.close()
+
+    client2 = FakeClient([make_result("resumed answer")])
+    session2, _, _ = make_session(
+        tmp_path, client2, workspace=ws, session_id="S-cancel-resume"
+    )
+    try:
+        assert session2.process_message("continue") == "resumed answer"
+        sent = client2.calls[0]["messages"]
+        sent_call_ids = {
+            call["id"]
+            for message in sent
+            if message.get("role") == "assistant"
+            for call in (message.get("tool_calls") or [])
+        }
+        sent_result_ids = {
+            message.get("tool_call_id")
+            for message in sent
+            if message.get("role") == "tool"
+        }
+        assert sent_call_ids <= sent_result_ids
+        assert "first answer" in [
+            str(message.get("content") or "") for message in sent
+        ]
+    finally:
+        session2.close()
