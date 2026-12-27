@@ -1,4 +1,4 @@
-"""Read-only Delta Cockpit Textual app (FR-32 stage 2).
+"""Delta Cockpit Textual app (FR-32 Tahap A).
 
 The app owns a dedicated worker thread that creates, uses and closes exactly
 one :class:`HarnessSession`.  All session work (including SQLite access)
@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import queue
+import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,11 +24,22 @@ from delta_harness.config import load_config
 from delta_harness.slash_commands import parse_slash_command
 from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
+from delta_harness.tui import palette as palette_mod
+from delta_harness.tui import render
+from delta_harness.tui.palette import (
+    COMMANDS,
+    PaletteCommand,
+    filter_commands,
+    is_exact_command_text,
+    palette_query_for_text,
+)
 from delta_harness.tui.state import CockpitState, reduce_event
 
 __all__ = ["CockpitApp", "TuiUnavailableError", "run_tui"]
 
 _USAGE_DAYS = (1, 7, 14, 30)
+_VAULT_MARKER_RE = re.compile(r"\[SEC_\d+\]")
+_PATCH_TOOLS = {"patch_symbol", "write_file", "replace_text"}
 
 
 class TuiUnavailableError(RuntimeError):
@@ -47,20 +60,24 @@ def _import_textual() -> Any:
 
 try:  # Textual is an optional dependency.
     import textual  # noqa: F401
+    from textual import events as textual_events
     from textual.app import App, ComposeResult
+    from textual.binding import Binding
     from textual.containers import Container, Horizontal
     from textual.css.query import NoMatches
-    from textual.widgets import Input, RichLog, Static
+    from textual.widgets import RichLog, Static, TextArea
 
     _TEXTUAL_AVAILABLE = True
 except Exception:  # pragma: no cover - exercised only without the extra
     App = object  # type: ignore[assignment,misc]
     ComposeResult = Any  # type: ignore[misc,assignment]
+    Binding = Any  # type: ignore[assignment,misc]
     Container = object  # type: ignore[assignment,misc]
     Horizontal = object  # type: ignore[assignment,misc]
-    Input = object  # type: ignore[assignment,misc]
     RichLog = object  # type: ignore[assignment,misc]
     Static = object  # type: ignore[assignment,misc]
+    TextArea = object  # type: ignore[assignment,misc]
+    textual_events = Any  # type: ignore[assignment,misc]
     NoMatches = LookupError  # type: ignore[assignment,misc]
     _TEXTUAL_AVAILABLE = False
 
@@ -240,6 +257,10 @@ class _SessionWorker:
         if session is None:
             return
         try:
+            self.adapter(tui_adapter.make_session_info_event(session))
+        except Exception:
+            pass
+        try:
             self.adapter(tui_adapter.collect_inspector_snapshot(session))
         except Exception:
             pass
@@ -257,6 +278,31 @@ class _SessionWorker:
         except Exception:
             pass
 
+    def _emit_cancel_warning(self) -> None:
+        text = "Turn dibatalkan oleh pengguna (Esc)."
+        session = self.session
+        if session is not None:
+            try:
+                session._emit_warning_event(
+                    text,
+                    source="session",
+                    level="warning",
+                )
+                return
+            except Exception:
+                pass
+        vault = LocalTokenVault(
+            include_repo_git_shas=False, include_lockfile_hashes=False
+        )
+        try:
+            self.adapter(
+                tui_adapter.make_warning_event(
+                    vault, text, source="session", level="warning"
+                )
+            )
+        except Exception:
+            pass
+
     async def _run_active(self, coro: Any) -> None:
         """Run one prompt/command as a cancellable child task on the loop."""
         task = asyncio.create_task(coro)
@@ -265,7 +311,8 @@ class _SessionWorker:
             await task
         except asyncio.CancelledError:
             if not self._closing:
-                self._emit_session_error("cancelled")
+                self._emit_cancel_warning()
+                self._emit_snapshot()
         except BaseException as exc:  # pragma: no cover - defensive
             self._emit_session_error(str(exc))
         finally:
@@ -323,6 +370,21 @@ class _SessionWorker:
         task = self._current_task
         if task is not None and not task.done():
             task.cancel()
+
+    def _cancel_current_on_loop(self) -> None:
+        task = self._current_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    def cancel_current_turn(self) -> None:
+        """Cancel the active prompt/command task without closing the session."""
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._cancel_current_on_loop)
+        except RuntimeError:
+            pass
 
     # --- called from UI thread; all session access stays on worker ---------
     def _call(self, fn: Callable[[], Any]) -> Any:
@@ -513,74 +575,184 @@ class _SessionWorker:
 
 if _TEXTUAL_AVAILABLE:
 
+    class CockpitComposer(TextArea):
+        """Multiline composer with a ``value`` alias and palette keys."""
+
+        @property
+        def value(self) -> str:  # type: ignore[override]
+            return self.text
+
+        @value.setter
+        def value(self, text: str) -> None:
+            self.load_text("" if text is None else str(text))
+            try:
+                self.move_cursor(self.document.end)
+            except Exception:
+                pass
+            try:
+                app = self.app
+            except Exception:
+                app = None
+            if app is not None and hasattr(app, "_on_composer_value_changed"):
+                app._on_composer_value_changed()
+
+        def _insert_newline(self) -> None:
+            start, end = self.selection
+            self.replace("\n", start, end, maintain_selection_offset=False)
+
+        async def _on_key(self, event: Any) -> None:
+            key = str(getattr(event, "key", "") or "")
+            try:
+                app = self.app
+            except Exception:
+                app = None
+            if key == "enter":
+                event.stop()
+                event.prevent_default()
+                if app is not None and hasattr(app, "handle_composer_enter"):
+                    app.handle_composer_enter()
+                return
+            if key in {"shift+enter", "ctrl+j", "ctrl+enter"}:
+                event.stop()
+                event.prevent_default()
+                self._insert_newline()
+                return
+            if (
+                app is not None
+                and hasattr(app, "handle_composer_palette_key")
+                and app.handle_composer_palette_key(key)
+            ):
+                event.stop()
+                event.prevent_default()
+                return
+            await super()._on_key(event)
+
+    class InspectorPane(Static):
+        """Read-only inspector; clicking the tab row switches tabs."""
+
+        def on_click(self, event: Any) -> None:
+            try:
+                offset = event.get_content_offset(self)
+            except Exception:
+                offset = None
+            if offset is None:
+                return
+            try:
+                app = self.app
+            except Exception:
+                return
+            if hasattr(app, "handle_inspector_click"):
+                app.handle_inspector_click(offset.y, offset.x)
+            event.stop()
+
     class CockpitApp(App[None]):
-        """Delta Cockpit read-only TUI shell (stages 1-2)."""
+        """Delta Cockpit TUI (Tahap A)."""
 
         MAX_STREAM_BUFFER_CHARS = 20_000
         MAX_EVENTS_PER_PUMP = 200
+        SPINNER_FRAMES = "|/-\\"
 
         CSS = """
         Screen {
             layout: vertical;
+            background: #0b1220;
+            color: #e2e8f0;
         }
         #top-bar {
             height: 1;
             width: 100%;
             padding: 0 1;
-            background: $boost;
-            color: $text;
+            background: #0f1b2d;
+            color: #e2e8f0;
+            text-style: bold;
         }
         #workspace {
             height: 1fr;
             width: 100%;
+            background: #0b1220;
         }
         #rail-pane {
-            width: 24;
+            width: 28;
             height: 100%;
-            border: solid $primary;
+            border: solid #1e3a5f;
             padding: 0 1;
+            background: #0f1b2d;
+            color: #e2e8f0;
             overflow-y: auto;
         }
         #transcript-box {
             width: 1fr;
             height: 100%;
             layout: vertical;
+            background: #0b1220;
         }
         #transcript-pane {
             height: 1fr;
             padding: 0 1;
+            background: #0b1220;
+            color: #e2e8f0;
+            scrollbar-size-vertical: 1;
         }
         #stream-live {
             height: auto;
             max-height: 6;
             padding: 0 1;
-            color: $text;
+            background: #0b1220;
+            color: #e2e8f0;
         }
         #inspector-pane {
-            width: 34;
+            width: 38;
             height: 100%;
-            border: solid $primary;
+            border: solid #1e3a5f;
             padding: 0 1;
+            background: #0f1b2d;
+            color: #e2e8f0;
             overflow-y: auto;
         }
-        #composer-row {
-            height: 3;
+        #rail-strip {
+            display: none;
+            height: 1;
             width: 100%;
             padding: 0 1;
+            background: #0f1b2d;
+            color: #e2e8f0;
+        }
+        #palette {
+            display: none;
+            height: auto;
+            max-height: 9;
+            padding: 0 1;
+            background: #0f1b2d;
+            color: #e2e8f0;
+            border-top: solid #1e3a5f;
+        }
+        #palette.palette-open {
+            display: block;
+        }
+        #composer-row {
+            height: 5;
+            width: 100%;
+            padding: 0 1;
+            background: #0b1220;
         }
         #composer {
             width: 1fr;
+            height: 1fr;
+            border: solid #1e3a5f;
+            background: #0f1b2d;
+            color: #e2e8f0;
         }
-        #hint {
+        #composer:focus {
+            border: solid #22d3ee;
+        }
+        #status-bar {
+            height: 2;
+            width: 100%;
             padding: 0 1;
+            background: #0f1b2d;
+            color: #e2e8f0;
         }
         Screen.compact #rail-pane {
-            width: 100%;
-            height: 3;
-            border: none;
-            display: none;
-        }
-        Screen.compact #inspector-pane {
             display: none;
         }
         Screen.compact #rail-strip {
@@ -588,6 +760,9 @@ if _TEXTUAL_AVAILABLE:
             width: 100%;
             height: 1;
             padding: 0 1;
+        }
+        Screen.compact #inspector-pane {
+            display: none;
         }
         Screen.minimal #rail-pane {
             display: none;
@@ -598,18 +773,28 @@ if _TEXTUAL_AVAILABLE:
         Screen.minimal #inspector-pane {
             display: none;
         }
-        #rail-strip {
+        #workspace.inspector-hidden #inspector-pane {
             display: none;
-            height: 1;
+        }
+        #workspace.inspector-overlay #transcript-box {
+            display: none;
+        }
+        #workspace.inspector-overlay #inspector-pane {
+            display: block;
             width: 100%;
-            padding: 0 1;
-            background: $boost;
         }
         """
 
         BINDINGS = [
-            ("ctrl+c", "quit", "Keluar"),
-            ("ctrl+r", "refresh_inspector", "Refresh"),
+            Binding("ctrl+c", "quit", "Keluar", priority=True),
+            Binding("ctrl+b", "toggle_inspector", "Inspector", priority=True),
+            Binding("ctrl+p", "toggle_palette", "Palet", priority=True),
+            Binding("escape", "dismiss_or_cancel", "Batal", priority=True),
+            Binding("ctrl+1", "tab_kapsul", "Kapsul", priority=True, show=False),
+            Binding("ctrl+2", "tab_ledger", "Ledger", priority=True, show=False),
+            Binding("ctrl+3", "tab_receipts", "Receipts", priority=True, show=False),
+            Binding("ctrl+4", "tab_usage", "Usage", priority=True, show=False),
+            Binding("ctrl+r", "refresh_inspector", "Refresh", priority=True, show=False),
         ]
 
         def __init__(
@@ -643,14 +828,33 @@ if _TEXTUAL_AVAILABLE:
             self._streamed_text: str = ""
             self._stream_buffer: str = ""
             self._pump_timer: Any = None
+            self._tick_timer: Any = None
             self._unmounting = False
+            self._widget_ready = False
             self.last_error: str | None = None
+
+            self.layout_tier = "wide"
+            self._tier: str | None = None
+            self._inspector_tab = "Kapsul"
+            self._inspector_wide_open = True
+            self._inspector_overlay_open = False
+
+            self._shown_vault_markers: set[str] = set()
+            self._spinner_index = 0
+            self._busy_started_at: float | None = None
+
+            self.palette_visible = False
+            self.palette_items: list[PaletteCommand] = []
+            self.palette_index = 0
+            self.palette_query = ""
+            self._palette_forced = False
+            self._palette_suppressed_text: str | None = None
 
         # --- lifecycle ----------------------------------------------------
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
-            yield Static("Delta Cockpit", id="top-bar", markup=False)
+            yield Static("DeltaHarness", id="top-bar", markup=False)
             with Horizontal(id="workspace"):
-                yield Static("Delta Rail", id="rail-pane", markup=False)
+                yield Static("TIMELINE", id="rail-pane", markup=False)
                 with Container(id="transcript-box"):
                     yield RichLog(
                         id="transcript-pane",
@@ -662,24 +866,32 @@ if _TEXTUAL_AVAILABLE:
                         highlight=False,
                     )
                     yield Static("", id="stream-live", markup=False)
-                yield Static("Delta Inspector", id="inspector-pane", markup=False)
+                yield InspectorPane("Delta Inspector", id="inspector-pane", markup=False)
             yield Static("", id="rail-strip", markup=False)
+            yield Static("", id="palette", markup=False)
             with Container(id="composer-row"):
-                yield Input(
+                yield CockpitComposer(
                     id="composer",
-                    placeholder="You> ketik prompt, /context, /usage, /exit",
+                    placeholder=(
+                        "Tulis prompt... (Enter kirim, Shift+Enter/Ctrl+J baris "
+                        "baru, / perintah, Ctrl+P palet)"
+                    ),
+                    show_line_numbers=False,
+                    soft_wrap=True,
                 )
-            yield Static(
-                "/context  /usage  /exit", id="hint", markup=False
-            )
+            yield Static("", id="status-bar", markup=False)
 
         def on_mount(self) -> None:
             self._unmounting = False
+            self._widget_ready = True
             self._mount_worker()
             self._apply_layout_for_width(self.size.width)
+            self._render_state_widgets()
+            self._sync_palette()
             self._pump_events()
             self._pump_timer = self.set_interval(0.03, self._pump_events)
-            self.query_one("#composer", Input).focus()
+            self._tick_timer = self.set_interval(0.1, self._tick)
+            self._focus_composer()
 
         def _mount_worker(self) -> None:
             worker = _SessionWorker(
@@ -730,12 +942,15 @@ if _TEXTUAL_AVAILABLE:
 
         def on_unmount(self) -> None:
             self._unmounting = True
-            if self._pump_timer is not None:
-                try:
-                    self._pump_timer.stop()
-                except Exception:
-                    pass
-                self._pump_timer = None
+            self._widget_ready = False
+            for timer in (self._pump_timer, self._tick_timer):
+                if timer is not None:
+                    try:
+                        timer.stop()
+                    except Exception:
+                        pass
+            self._pump_timer = None
+            self._tick_timer = None
             # Consume queued events into state only; widgets are already gone.
             for event in self.adapter.drain():
                 reduce_event(self.state, event)
@@ -762,263 +977,270 @@ if _TEXTUAL_AVAILABLE:
                 tier = "compact"
             else:
                 tier = "minimal"
+            previous = self._tier
+            if previous is not None and tier != previous:
+                self._inspector_overlay_open = False
+                if tier == "wide":
+                    self._inspector_wide_open = True
+            self._tier = tier
             self.layout_tier = tier
-            screen = self.screen
-            screen.set_class(tier == "compact", "compact")
-            screen.set_class(tier == "minimal", "minimal")
-
-        # --- event pump & rendering --------------------------------------
-        def _pump_events(self) -> None:
-            if self._unmounting:
-                return
-            events = self.adapter.drain(self.MAX_EVENTS_PER_PUMP)
-            if not events:
-                return
-            for event in events:
-                reduce_event(self.state, event)
-                self._processed_events.append(event)
             try:
-                for event in events:
-                    self._render_event(event)
-                self._render_state_widgets()
+                screen = self.screen
+                screen.set_class(tier == "compact", "compact")
+                screen.set_class(tier == "minimal", "minimal")
+            except Exception:
+                pass
+            self._refresh_layout_classes()
+
+        def _refresh_layout_classes(self) -> None:
+            try:
+                workspace = self.query_one("#workspace")
             except NoMatches:
-                # The screen may finish unmounting between a timer tick and
-                # its callback during shutdown.
-                self._unmounting = True
+                return
+            wide = self.layout_tier == "wide"
+            workspace.set_class(
+                wide and not self._inspector_wide_open, "inspector-hidden"
+            )
+            workspace.set_class(
+                (not wide) and self._inspector_overlay_open, "inspector-overlay"
+            )
 
-        def _transcript_widget(self) -> Any:
-            return self.query_one("#transcript-pane", RichLog)
+        # --- inspector tabs ----------------------------------------------
+        @property
+        def inspector_tab(self) -> str:
+            return self._inspector_tab
 
-        def _stream_live_text(self) -> str:
-            return self._stream_buffer
+        def set_inspector_tab(self, tab: str, *, open_overlay: bool = False) -> None:
+            self._inspector_tab = render.normalize_inspector_tab(tab)
+            if self.layout_tier == "wide":
+                self._inspector_wide_open = True
+            elif open_overlay:
+                self._inspector_overlay_open = True
+            self._refresh_layout_classes()
+            self._update_inspector_widget()
+            self._focus_composer()
 
-        def _append_stream_delta(self, text: str) -> None:
-            combined = self._stream_buffer + text
-            limit = int(self.MAX_STREAM_BUFFER_CHARS)
-            if limit > 0 and len(combined) > limit:
-                suffix = "… [dipotong]\n"
-                keep = max(1, limit - len(suffix))
-                combined = suffix + combined[-keep:]
-                if len(combined) > limit:
-                    combined = combined[-limit:]
-            self._stream_buffer = combined
+        def handle_inspector_click(self, row: Any, col: Any) -> None:
+            try:
+                row_index = int(row)
+                column = int(col)
+            except (TypeError, ValueError):
+                return
+            if row_index == 0:
+                for label, start, end in render.inspector_tab_layout():
+                    if start <= column < end:
+                        self.set_inspector_tab(label)
+                        return
+            self._focus_composer()
 
-        def _update_stream_live(self) -> None:
-            widget = self.query_one("#stream-live", Static)
-            if self._stream_buffer:
-                widget.update(Text("Assistant> " + self._stream_buffer))
+        def action_toggle_inspector(self) -> None:
+            if self.layout_tier == "wide":
+                self._inspector_wide_open = not self._inspector_wide_open
+            else:
+                self._inspector_overlay_open = not self._inspector_overlay_open
+            self._refresh_layout_classes()
+            self._focus_composer()
+
+        def action_tab_kapsul(self) -> None:
+            self.set_inspector_tab("Kapsul", open_overlay=True)
+
+        def action_tab_ledger(self) -> None:
+            self.set_inspector_tab("Ledger", open_overlay=True)
+
+        def action_tab_receipts(self) -> None:
+            self.set_inspector_tab("Receipts", open_overlay=True)
+
+        def action_tab_usage(self) -> None:
+            self.set_inspector_tab("Usage", open_overlay=True)
+
+        # --- palette ------------------------------------------------------
+        def _composer_widget(self) -> Any:
+            return self.query_one("#composer", CockpitComposer)
+
+        def _composer_text(self) -> str:
+            try:
+                return str(self._composer_widget().text)
+            except Exception:
+                return ""
+
+        def _focus_composer(self) -> None:
+            try:
+                self._composer_widget().focus()
+            except Exception:
+                pass
+
+        def _on_composer_value_changed(self) -> None:
+            self._sync_palette()
+
+        def on_text_area_changed(self, event: Any) -> None:
+            self._sync_palette()
+
+        def _set_palette_state(
+            self, visible: bool, items: list[PaletteCommand], query: str
+        ) -> None:
+            old_names = tuple(command.name for command in self.palette_items)
+            old_query = self.palette_query
+            old_visible = self.palette_visible
+            new_names = tuple(command.name for command in items)
+            self.palette_visible = bool(visible)
+            self.palette_items = list(items) if visible else []
+            self.palette_query = query if visible else ""
+            if not self.palette_visible:
+                self.palette_index = 0
+            elif (
+                not old_visible
+                or new_names != old_names
+                or self.palette_query != old_query
+                or self.palette_index >= len(self.palette_items)
+            ):
+                self.palette_index = 0
+            if self._widget_ready:
+                self._update_palette_widget()
+
+        def _sync_palette(self) -> None:
+            if not self._widget_ready:
+                return
+            text = self._composer_text()
+            if (
+                self._palette_suppressed_text is not None
+                and text != self._palette_suppressed_text
+            ):
+                self._palette_suppressed_text = None
+            visible = False
+            items: list[PaletteCommand] = []
+            query = ""
+            if self._palette_forced:
+                slash_query = palette_query_for_text(text)
+                if slash_query is not None:
+                    items = filter_commands(slash_query)
+                    query = slash_query
+                else:
+                    items = list(COMMANDS)
+                visible = True
+            elif self._palette_suppressed_text == text:
+                visible = False
+            else:
+                slash_query = palette_query_for_text(text)
+                if slash_query is not None and not is_exact_command_text(text):
+                    items = filter_commands(slash_query)
+                    query = slash_query
+                    visible = True
+            self._set_palette_state(visible, items, query)
+
+        def _update_palette_widget(self) -> None:
+            try:
+                widget = self.query_one("#palette", Static)
+            except NoMatches:
+                return
+            widget.set_class(bool(self.palette_visible), "palette-open")
+            if self.palette_visible:
+                widget.update(
+                    render.render_palette(
+                        self.palette_items,
+                        self.palette_index,
+                        self.palette_query,
+                        max_items=5,
+                    )
+                )
             else:
                 widget.update(Text(""))
 
-        def _flush_stream_buffer(self, final_text: str | None = None) -> bool:
-            """Move live streamed text into the bounded RichLog."""
-            if not self._stream_buffer and not final_text:
+        def move_palette_selection(self, delta: int) -> bool:
+            self._sync_palette()
+            if not self.palette_visible or not self.palette_items:
                 return False
-            text = self._stream_buffer
-            if final_text and final_text != text:
-                text = final_text
-            self._stream_buffer = ""
-            self._streamed_text = text
-            self._streaming_entry = None
-            self._update_stream_live()
-            if text:
-                self._transcript_widget().write(Text("Assistant> " + text))
+            count = len(self.palette_items)
+            self.palette_index = (self.palette_index + int(delta)) % count
+            self._update_palette_widget()
+            return True
+
+        def accept_palette_selection(self) -> bool:
+            self._sync_palette()
+            if not self.palette_visible or not self.palette_items:
+                return False
+            index = max(0, min(self.palette_index, len(self.palette_items) - 1))
+            command = self.palette_items[index]
+            completion = command.name
+            if "<" in command.usage:
+                completion += " "
+            self._palette_forced = False
+            self._palette_suppressed_text = None
+            try:
+                composer = self._composer_widget()
+                composer.value = completion
+                composer.focus()
+            except NoMatches:
+                return False
+            self._sync_palette()
+            return True
+
+        def handle_composer_palette_key(self, key: str) -> bool:
+            self._sync_palette()
+            if not self.palette_visible:
+                return False
+            if key in {"up", "down"}:
+                if not self.palette_items:
+                    return False
+                self.move_palette_selection(-1 if key == "up" else 1)
+                return True
+            if key == "tab":
+                if self.palette_items:
+                    self.accept_palette_selection()
                 return True
             return False
 
-        def _render_event(self, event: ev.UIEvent) -> None:
-            pane = self._transcript_widget()
+        def handle_composer_enter(self) -> None:
+            self._sync_palette()
+            text = self._composer_text()
             if (
-                self._stream_buffer
-                and isinstance(
-                    event,
-                    (
-                        ev.UserMessageEvent,
-                        ev.ToolResultEvent,
-                        ev.ReceiptEvent,
-                        ev.WarningEvent,
-                        ev.RouterAttemptEvent,
-                    ),
-                )
+                self.palette_visible
+                and self.palette_items
+                and not is_exact_command_text(text)
             ):
-                self._flush_stream_buffer()
-                self._streamed_text = ""
-            if isinstance(event, ev.UserMessageEvent):
-                self._flush_stream_buffer()
-                self._streamed_text = ""
-                pane.write(Text("You> " + event.text.text, style="bold"))
-            elif isinstance(event, ev.StreamDeltaEvent):
-                self._append_stream_delta(event.text.text)
-                self._update_stream_live()
-            elif isinstance(event, ev.StreamResetEvent):
-                if event.cancelled_partial and self._stream_buffer:
-                    self._append_stream_delta(" [dibatalkan]")
-                self._flush_stream_buffer()
-                self._streamed_text = ""
-            elif isinstance(event, ev.ToolCallEvent):
-                self._flush_stream_buffer()
-                self._streamed_text = ""
-                pane.write(
-                    Text(
-                        f"[tool call {event.tool_name.text}] {event.arguments.text}",
-                        style="cyan",
-                    )
-                )
-            elif isinstance(event, ev.ToolResultEvent):
-                style = "green" if event.ok else "red"
-                label = "result" if event.ok else "result error"
-                pane.write(
-                    Text(
-                        f"[tool {label} {event.tool_name.text}] {event.text.text}",
-                        style=style,
-                    )
-                )
-            elif isinstance(event, ev.ReceiptEvent):
-                pane.write(
-                    Text(f"[receipt] {event.pointer.text}", style="magenta")
-                )
-            elif isinstance(event, ev.WarningEvent):
-                pane.write(
-                    Text(
-                        f"[{event.source}] {event.text.text}",
-                        style="yellow" if event.level != "error" else "red",
-                    )
-                )
-            elif isinstance(event, ev.RouterAttemptEvent):
-                pane.write(Text(f"[router] {event.line.text}", style="yellow"))
-            elif isinstance(event, ev.ReportEvent):
-                self._flush_stream_buffer()
-                self._streamed_text = ""
-                pane.write(
-                    Text(
-                        f"[{event.title.text}]\n{event.text.text}", style="bright_blue"
-                    )
-                )
-            elif isinstance(event, ev.TurnResultEvent):
-                text = event.text.text
-                if event.failed:
-                    self._stream_buffer = ""
-                    self._update_stream_live()
-                    if text:
-                        pane.write(Text(text, style="red"))
-                    self._streamed_text = ""
-                elif event.streamed:
-                    if self._stream_buffer:
-                        self._flush_stream_buffer(text)
-                    elif text and self._streamed_text and text != self._streamed_text:
-                        # e.g. escalation/plan notice already rendered elsewhere.
-                        pane.write(Text(text, style="yellow"))
-                    self._streamed_text = ""
-                else:
-                    self._flush_stream_buffer()
-                    if text:
-                        pane.write(Text("Assistant> " + text))
-                    self._streamed_text = ""
-            elif isinstance(event, ev.StartupErrorEvent):
-                pane.write(Text(event.text.text, style="red"))
-
-        def _render_state_widgets(self) -> None:
-            state = self.state
-            top = self._top_bar_text()
-            self.query_one("#top-bar", Static).update(Text(top, style="bold"))
-            rail = self._rail_text()
-            self.query_one("#rail-pane", Static).update(Text(rail))
-            self.query_one("#rail-strip", Static).update(
-                Text(self._compact_rail_text())
-            )
-            inspector = self._inspector_text()
-            self.query_one("#inspector-pane", Static).update(Text(inspector))
-
-        # --- text builders (pure, testable) ------------------------------
-        def _top_bar_text(self) -> str:
-            state = self.state
-            model = state.model_id or "-"
-            if state.context_tokens is not None and state.context_limit:
-                usage = f"{int(state.context_tokens)}/{int(state.context_limit)}"
-            elif state.context_limit:
-                usage = f"-/{int(state.context_limit)}"
-            else:
-                usage = "-"
-            if state.cache_ratio is not None:
-                cache = f"{state.cache_ratio * 100:.1f}%"
-            else:
-                cache = "tidak diketahui"
-            if state.cost_unknown or state.session_cost_idr is None:
-                cost = "-"
-            else:
-                cost = f"{state.currency} {state.session_cost_idr:,.2f}"
-            status = state.usage_status or "unknown"
-            connection = state.connection or "unknown"
-            busy = "sibuk" if state.busy else "idle"
-            lane = state.lane or "-"
-            return (
-                f"DeltaHarness | {state.session_id or '-'} | {model} | {lane} | "
-                f"{usage} | cache {cache} | {cost} (estimasi) | {status} | "
-                f"koneksi {connection} | {busy}"
-            )
-
-        def _rail_text(self) -> str:
-            lines = ["Delta Rail"]
-            for entry in self.state.rail[-40:]:
-                lines.append(f"{entry.label} {entry.detail}".strip())
-            if len(self.state.rail) > 40:
-                lines.insert(1, f"… {len(self.state.rail) - 40} entri lama")
-            return "\n".join(lines)
-
-        def _compact_rail_text(self) -> str:
-            state = self.state
-            parts = [f"T{state.turn_counter}", f"Epoch {state.epoch_number}"]
-            if state.rail:
-                last = state.rail[-1]
-                parts.append(f"{last.label} {last.detail}".strip())
-            return " | ".join(parts)
-
-        def _inspector_text(self) -> str:
-            state = self.state
-            lines = [
-                "Delta Inspector (read-only)",
-                f"Kapsul: epoch {state.epoch_number} | total {state.inspector_total_tokens} tok",
-                f"  {state.capsule_pinned}",
-                f"  {state.capsule_frozen}",
-                f"  {state.capsule_window}",
-                f"  hash {state.pinned_hash or '-'} | fence {state.fence_tokens}",
-                "Budget:",
-            ]
-            for line in state.budget_lines:
-                lines.append(f"  {line}")
-            lines.append("File Ledger:")
-            if state.file_ledger:
-                for row in state.file_ledger[:10]:
-                    lines.append(
-                        f"  {row.path} [{row.zoom_level}] {row.visible_ranges}"
-                    )
-            else:
-                lines.append("  (kosong)")
-            lines.append("JIT Rules:")
-            for rule in state.jit_rules[:10]:
-                lines.append(f"  {rule}")
-            lines.append("Receipts:")
-            if state.receipts:
-                for receipt in state.receipts[:10]:
-                    lines.append(f"  {receipt}")
-            else:
-                lines.append("  (kosong)")
-            if state.context_text:
-                lines.append("Konteks terakhir:")
-                lines.append(state.context_text)
-            if state.usage_text:
-                lines.append("Usage terakhir:")
-                lines.append(state.usage_text)
-            return "\n".join(lines)
-
-        # --- composer -----------------------------------------------------
-        def on_input_submitted(self, event: Any) -> None:
-            input_widget = self.query_one("#composer", Input)
-            raw = str(event.value or "").strip()
-            input_widget.value = ""
-            if not raw:
+                self.accept_palette_selection()
                 return
-            parsed = parse_slash_command(raw)
+            self.submit_composer_text(text)
+
+        def _close_palette(self) -> bool:
+            if not self.palette_visible:
+                return False
+            self._palette_forced = False
+            self._palette_suppressed_text = self._composer_text()
+            self._sync_palette()
+            return True
+
+        def action_toggle_palette(self) -> None:
+            if self._palette_forced and self.palette_visible:
+                self._palette_forced = False
+                self._palette_suppressed_text = self._composer_text()
+            else:
+                self._palette_forced = True
+                self._palette_suppressed_text = None
+            self._sync_palette()
+            self._focus_composer()
+
+        def action_dismiss_or_cancel(self) -> None:
+            if self._close_palette():
+                return
+            worker = self.worker
+            if worker is not None:
+                worker.cancel_current_turn()
+
+        # --- composer submit ---------------------------------------------
+        def submit_composer_text(self, raw: str) -> None:
+            text = str(raw or "").strip()
+            try:
+                composer = self._composer_widget()
+                composer.value = ""
+                composer.focus()
+            except NoMatches:
+                composer = None
+            self._palette_forced = False
+            self._palette_suppressed_text = None
+            self._sync_palette()
+            if not text:
+                return
+            parsed = parse_slash_command(text)
             if (
                 parsed is not None
                 and parsed[0] in {"/exit", "/quit"}
@@ -1031,9 +1253,339 @@ if _TEXTUAL_AVAILABLE:
             if worker is None:
                 return
             if parsed is not None:
-                worker.command(raw)
+                worker.command(text)
             else:
-                worker.prompt(raw)
+                worker.prompt(text)
+
+        # --- event pump & rendering --------------------------------------
+        def _pump_events(self) -> None:
+            if self._unmounting:
+                return
+            events = self.adapter.drain(self.MAX_EVENTS_PER_PUMP)
+            if not events:
+                return
+            for event in events:
+                reduce_event(self.state, event)
+                self._processed_events.append(event)
+            self._sync_busy_clock()
+            try:
+                for event in events:
+                    self._render_event(event)
+                self._render_state_widgets()
+            except NoMatches:
+                # The screen may finish unmounting between a timer tick and
+                # its callback during shutdown.
+                self._unmounting = True
+
+        def _sync_busy_clock(self) -> None:
+            if self.state.busy:
+                if self._busy_started_at is None:
+                    self._busy_started_at = time.monotonic()
+            else:
+                self._busy_started_at = None
+
+        def _elapsed_seconds(self) -> float | None:
+            if not self.state.busy or self._busy_started_at is None:
+                return None
+            return max(0.0, time.monotonic() - self._busy_started_at)
+
+        def _spinner_frame(self) -> str:
+            frames = self.SPINNER_FRAMES
+            return frames[self._spinner_index % len(frames)]
+
+        def _tick(self) -> None:
+            if self._unmounting:
+                return
+            if not self.state.busy:
+                return
+            self._spinner_index = (self._spinner_index + 1) % len(
+                self.SPINNER_FRAMES
+            )
+            try:
+                self._update_activity_widgets()
+            except NoMatches:
+                self._unmounting = True
+
+        def _update_activity_widgets(self) -> None:
+            state = self.state
+            spinner = self._spinner_frame()
+            elapsed = self._elapsed_seconds()
+            self.query_one("#status-bar", Static).update(
+                render.render_status_bar(
+                    state, spinner=spinner, elapsed_seconds=elapsed
+                )
+            )
+            self.query_one("#rail-strip", Static).update(
+                render.render_rail_strip(
+                    state, spinner=spinner, elapsed_seconds=elapsed
+                )
+            )
+
+        def _transcript_widget(self) -> Any:
+            return self.query_one("#transcript-pane", RichLog)
+
+        def _stream_live_widget(self) -> Any:
+            return self.query_one("#stream-live", Static)
+
+        def _write_block(self, block: Text) -> None:
+            if not str(block):
+                return
+            self._transcript_widget().write(block)
+
+        def _emit_new_vault_markers(self, text: str) -> None:
+            if not text:
+                return
+            new_markers: list[str] = []
+            for match in _VAULT_MARKER_RE.finditer(str(text)):
+                marker = match.group(0)
+                if marker in self._shown_vault_markers:
+                    continue
+                self._shown_vault_markers.add(marker)
+                new_markers.append(marker)
+            if new_markers:
+                self._write_block(render.render_vault_block(new_markers))
+
+        def _stream_live_text(self) -> str:
+            return self._stream_buffer
+
+        def _append_stream_delta(self, text: str) -> None:
+            combined = self._stream_buffer + text
+            limit = int(self.MAX_STREAM_BUFFER_CHARS)
+            if limit > 0 and len(combined) > limit:
+                suffix = "... [dipotong]\n"
+                keep = max(1, limit - len(suffix))
+                combined = suffix + combined[-keep:]
+                if len(combined) > limit:
+                    combined = combined[-limit:]
+            self._stream_buffer = combined
+
+        def _update_stream_live(self) -> None:
+            widget = self._stream_live_widget()
+            if self._stream_buffer:
+                widget.update(render.render_stream_live(self._stream_buffer))
+            else:
+                widget.update(Text(""))
+
+        def _flush_stream_buffer(self, final_text: str | None = None) -> bool:
+            """Move live streamed text into the bounded RichLog."""
+            if not self._stream_buffer and not final_text:
+                self._update_stream_live()
+                return False
+            text = self._stream_buffer
+            if final_text and final_text != text:
+                text = final_text
+            self._stream_buffer = ""
+            self._streamed_text = text
+            self._update_stream_live()
+            if text:
+                self._write_block(render.render_assistant_markdown(text))
+                self._emit_new_vault_markers(text)
+                return True
+            return False
+
+        def _render_event(self, event: ev.UIEvent) -> None:
+            pane = self._transcript_widget()
+            if (
+                self._stream_buffer
+                and isinstance(
+                    event,
+                    (
+                        ev.UserMessageEvent,
+                        ev.ToolCallEvent,
+                        ev.ToolResultEvent,
+                        ev.ReceiptEvent,
+                        ev.WarningEvent,
+                        ev.RouterAttemptEvent,
+                        ev.ReportEvent,
+                    ),
+                )
+            ):
+                self._flush_stream_buffer()
+            if isinstance(event, ev.UserMessageEvent):
+                self._flush_stream_buffer()
+                self._streamed_text = ""
+                self._write_block(render.render_user_block(event.text.text))
+                self._emit_new_vault_markers(event.text.text)
+            elif isinstance(event, ev.StreamDeltaEvent):
+                self._append_stream_delta(event.text.text)
+                self._update_stream_live()
+            elif isinstance(event, ev.StreamResetEvent):
+                if event.cancelled_partial and self._stream_buffer:
+                    self._append_stream_delta(" [dibatalkan]")
+                self._flush_stream_buffer()
+                self._streamed_text = ""
+            elif isinstance(event, ev.ToolCallEvent):
+                self._flush_stream_buffer()
+                self._write_block(
+                    render.render_tool_call_block(
+                        event.tool_name.text, event.arguments.text
+                    )
+                )
+                self._emit_new_vault_markers(event.arguments.text)
+            elif isinstance(event, ev.ToolResultEvent):
+                tool_name = event.tool_name.text
+                text = event.text.text
+                error_code = ""
+                if not event.ok:
+                    error_code, _message = render.parse_tool_error(text)
+                self._write_block(
+                    render.render_tool_result_block(
+                        tool_name,
+                        text,
+                        ok=bool(event.ok),
+                        error_code=error_code,
+                    )
+                )
+                if event.ok and tool_name in _PATCH_TOOLS:
+                    if render.extract_diff_lines(text):
+                        self._write_block(
+                            render.render_diff_block(text, tool_name)
+                        )
+                self._emit_new_vault_markers(text)
+            elif isinstance(event, ev.ReceiptEvent):
+                self._write_block(
+                    render.render_receipt_block(
+                        event.receipt_id.text,
+                        event.pointer.text,
+                        event.tool_name.text,
+                    )
+                )
+                self._emit_new_vault_markers(event.pointer.text)
+            elif isinstance(event, ev.WarningEvent):
+                self._write_block(
+                    render.render_warning_block(
+                        event.source, event.text.text, level=event.level
+                    )
+                )
+                self._emit_new_vault_markers(event.text.text)
+            elif isinstance(event, ev.RouterAttemptEvent):
+                self._write_block(
+                    render.render_router_block(
+                        event.kind.text, event.line.text
+                    )
+                )
+                self._emit_new_vault_markers(event.line.text)
+            elif isinstance(event, ev.ReportEvent):
+                self._flush_stream_buffer()
+                self._write_block(
+                    render.render_report_block(
+                        event.title.text, event.text.text, kind=event.kind
+                    )
+                )
+                self._emit_new_vault_markers(event.text.text)
+            elif isinstance(event, ev.TurnResultEvent):
+                text = event.text.text
+                if event.failed:
+                    self._flush_stream_buffer()
+                    self._update_stream_live()
+                    self._streamed_text = ""
+                    if text:
+                        source = (
+                            "guard"
+                            if text.lower().startswith(("loop guard", "guard:"))
+                            else "session"
+                        )
+                        self._write_block(
+                            render.render_warning_block(
+                                source, text, level="error"
+                            )
+                        )
+                        self._emit_new_vault_markers(text)
+                elif event.streamed:
+                    if self._stream_buffer:
+                        self._flush_stream_buffer(text)
+                    elif (
+                        text
+                        and self._streamed_text
+                        and text != self._streamed_text
+                    ):
+                        # e.g. escalation/plan notice already rendered elsewhere.
+                        self._write_block(
+                            render.render_warning_block("catatan", text)
+                        )
+                    self._streamed_text = ""
+                else:
+                    if self._stream_buffer:
+                        self._flush_stream_buffer(text or None)
+                    elif text and text != self._streamed_text:
+                        self._write_block(
+                            render.render_assistant_markdown(text)
+                        )
+                        self._emit_new_vault_markers(text)
+                    self._streamed_text = ""
+            elif isinstance(event, ev.StartupErrorEvent):
+                self._write_block(render.render_startup_error(event.text.text))
+
+        def _update_inspector_widget(self) -> None:
+            try:
+                self.query_one("#inspector-pane", Static).update(
+                    render.render_inspector(self.state, self._inspector_tab)
+                )
+            except NoMatches:
+                pass
+
+        def _render_state_widgets(self) -> None:
+            state = self.state
+            spinner = self._spinner_frame()
+            elapsed = self._elapsed_seconds()
+            self.query_one("#top-bar", Static).update(
+                render.render_top_bar(state)
+            )
+            self.query_one("#rail-pane", Static).update(
+                render.render_timeline(state)
+            )
+            self.query_one("#rail-strip", Static).update(
+                render.render_rail_strip(
+                    state, spinner=spinner, elapsed_seconds=elapsed
+                )
+            )
+            self.query_one("#inspector-pane", Static).update(
+                render.render_inspector(state, self._inspector_tab)
+            )
+            self.query_one("#status-bar", Static).update(
+                render.render_status_bar(
+                    state, spinner=spinner, elapsed_seconds=elapsed
+                )
+            )
+            self._update_palette_widget()
+
+        # --- text builders (pure, testable) ------------------------------
+        def _top_bar_text(self) -> str:
+            return str(render.render_top_bar(self.state))
+
+        def _rail_text(self) -> str:
+            return str(render.render_timeline(self.state))
+
+        def _compact_rail_text(self) -> str:
+            return str(
+                render.render_rail_strip(
+                    self.state,
+                    spinner=self._spinner_frame(),
+                    elapsed_seconds=self._elapsed_seconds(),
+                )
+            )
+
+        def _inspector_text(self) -> str:
+            return str(render.render_inspector(self.state, self._inspector_tab))
+
+        def _status_bar_text(self) -> str:
+            return str(
+                render.render_status_bar(
+                    self.state,
+                    spinner=self._spinner_frame(),
+                    elapsed_seconds=self._elapsed_seconds(),
+                )
+            )
+
+        def _palette_text(self) -> str:
+            return str(
+                render.render_palette(
+                    self.palette_items,
+                    self.palette_index,
+                    self.palette_query,
+                    max_items=5,
+                )
+            )
 
 
 # Imported lazily at call sites to avoid a hard cli -> tui.app dependency.

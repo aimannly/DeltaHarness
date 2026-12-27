@@ -257,6 +257,310 @@ def test_reducer_truncates_long_error_and_report_text() -> None:
     assert len(state.usage_text) == 500  # full scrubbed report kept for inspector
 
 
+def test_reducer_tracks_zoom_patch_jit_errors_secrets_and_turns() -> None:
+    vault = make_vault()
+    state = CockpitState()
+    reduce_event(
+        state,
+        ev.UserMessageEvent(
+            text=vault.scrub("audit [SEC_1] [REF:src/a.py:1-2]"),
+            lane=vault.scrub("executor"),
+        ),
+    )
+    reduce_event(
+        state,
+        ev.UserMessageEvent(
+            text=vault.scrub("ulang [SEC_1] [REF:src/a.py:1-2]"),
+            lane=vault.scrub("executor"),
+        ),
+    )
+    assert state.secret_handles == ["[SEC_1]"]
+    assert sum(1 for entry in state.rail if entry.kind == "secret") == 1
+    assert sum(1 for entry in state.rail if entry.kind == "ref") == 1
+
+    reduce_event(
+        state,
+        ev.ToolCallEvent(
+            call_id=vault.scrub("z1"),
+            tool_name=vault.scrub("read_zoom"),
+            arguments=vault.scrub('{"path":"src/a.py","level":"L2"}'),
+            lane=vault.scrub("executor"),
+        ),
+    )
+    zoom = [entry for entry in state.rail if entry.kind == "zoom"]
+    assert [(entry.label, entry.detail) for entry in zoom] == [
+        ("zoom", "src/a.py L2")
+    ]
+    reduce_event(
+        state,
+        ev.ToolResultEvent(
+            call_id=vault.scrub("z1"),
+            tool_name=vault.scrub("read_zoom"),
+            text=vault.scrub("isi [SEC_2] [REF:src/a.py:1-2]"),
+            ok=True,
+            lane=vault.scrub("executor"),
+        ),
+    )
+    assert state.secret_handles == ["[SEC_1]", "[SEC_2]"]
+
+    reduce_event(
+        state,
+        ev.ToolCallEvent(
+            call_id=vault.scrub("p1"),
+            tool_name=vault.scrub("patch_symbol"),
+            arguments=vault.scrub('{"path":"src/a.py","symbol_name":"add"}'),
+            lane=vault.scrub("executor"),
+        ),
+    )
+    reduce_event(
+        state,
+        ev.ToolResultEvent(
+            call_id=vault.scrub("p1"),
+            tool_name=vault.scrub("patch_symbol"),
+            text=vault.scrub("patched src/a.py::add\n-old\n+new"),
+            ok=True,
+            lane=vault.scrub("executor"),
+        ),
+    )
+    patch = [entry for entry in state.rail if entry.kind == "patch"]
+    assert [(entry.label, entry.detail) for entry in patch] == [
+        ("patch", "src/a.py::add (+1 -1)")
+    ]
+
+    for call_id, tool_name in (("w1", "write_file"), ("s1", "shell")):
+        reduce_event(
+            state,
+            ev.ToolCallEvent(
+                call_id=vault.scrub(call_id),
+                tool_name=vault.scrub(tool_name),
+                arguments=vault.scrub('{"path":"../x.txt"}'),
+                lane=vault.scrub("executor"),
+            ),
+        )
+    reduce_event(
+        state,
+        ev.ToolResultEvent(
+            call_id=vault.scrub("w1"),
+            tool_name=vault.scrub("write_file"),
+            text=vault.scrub('{"error":"path_denied","message":"outside"}'),
+            ok=False,
+            lane=vault.scrub("executor"),
+        ),
+    )
+    reduce_event(
+        state,
+        ev.ToolResultEvent(
+            call_id=vault.scrub("s1"),
+            tool_name=vault.scrub("shell"),
+            text=vault.scrub(
+                '{"error":"confirmation_denied","message":"manual"}'
+            ),
+            ok=False,
+            lane=vault.scrub("executor"),
+        ),
+    )
+    assert state.path_denied_count == 1
+    results = [
+        entry for entry in state.transcript if entry.kind == "tool_result"
+    ]
+    assert [(entry.tool_name, entry.error_code, entry.ok) for entry in results[-2:]] == [
+        ("write_file", "path_denied", False),
+        ("shell", "confirmation_denied", False),
+    ]
+    rail_results = [
+        entry for entry in state.rail if entry.kind == "tool_result"
+    ]
+    assert (rail_results[-2].error_code, rail_results[-2].ok) == (
+        "path_denied",
+        False,
+    )
+
+    reduce_event(
+        state,
+        ev.TurnResultEvent(
+            text=vault.scrub("selesai"),
+            streamed=False,
+            failed=False,
+            lane=vault.scrub("executor"),
+        ),
+    )
+    assert state.turn_status[2] is True
+    assert state.last_turn_ok is True
+    assert state.connection == "ok"
+    assert any(
+        entry.kind == "turn" and entry.label == "T2" and entry.ok is True
+        for entry in state.rail
+    )
+
+    snapshot = ev.InspectionSnapshotEvent(
+        capsule_pinned=vault.scrub("Pinned 1 tok"),
+        capsule_frozen=vault.scrub("Frozen 2 tok"),
+        capsule_window=vault.scrub("Window 3 tok"),
+        pinned_hash=vault.scrub("hash"),
+        epoch_number=2,
+        context_limit=120_000,
+        fence_tokens=100_000,
+        total_tokens=6,
+        budget_lines=(vault.scrub("Cache hit: 40.0%"),),
+        file_ledger=(
+            ev.FileLedgerRow(
+                path=vault.scrub("src/a.py"),
+                visible_ranges=vault.scrub("1-2"),
+                zoom_level=vault.scrub("L2"),
+            ),
+        ),
+        jit_rules=(
+            vault.scrub("aktif 2 / tersedia 4"),
+            vault.scrub("python-safe-edit"),
+            vault.scrub("(catatan)"),
+            vault.scrub("js-safe-edit"),
+        ),
+        receipts=(vault.scrub("RCPT-01 | x: 1 line"),),
+        context_text=vault.scrub("konteks"),
+        usage_text=vault.scrub("usage"),
+    )
+    assert state.snapshot_received is False
+    reduce_event(state, snapshot)
+    reduce_event(state, snapshot)
+    assert state.snapshot_received is True
+    assert state.jit_active_count == 2
+    assert state.jit_available_count == 4
+    assert state.jit_cards == ["python-safe-edit", "js-safe-edit"]
+    jit_entries = [entry for entry in state.rail if entry.kind == "jit"]
+    assert len(jit_entries) == 1
+    assert jit_entries[0].detail == (
+        "aktif 2 / tersedia 4: python-safe-edit, js-safe-edit"
+    )
+
+    reduce_event(
+        state,
+        ev.WarningEvent(
+            text=vault.scrub("Budget 80% task terpakai"),
+            source="budget",
+            level="warning",
+        ),
+    )
+    assert state.transcript[-1].kind == "warning"
+    assert state.transcript[-1].title == "budget"
+    assert any(entry.kind == "warning" for entry in state.rail)
+
+    reduce_event(
+        state,
+        ev.UserMessageEvent(
+            text=vault.scrub("tugas gagal"), lane=vault.scrub("executor")
+        ),
+    )
+    reduce_event(
+        state,
+        ev.TurnResultEvent(
+            text=vault.scrub("Loop Guard: error berulang pada tool"),
+            streamed=False,
+            failed=True,
+            lane=vault.scrub("executor"),
+        ),
+    )
+    assert state.turn_status[3] is False
+    assert state.last_failed is True
+    assert state.last_turn_ok is False
+    assert state.transcript[-1].kind == "error"
+    assert any(
+        entry.kind == "loop_guard"
+        and entry.label == "Loop Guard"
+        and entry.ok is False
+        for entry in state.rail
+    )
+
+
+def test_reducer_does_not_duplicate_answer_after_report_event() -> None:
+    vault = make_vault()
+    state = CockpitState()
+    reduce_event(
+        state,
+        ev.UserMessageEvent(text=vault.scrub("halo"), lane=vault.scrub("executor")),
+    )
+    reduce_event(
+        state,
+        ev.StreamDeltaEvent(text=vault.scrub("jawaban akhir"), lane=vault.scrub("executor")),
+    )
+    reduce_event(state, ev.BusyEvent(busy=False))
+    reduce_event(
+        state,
+        ev.ReportEvent(
+            title=vault.scrub("Ringkasan tugas"),
+            text=vault.scrub("Total: 100 token"),
+            kind="report",
+        ),
+    )
+    reduce_event(
+        state,
+        ev.TurnResultEvent(
+            text=vault.scrub("jawaban akhir"),
+            streamed=True,
+            failed=False,
+            lane=vault.scrub("executor"),
+        ),
+    )
+    assistants = [e for e in state.transcript if e.kind == "assistant"]
+    assert [entry.text for entry in assistants] == ["jawaban akhir"]
+    assert assistants[0].streaming is False
+    assert any(entry.kind == "report" for entry in state.transcript)
+    # A later streamed turn starts clean instead of reusing the old answer.
+    reduce_event(
+        state,
+        ev.UserMessageEvent(text=vault.scrub("lagi"), lane=vault.scrub("executor")),
+    )
+    reduce_event(
+        state,
+        ev.StreamDeltaEvent(text=vault.scrub("jawaban baru"), lane=vault.scrub("executor")),
+    )
+    reduce_event(
+        state,
+        ev.ReportEvent(
+            title=vault.scrub("Ringkasan tugas"),
+            text=vault.scrub("Total: 200 token"),
+            kind="report",
+        ),
+    )
+    reduce_event(
+        state,
+        ev.TurnResultEvent(
+            text=vault.scrub("jawaban baru"),
+            streamed=False,
+            failed=False,
+            lane=vault.scrub("executor"),
+        ),
+    )
+    assistants = [e for e in state.transcript if e.kind == "assistant"]
+    assert [entry.text for entry in assistants] == [
+        "jawaban akhir",
+        "jawaban baru",
+    ]
+
+
+def test_reducer_cancel_warning_marks_current_turn_failed() -> None:
+    vault = make_vault()
+    state = CockpitState()
+    reduce_event(
+        state,
+        ev.UserMessageEvent(text=vault.scrub("lambat"), lane=vault.scrub("executor")),
+    )
+    reduce_event(
+        state,
+        ev.WarningEvent(
+            text=vault.scrub("Turn dibatalkan oleh pengguna (Esc)."),
+            source="session",
+            level="warning",
+        ),
+    )
+    assert state.last_failed is True
+    assert state.last_turn_ok is False
+    assert state.turn_status[1] is False
+    turn_entry = next(entry for entry in state.rail if entry.kind == "turn")
+    assert turn_entry.ok is False
+    assert state.transcript[-1].kind == "warning"
+    assert "dibatalkan" in state.transcript[-1].text
+
+
 def test_adapter_extracts_receipt_markers_and_clears_scrubs() -> None:
     vault = make_vault()
     text = (

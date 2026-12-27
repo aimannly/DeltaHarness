@@ -7,6 +7,7 @@ from :mod:`delta_harness.tui.events`; raw strings are rejected.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 
@@ -25,9 +26,45 @@ __all__ = [
 _DEFAULT_MAX_TRANSCRIPT_ENTRIES = 200
 _DEFAULT_MAX_TRANSCRIPT_CHARS = 100_000
 _DEFAULT_MAX_RAIL_ENTRIES = 200
-_TRUNCATED_SUFFIX = "\n… [dipotong]"
+_TRUNCATED_SUFFIX = "\n... [dipotong]"
 
 _MARKER_RE = re.compile(r"(\[REF:[^\]]+\]|\[SEC_\d+\])")
+_JIT_HEADER_RE = re.compile(r"aktif\s+(\d+)\s*/\s*tersedia\s+(\d+)")
+_PATCH_TOOLS = {"patch_symbol", "write_file", "replace_text"}
+_PATCH_DIFF_PREFIX = "... diff truncated"
+
+
+def _parse_json_object(text: str) -> dict[str, object] | None:
+    try:
+        value = json.loads(str(text or ""))
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _tool_error_code(text: str) -> str:
+    payload = _parse_json_object(text)
+    if payload is None:
+        return ""
+    return str(payload.get("error") or "").strip()
+
+
+def _tool_arguments(arguments: str) -> dict[str, object]:
+    payload = _parse_json_object(arguments)
+    return payload or {}
+
+
+def _diff_counts(text: str) -> tuple[int, int]:
+    plus = 0
+    minus = 0
+    for raw in str(text or "").splitlines():
+        if raw.startswith(_PATCH_DIFF_PREFIX):
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            plus += 1
+        elif raw.startswith("-") and not raw.startswith("---"):
+            minus += 1
+    return plus, minus
 
 
 def _text(value: object, *, field_name: str = "text") -> str:
@@ -61,6 +98,12 @@ class TranscriptEntry:
     text: str
     title: str = ""
     streaming: bool = False
+    ok: bool | None = None
+    error_code: str = ""
+    tool_name: str = ""
+    call_id: str = ""
+    turn: int = 0
+    epoch: int = 0
 
 
 @dataclass
@@ -68,6 +111,10 @@ class RailEntry:
     kind: str
     label: str
     detail: str = ""
+    turn: int = 0
+    epoch: int = 0
+    ok: bool | None = None
+    error_code: str = ""
 
 
 @dataclass(frozen=True)
@@ -107,7 +154,11 @@ class CockpitState:
     context_tokens: int | None = None
     cache_ratio: float | None = None
     last_failed: bool = False
+    last_turn_ok: bool | None = None
     turn_counter: int = 0
+    turn_status: dict[int, bool] = field(default_factory=dict)
+    path_denied_count: int = 0
+    secret_handles: list[str] = field(default_factory=list)
 
     # Transcript and rail (bounded)
     transcript: list[TranscriptEntry] = field(default_factory=list)
@@ -126,11 +177,18 @@ class CockpitState:
     budget_lines: list[str] = field(default_factory=list)
     file_ledger: list[FileLine] = field(default_factory=list)
     jit_rules: list[str] = field(default_factory=list)
+    jit_active_count: int | None = None
+    jit_available_count: int | None = None
+    jit_cards: list[str] = field(default_factory=list)
     receipts: list[str] = field(default_factory=list)
     context_text: str = ""
     usage_text: str = ""
+    snapshot_received: bool = False
 
     _seen_markers: set[str] = field(default_factory=set, repr=False)
+    _tool_calls: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
+    _last_jit_signature: tuple[object, ...] | None = field(default=None, repr=False)
+    _streamed_this_turn: str = field(default="", repr=False)
 
     # --- bounded storage helpers ------------------------------------------
     def _trim_transcript(self) -> None:
@@ -159,6 +217,12 @@ class CockpitState:
         *,
         title: str = "",
         streaming: bool = False,
+        ok: bool | None = None,
+        error_code: str = "",
+        tool_name: str = "",
+        call_id: str = "",
+        turn: int | None = None,
+        epoch: int | None = None,
     ) -> None:
         if (
             kind != "assistant"
@@ -174,12 +238,36 @@ class CockpitState:
                 text=_clip(text, limit),
                 title=title,
                 streaming=streaming,
+                ok=ok,
+                error_code=error_code,
+                tool_name=tool_name,
+                call_id=call_id,
+                turn=self.turn_counter if turn is None else turn,
+                epoch=self.epoch_number if epoch is None else epoch,
             )
         )
         self._trim_transcript()
 
-    def _add_rail(self, kind: str, label: str, detail: str = "") -> None:
-        self.rail.append(RailEntry(kind=kind, label=label, detail=detail))
+    def _add_rail(
+        self,
+        kind: str,
+        label: str,
+        detail: str = "",
+        *,
+        ok: bool | None = None,
+        error_code: str = "",
+    ) -> None:
+        self.rail.append(
+            RailEntry(
+                kind=kind,
+                label=label,
+                detail=detail,
+                turn=self.turn_counter,
+                epoch=self.epoch_number,
+                ok=ok,
+                error_code=error_code,
+            )
+        )
         if self.max_rail_entries > 0:
             while len(self.rail) > self.max_rail_entries:
                 self.rail.pop(0)
@@ -195,6 +283,7 @@ class CockpitState:
                 self._add_rail("ref", marker)
             else:
                 self._add_rail("secret", marker)
+                self.secret_handles.append(marker)
 
     def _append_stream(self, text: str) -> None:
         if self.transcript and self.transcript[-1].kind == "assistant" and self.transcript[-1].streaming:
@@ -208,8 +297,10 @@ class CockpitState:
                 if len(combined) > limit:
                     combined = combined[-limit:]
             self.transcript[-1].text = combined
+            self._streamed_this_turn = combined
             return
         self._append_assistant(text, streaming=True)
+        self._streamed_this_turn = text
 
     def _append_assistant(self, text: str, *, streaming: bool) -> None:
         self._add_transcript("assistant", text, streaming=streaming)
@@ -230,6 +321,34 @@ class CockpitState:
         self._trim_transcript()
         return True
 
+    def _apply_jit_snapshot(self) -> None:
+        active: int | None = None
+        available: int | None = None
+        cards: list[str] = []
+        if self.jit_rules:
+            match = _JIT_HEADER_RE.search(self.jit_rules[0])
+            if match is not None:
+                active = int(match.group(1))
+                available = int(match.group(2))
+                cards = [
+                    rule.strip()
+                    for rule in self.jit_rules[1:]
+                    if rule.strip() and not rule.strip().startswith("(")
+                ]
+        self.jit_active_count = active
+        self.jit_available_count = available
+        self.jit_cards = cards
+        if active is None:
+            return
+        signature = (active, available, tuple(cards))
+        if signature == self._last_jit_signature:
+            return
+        self._last_jit_signature = signature
+        detail = f"aktif {active} / tersedia {available}"
+        if cards:
+            detail += ": " + ", ".join(cards[:4])
+        self._add_rail("jit", "JIT", detail, ok=True)
+
     # --- reducer -----------------------------------------------------------
     def apply(self, event: object) -> "CockpitState":
         if isinstance(event, ev.SessionInfoEvent):
@@ -244,10 +363,11 @@ class CockpitState:
         if isinstance(event, ev.UserMessageEvent):
             text = _text(event.text, field_name="text")
             self.lane = _text(event.lane, field_name="lane")
+            self._streamed_this_turn = ""
             self.turn_counter += 1
             self._add_transcript("user", text)
-            self._add_markers(text)
             self._add_rail("turn", f"T{self.turn_counter}", text.splitlines()[0][:60] if text else "")
+            self._add_markers(text)
             return self
 
         if isinstance(event, ev.StreamDeltaEvent):
@@ -272,6 +392,7 @@ class CockpitState:
                         last.text = body + suffix
                     last.streaming = False
             self._add_rail("reset", "dibatalkan" if event.cancelled_partial else "reset", reason)
+            self._streamed_this_turn = ""
             return self
 
         if isinstance(event, ev.ToolCallEvent):
@@ -280,8 +401,23 @@ class CockpitState:
             arguments = _text(event.arguments, field_name="arguments")
             self.lane = _text(event.lane, field_name="lane")
             self._finalize_streaming()
-            self._add_transcript("tool_call", f"{tool_name}({arguments})", title=tool_name)
+            self._tool_calls[call_id] = (tool_name, arguments)
+            self._add_transcript(
+                "tool_call",
+                f"{tool_name}({arguments})",
+                title=tool_name,
+                tool_name=tool_name,
+                call_id=call_id,
+            )
             self._add_rail("tool", tool_name, f"{call_id} {arguments[:80]}".strip())
+            if tool_name == "read_zoom":
+                args = _tool_arguments(arguments)
+                path = str(args.get("path") or "").strip()
+                level = str(args.get("level") or "").strip()
+                detail = " ".join(part for part in (path, level) if part)
+                if not detail:
+                    detail = arguments[:80]
+                self._add_rail("zoom", "zoom", detail, ok=True)
             self._add_markers(arguments)
             return self
 
@@ -290,12 +426,48 @@ class CockpitState:
             tool_name = _text(event.tool_name, field_name="tool_name")
             text = _text(event.text, field_name="text")
             self.lane = _text(event.lane, field_name="lane")
-            self._add_transcript("tool_result", text, title=tool_name)
+            error_code = "" if event.ok else _tool_error_code(text)
+            if error_code == "path_denied":
+                self.path_denied_count += 1
+            call_info = self._tool_calls.pop(call_id, None)
+            args_text = call_info[1] if call_info is not None else ""
+            self._add_transcript(
+                "tool_result",
+                text,
+                title=tool_name,
+                ok=bool(event.ok),
+                error_code=error_code,
+                tool_name=tool_name,
+                call_id=call_id,
+            )
             self._add_rail(
                 "tool_result",
                 tool_name,
-                f"{call_id} ok" if event.ok else f"{call_id} error",
+                call_id,
+                ok=bool(event.ok),
+                error_code=error_code,
             )
+            if event.ok and tool_name in _PATCH_TOOLS:
+                args = _tool_arguments(args_text)
+                path = str(args.get("path") or "").strip()
+                header = text.splitlines()[0].strip() if text else ""
+                plus, minus = _diff_counts(text)
+                if tool_name == "patch_symbol" and header.startswith("patched "):
+                    detail = header[len("patched ") :].strip()
+                else:
+                    detail = path or header
+                if plus or minus:
+                    detail = f"{detail} (+{plus} -{minus})".strip()
+                if detail:
+                    self._add_rail("patch", "patch", detail, ok=True)
+            elif event.ok and not error_code and text:
+                header = text.splitlines()[0].strip()
+                if header.startswith("patched "):
+                    target = header[len("patched ") :].strip()
+                    plus, minus = _diff_counts(text)
+                    if plus or minus:
+                        target = f"{target} (+{plus} -{minus})".strip()
+                    self._add_rail("patch", "patch", target, ok=True)
             self._add_markers(text)
             return self
 
@@ -309,12 +481,26 @@ class CockpitState:
             if receipt_line not in self.receipts:
                 self.receipts.insert(0, receipt_line)
                 del self.receipts[30:]
+            self._add_transcript(
+                "receipt", pointer or receipt_id, title=receipt_id, ok=True
+            )
             self._add_rail("receipt", receipt_id, line)
             return self
 
         if isinstance(event, ev.WarningEvent):
             text = _text(event.text, field_name="text")
             kind = "error" if event.level == "error" else "warning"
+            if "dibatalkan oleh pengguna" in text.lower() and self.turn_counter:
+                self.turn_status[self.turn_counter] = False
+                self.last_turn_ok = False
+                self.last_failed = True
+                for entry in reversed(self.rail):
+                    if (
+                        entry.kind == "turn"
+                        and entry.label == f"T{self.turn_counter}"
+                    ):
+                        entry.ok = False
+                        break
             self._add_transcript(kind, text, title=event.source)
             self._add_rail(kind, event.source, text.splitlines()[0][:80] if text else "")
             self._add_markers(text)
@@ -386,15 +572,24 @@ class CockpitState:
             text = _text(event.text, field_name="text")
             self.lane = _text(event.lane, field_name="lane")
             self.last_failed = bool(event.failed)
+            self.last_turn_ok = not bool(event.failed)
             self.busy = False
+            if self.turn_counter:
+                self.turn_status[self.turn_counter] = not bool(event.failed)
+                for entry in reversed(self.rail):
+                    if entry.kind == "turn" and entry.label == f"T{self.turn_counter}":
+                        entry.ok = not bool(event.failed)
+                        break
             if event.failed:
                 lowered = text.lower()
                 if "9router error" in lowered or "router" in lowered:
                     self.connection = "error"
             else:
                 self.connection = "ok"
+            streamed_text = self._streamed_this_turn
             had_stream = self._finalize_streaming(None)
-            streamed_text = self.transcript[-1].text if had_stream else ""
+            if not streamed_text and had_stream:
+                streamed_text = self.transcript[-1].text
             if event.failed:
                 if text:
                     last_error = (
@@ -404,15 +599,26 @@ class CockpitState:
                     )
                     if last_error != text:
                         self._add_transcript("error", text, title="session")
-                        self._add_markers(text)
+                    self._add_markers(text)
+                    first_line = text.splitlines()[0].strip()[:120]
+                    if first_line.lower().startswith("loop guard"):
+                        self._add_rail(
+                            "loop_guard",
+                            "Loop Guard",
+                            first_line,
+                            ok=False,
+                        )
+                    elif first_line:
+                        self._add_rail("error", "session", first_line, ok=False)
             elif event.streamed:
-                if text and had_stream and text != streamed_text:
+                if text and streamed_text and text != streamed_text:
                     self._add_transcript("assistant", text, title="notice")
                     self._add_markers(text)
                 # Non-streaming plans/reports are already rendered via ReportEvent.
             else:
-                if not had_stream and text:
+                if text and text != streamed_text:
                     self._append_assistant(text, streaming=False)
+            self._streamed_this_turn = ""
             return self
 
         if isinstance(event, ev.BusyEvent):
@@ -457,11 +663,13 @@ class CockpitState:
             self.jit_rules = [
                 _text(rule, field_name="jit_rules") for rule in event.jit_rules
             ]
+            self._apply_jit_snapshot()
             self.receipts = [
                 _text(receipt, field_name="receipts") for receipt in event.receipts
             ]
             self.context_text = _text(event.context_text, field_name="context_text")
             self.usage_text = _text(event.usage_text, field_name="usage_text")
+            self.snapshot_received = True
             return self
 
         raise TypeError(f"unsupported cockpit event: {type(event).__name__}")

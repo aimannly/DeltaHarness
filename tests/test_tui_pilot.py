@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -16,8 +18,10 @@ from textual.widgets import RichLog
 
 from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.config import load_config
-from delta_harness.router import NineRouterClient
+from delta_harness.router import NineRouterClient, UsageMetrics
 from delta_harness.tui import events as ev
+from delta_harness.tui import palette as palette_mod
+from delta_harness.tui import render
 from delta_harness.tui.app import CockpitApp
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
@@ -871,5 +875,528 @@ def test_pilot_ctrl_c_during_request_cancels_worker_and_closes_session(
     asyncio.run(run())
     assert app.worker is not None
     assert not app.worker._thread.is_alive()
+
+
+def test_pilot_multiline_composer_shift_enter_and_ctrl_j_submit(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-multiline"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        return _json_response(body["model"], "diterima")
+
+    app = _make_app(tmp_path, handler, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.focus()
+            composer.value = "baris satu"
+            await pilot.press("shift+enter")
+            await pilot.press(
+                "b", "a", "r", "i", "s", "space", "d", "u", "a"
+            )
+            await pilot.press("ctrl+j")
+            await pilot.press(
+                "b", "a", "r", "i", "s", "space", "t", "i", "g", "a"
+            )
+            assert composer.text == "baris satu\nbaris dua\nbaris tiga"
+            assert composer.value == composer.text
+            assert calls == []
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and any(
+                    e.kind == "assistant" and "diterima" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert composer.text == ""
+            assert len(calls) == 1
+            user_messages = [
+                str(message.get("content"))
+                for message in calls[0]["messages"]
+                if message.get("role") == "user"
+            ]
+            assert any(
+                "baris satu\nbaris dua\nbaris tiga" in content
+                for content in user_messages
+            )
+            transcript = app.query_one("#transcript-pane", RichLog)
+            rendered = "\n".join(strip.text for strip in transcript.lines)
+            assert "baris satu" in rendered
+            assert "baris dua" in rendered
+            assert "baris tiga" in rendered
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
+
+
+def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-palette"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        return _json_response(body["model"], "tidak dipanggil")
+
+    app = _make_app(tmp_path, handler, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            palette_widget = app.query_one("#palette")
+            composer.focus()
+            await pilot.press("slash")
+            await pilot.pause(0.05)
+            assert app.palette_visible is True
+            assert palette_widget.has_class("palette-open")
+            assert [c.name for c in app.palette_items] == list(
+                palette_mod.command_names()
+            )
+            assert "/context" in str(palette_widget.render())
+            assert "/planner" in str(palette_widget.render())
+            assert "... 9 perintah berikutnya" in str(palette_widget.render())
+            # All listed commands are real commands (unique, start with '/').
+            assert len(palette_mod.COMMANDS) == 14
+            assert all(c.name.startswith("/") for c in app.palette_items)
+            await pilot.press("c", "o")
+            await pilot.pause(0.05)
+            assert composer.text == "/co"
+            assert app.palette_query == "co"
+            assert [c.name for c in app.palette_items] == ["/context", "/exit"]
+            assert app.palette_index == 0
+            await pilot.press("enter")
+            await pilot.pause(0.05)
+            assert composer.text == "/context"
+            assert app.palette_visible is False
+            assert palette_widget.has_class("palette-open") is False
+            assert calls == []
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: any(e.kind == "context" for e in app.state.transcript),
+                pilot,
+            )
+            assert calls == []
+            # Ctrl+P opens the full palette even with an empty composer.
+            await pilot.press("ctrl+p")
+            await pilot.pause(0.05)
+            assert app.palette_visible is True
+            assert len(app.palette_items) == 14
+            assert "9 perintah berikutnya" in str(palette_widget.render())
+            await pilot.press("down")
+            await pilot.pause(0.05)
+            assert app.palette_index == 1
+            await pilot.press("escape")
+            await pilot.pause(0.05)
+            assert app.palette_visible is False
+            assert app.palette_index == 0
+            assert composer.text == ""
+            # Tab completes the selected command and closes the palette.
+            await pilot.press("ctrl+p")
+            await pilot.pause(0.05)
+            for _ in range(7):
+                await pilot.press("down")
+            await pilot.pause(0.05)
+            assert app.palette_items[app.palette_index].name == "/revise"
+            await pilot.press("tab")
+            await pilot.pause(0.05)
+            assert composer.text == "/revise "
+            assert app.palette_visible is False
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
+
+
+def test_pilot_inspector_tabs_toggle_click_and_responsive_overlay(
+    tmp_path: Path,
+) -> None:
+    session_id = "S-pilot-inspector"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        return _json_response(body["model"], "ok")
+
+    app = _make_app(tmp_path, handler, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            inspector = app.query_one("#inspector-pane")
+            transcript_box = app.query_one("#transcript-box")
+            workspace = app.query_one("#workspace")
+            assert app.layout_tier == "wide"
+            assert inspector.display is True
+            await pilot.press("ctrl+b")
+            await pilot.pause(0.1)
+            assert inspector.display is False
+            assert workspace.has_class("inspector-hidden") is True
+            assert app._inspector_wide_open is False
+            await pilot.press("ctrl+b")
+            await pilot.pause(0.1)
+            assert inspector.display is True
+            assert workspace.has_class("inspector-hidden") is False
+            for key, tab, marker in (
+                ("ctrl+2", "Ledger", "File Ledger"),
+                ("ctrl+3", "Receipts", "Receipts"),
+                ("ctrl+4", "Usage", "Konteks"),
+                ("ctrl+1", "Kapsul", "Kapsul 3-layer"),
+            ):
+                await pilot.press(key)
+                await pilot.pause(0.05)
+                assert app.inspector_tab == tab
+                assert inspector.display is True
+                assert marker in str(inspector.render())
+            # Click the Usage tab on the tab bar row.
+            usage_start = next(
+                start
+                for label, start, _end in render.inspector_tab_layout()
+                if label == "Usage"
+            )
+            await pilot.click(
+                "#inspector-pane", offset=(2 + usage_start + 1, 1)
+            )
+            await pilot.pause(0.1)
+            assert app.inspector_tab == "Usage"
+            # Compact: inspector is an overlay over the transcript.
+            await pilot.resize_terminal(100, 24)
+            await pilot.pause(0.2)
+            assert app.layout_tier == "compact"
+            assert inspector.display is False
+            assert transcript_box.display is True
+            assert workspace.has_class("inspector-overlay") is False
+            await pilot.press("ctrl+2")
+            await pilot.pause(0.1)
+            assert app.inspector_tab == "Ledger"
+            assert inspector.display is True
+            assert transcript_box.display is False
+            assert workspace.has_class("inspector-overlay") is True
+            await pilot.press("ctrl+b")
+            await pilot.pause(0.1)
+            assert inspector.display is False
+            assert transcript_box.display is True
+            assert workspace.has_class("inspector-overlay") is False
+            # Minimal: overlay works, and resizing tiers resets it.
+            await pilot.resize_terminal(70, 24)
+            await pilot.pause(0.2)
+            assert app.layout_tier == "minimal"
+            assert app.query_one("#rail-pane").display is False
+            assert app.query_one("#rail-strip").display is False
+            await pilot.press("ctrl+1")
+            await pilot.pause(0.1)
+            assert inspector.display is True
+            assert transcript_box.display is False
+            await pilot.press("ctrl+3")
+            await pilot.pause(0.1)
+            assert app.inspector_tab == "Receipts"
+            await pilot.resize_terminal(130, 30)
+            await pilot.pause(0.2)
+            assert app.layout_tier == "wide"
+            assert inspector.display is True
+            assert transcript_box.display is True
+            assert app.query_one("#rail-pane").display is True
+            assert workspace.has_class("inspector-overlay") is False
+            assert workspace.has_class("inspector-hidden") is False
+            composer = app.query_one("#composer")
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
+
+
+class _SlowThenFastClient:
+    """First request blocks until cancelled; later requests answer instantly."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.started = threading.Event()
+        self.cancelled = threading.Event()
+        self.close_calls = 0
+
+    async def chat(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if len(self.calls) == 1:
+            self.started.set()
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
+            raise AssertionError("slow request unexpectedly completed")
+        usage = UsageMetrics(
+            input_tokens=4000,
+            cached_tokens=800,
+            cache_write_tokens=0,
+            output_tokens=20,
+            usage_status="exact",
+            t_miss=3200,
+        )
+        return SimpleNamespace(
+            content="jawaban cepat", tool_calls=None, usage=usage
+        )
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+def test_pilot_escape_cancels_turn_shows_spinner_and_accepts_next_prompt(
+    tmp_path: Path,
+) -> None:
+    client = _SlowThenFastClient()
+    session_id = "S-pilot-cancel-esc"
+    app = _make_app_with_client(tmp_path, client, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "lambat"
+            await pilot.press("enter")
+            await _wait_until(lambda: client.started.is_set(), pilot)
+            assert app.state.busy is True
+            frames = {app._spinner_frame()}
+            for _ in range(5):
+                await pilot.pause(0.12)
+                frames.add(app._spinner_frame())
+            assert len(frames) >= 2
+            assert app.state.busy is True
+            status = str(app.query_one("#status-bar").render())
+            assert "bekerja" in status
+            assert "Esc batalkan" in status
+            match = re.search(r"bekerja (\d+\.\d)s", status)
+            assert match is not None
+            assert float(match.group(1)) >= 0.2
+            await pilot.press("escape")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and any(
+                    "dibatalkan oleh pengguna" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert client.cancelled.is_set()
+            assert len(client.calls) == 1
+            assert client.close_calls == 0
+            assert app.worker is not None
+            assert app.worker._thread.is_alive()
+            assert app.state.last_failed is True
+            assert app.state.last_turn_ok is False
+            assert app.state.turn_status[1] is False
+            finished_status = str(app.query_one("#status-bar").render())
+            assert "siap" in finished_status
+            assert "Esc batalkan" not in finished_status
+            transcript = app.query_one("#transcript-pane", RichLog)
+            rendered = "\n".join(strip.text for strip in transcript.lines)
+            assert "Turn dibatalkan oleh pengguna (Esc)." in rendered
+            # The worker keeps accepting prompts after the cancellation.
+            composer.value = "cepat"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and 2 in app.state.turn_status
+                and any(
+                    e.kind == "assistant" and "jawaban cepat" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.3)
+            assert len(client.calls) == 2
+            assert client.close_calls == 0
+            assert app.state.last_failed is False
+            assert app.state.turn_status[2] is True
+            assistants = [
+                e.text for e in app.state.transcript if e.kind == "assistant"
+            ]
+            assert assistants == ["jawaban cepat"]
+            assert any(
+                e.kind == "report" and "Ringkasan tugas" in e.title
+                for e in app.state.transcript
+            )
+            rendered = "\n".join(
+                strip.text
+                for strip in app.query_one(
+                    "#transcript-pane", RichLog
+                ).lines
+            )
+            assert rendered.count("jawaban cepat") == 1
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
+    assert app.worker is not None
+    assert not app.worker._thread.is_alive()
+
+
+def test_pilot_path_denied_and_patch_diff_render_clearly(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "mod.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
+    tool_calls = [
+        {
+            "id": "call-path",
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "arguments": json.dumps(
+                    {"path": "../escape.txt", "content": "x"}
+                ),
+            },
+        },
+        {
+            "id": "call-patch",
+            "type": "function",
+            "function": {
+                "name": "patch_symbol",
+                "arguments": json.dumps(
+                    {
+                        "path": "mod.py",
+                        "symbol_name": "add",
+                        "new_code_or_diff": (
+                            "def add(a, b):\n    return a * b\n"
+                        ),
+                    }
+                ),
+            },
+        },
+    ]
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-path-diff"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return _json_response(body["model"], "", tool_calls=tool_calls)
+        return _json_response(body["model"], "selesai cek")
+
+    app = _make_app(
+        tmp_path, handler, session_id=session_id, workspace=ws
+    )
+
+    async def run() -> None:
+        async with app.run_test(size=(140, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "cek path dan patch"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and len(calls) >= 2
+                and any(
+                    e.kind == "assistant" and "selesai cek" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert len(calls) == 2
+            assert not (tmp_path / "escape.txt").exists()
+            assert "a * b" in (ws / "mod.py").read_text(encoding="utf-8")
+            tool_messages = {
+                message.get("tool_call_id"): str(message.get("content"))
+                for message in calls[1]["messages"]
+                if message.get("role") == "tool"
+            }
+            assert "path_denied" in tool_messages["call-path"]
+            assert "patched mod.py::add" in tool_messages["call-patch"]
+            assert app.state.path_denied_count == 1
+            results = [
+                e
+                for e in app.state.transcript
+                if e.kind == "tool_result"
+            ]
+            by_tool = {entry.tool_name: entry for entry in results}
+            assert by_tool["write_file"].error_code == "path_denied"
+            assert by_tool["write_file"].ok is False
+            assert by_tool["patch_symbol"].ok is True
+            rendered = "\n".join(
+                strip.text
+                for strip in app.query_one(
+                    "#transcript-pane", RichLog
+                ).lines
+            )
+            assert "[tool error write_file] path_denied" in rendered
+            assert "Path ditolak" in rendered
+            assert "DIFF patch_symbol (+1 -1)" in rendered
+            assert "-    return a + b" in rendered
+            assert "+    return a * b" in rendered
+            timeline = str(app.query_one("#rail-pane").render())
+            assert "patch mod.py::add (+1 -1)" in timeline
+            status = str(app.query_one("#status-bar").render())
+            assert "Konteks" in status
+            assert "cache" in status
+            assert "estimasi Rp" in status
+            assert "usage:" in status
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
+
+
+def test_pilot_planner_switch_updates_top_bar_badge(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-planner"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        return _json_response(body["model"], "tidak dipanggil")
+
+    app = _make_app(tmp_path, handler, session_id=session_id)
+
+    async def run() -> None:
+        async with app.run_test(size=(120, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            top_bar = app.query_one("#top-bar")
+            composer = app.query_one("#composer")
+            assert "EXEC" in str(top_bar.render())
+            assert app.state.lane == "executor"
+            composer.value = "/planner"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.lane == "planner"
+                and "PLAN" in str(top_bar.render()),
+                pilot,
+            )
+            await pilot.pause(0.1)
+            assert "Lane Planner aktif" in "\n".join(
+                e.text for e in app.state.transcript
+            )
+            assert calls == []
+            composer.value = "/executor"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.lane == "executor"
+                and "EXEC" in str(top_bar.render()),
+                pilot,
+            )
+            await pilot.pause(0.1)
+            assert "Lane Executor aktif" in "\n".join(
+                e.text for e in app.state.transcript
+            )
+            assert calls == []
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
 
 

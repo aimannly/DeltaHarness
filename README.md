@@ -12,7 +12,7 @@ usage `/usage` (FR-14), kesadaran token/budget (FR-16..20), dual-lane
 Planner–Executor dengan plan approval dan eskalasi (FR-28/29), subagent eksplorasi
 `/explore` (FR-13), handoff/checkpoint via `worker_free` (FR-10/26), serta
 auto-learnings dengan promotion gate (FR-27), dan Delta Cockpit TUI read-only
-opsional (FR-32 Tahap 1–2, extra `tui`).
+opsional (FR-32 Tahap A, extra `tui`).
 
 ## Prasyarat
 
@@ -57,7 +57,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**710 passed, 4 skipped**.
+**735 passed, 4 skipped**.
 
 ## Menjalankan CLI/TUI
 
@@ -244,7 +244,7 @@ uv run delta-harness usage --days 1 --today 2026-12-24 --rate 16000
   `LocalTokenVault` sebagai kandidat redaksi dengan perlindungan write-back
   origin-aware; file hilang atau regex/TOML invalid diabaikan.
 
-## Delta Cockpit TUI (FR-32, Tahap 1–2)
+## Delta Cockpit TUI (FR-32, Tahap A)
 
 Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif.
 `delta-harness tui` menjalankan shell Textual read-only di `src/delta_harness/tui/`:
@@ -260,29 +260,50 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
 - **Worker thread khusus**: `HarnessSession` (termasuk SQLite) dibuat, dipakai,
   dan ditutup di satu thread; UI menerima event lewat queue thread-safe dan
   memompa maksimal 200 event per tick agar tetap responsif saat streaming.
-- **Layout**: lebar ≥120 kolom menampilkan Delta Rail + Transcript + Delta
-  Inspector berdampingan; 80–119 kolom menyembunyikan Inspector dan menampilkan
-  Rail sebagai strip ringkas; <80 kolom hanya Transcript + Composer.
-- **Top Bar, Delta Rail, Transcript, Delta Inspector read-only** menampilkan
-  sesi, model/lane, konteks `input/limit`, cache hit, estimasi biaya, status
-  usage/koneksi, kapsul 3-layer, budget, File Ledger, JIT rules, receipt,
-  ringkasan `/context` dan `/usage`.
-- **Composer satu baris** mengirim prompt, `/context`, `/usage [1|7|14|30]`, dan
-  `/exit`; slash command lain yang dikenal tetap diteruskan ke sesi.
-- **Keamanan**: semua teks dinamis di-escape (Textual `Text`, `markup=False`),
-  streaming melewati scrub/drain yang mencegah secret terpotong antar-chunk,
-  dan konfirmasi shell/path terproteksi selalu **ditolak** di tahap ini.
-- **Belum ada (Tahap 3–5)**: composer multiline + history + palette, modal
-  konfirmasi/approve, cancel kerja, pencarian transcript, tema, dan deep
-  inspector interaktif.
+- **Top Bar**: nama DeltaHarness, badge lane `EXEC`/`PLAN`, sesi, model, epoch,
+  dan status 9Router (`ok`/`retry`/`error`/`tidak diketahui`) dari state nyata.
+- **TIMELINE (Delta Rail)**: per turn dan epoch menampilkan tool call/result,
+  zoom (`read_zoom`), `[REF:]`, `[SEC_XX]`, receipt, patch (`patch_symbol`,
+  `write_file`, `replace_text`), JIT rules (aktif/tersedia, tanpa duplikasi),
+  retry/fallback, peringatan budget/cache, Loop Guard, dan pembatalan.
+- **Transcript**: blok user, tool, Token Vault, receipt, diff berwarna, jawaban
+  Markdown yang di-escape aman, peringatan, ringkasan tugas (`ReportEvent`),
+  serta error `path_denied`/`confirmation_denied` yang jelas; jawaban akhir
+  tidak terduplikasi setelah ringkasan tugas.
+- **Delta Inspector read-only** bertab `Kapsul`/`Ledger`/`Receipts`/`Usage`
+  (`Ctrl+1..4`, klik tab, `Ctrl+B` toggle): kapsul 3-layer, total/fence token,
+  hash, budget/cache, File Ledger, JIT rules, receipt, Token Vault, ringkasan
+  `/context` dan `/usage`.
+- **Layout responsif**: ≥120 kolom menampilkan Rail + Transcript + Inspector
+  berdampingan; 80–119 kolom menyembunyikan Rail/Inspector dengan strip ringkas
+  dan Inspector overlay penuh saat dibuka; <80 kolom hanya Transcript/Composer
+  dengan Inspector overlay; perpindahan tier mereset overlay.
+- **Composer multiline** (`CockpitComposer`): `Enter` mengirim,
+  `Shift+Enter`/`Ctrl+J`/`Ctrl+Enter` menambah baris baru. Palet `/` dan `Ctrl+P`
+  hanya berisi 14 perintah yang benar-benar ada (`/context`, `/usage`, `/plan`,
+  `/build`, `/planner`, `/executor`, `/swap`, `/revise`, `/cancel`, `/handoff`,
+  `/new`, `/explore`, `/learnings`, `/exit`); `Up`/`Down` memilih, `Tab`/`Enter`
+  melengkapi, `Esc` menutup palet.
+- **Status bar**: bar konteks, cache hit, estimasi biaya Rp, turn, status usage,
+  plus spinner ASCII dan lama waktu saat sibuk. `Esc` membatalkan turn aktif
+  tanpa menutup sesi/klien (`Turn dibatalkan oleh pengguna (Esc).`) dan prompt
+  berikutnya tetap bisa dikirim.
+- **Keamanan**: semua teks dinamis di-escape (Textual `Text`, `markup=False`,
+  ASCII-safe), streaming melewati scrub/drain yang mencegah secret terpotong
+  antar-chunk, dan konfirmasi shell/path terproteksi selalu **ditolak** di tahap
+  ini.
+- **Belum ada (Tahap B)**: modal konfirmasi/approve shell & path terproteksi
+  (default Tolak) dan kartu rencana (Approve `/build`, Revisi `/revise`, Batal
+  `/cancel`).
 
 ## Belum diimplementasikan / batasan
 
 - **FR-25 — License Gate & BYOK Isolation**: berstatus **Ditunda** di PRD dan
   memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
 - Fitur `v0.5` (`/mode`, Workflow Runner) dan `v0.6` (multi-agent blackboard,
-  file mutex lock) belum ada; **Delta Cockpit TUI** baru Tahap 1–2 (lihat
-  bagian di atas), Tahap 3–5 belum diimplementasikan.
+  file mutex lock) belum ada; **Delta Cockpit TUI** baru Tahap A (lihat bagian
+  di atas), Tahap B (modal konfirmasi/approval dan kartu rencana) belum
+  diimplementasikan.
 - Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
   versi dependency belum diotomatiskan.
 - Gate benchmark live `v0.1`–`v0.4` belum tercatat lolos; benchmark mock selalu
@@ -447,6 +468,7 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 | `src/delta_harness/tools/` | `path_guard`, `receipts`, `files`, `shell`, `schemas`, `ast_zoom`, `read_zoom`, `patch_symbol`, `ripgrep` |
 | `src/delta_harness/guard.py` | FR-11: budget, loop guard, pagar konteks, normalisasi error |
 | `src/delta_harness/cli.py` | CLI/TUI single-lane, resume sesi, Meter Token, `/usage`, `/context`, export |
+| `src/delta_harness/tui/` | Delta Cockpit Textual opsional: events, adapter, reducer, palette, render, app (Tahap A) |
 | `benchmarks/bench_ab.py` | Benchmark A/B/C (mock & live) |
 | `benchmarks/bench_compare.py` | Benchmark 3-harness × 3 skenario (mock & live, Gate v0.1) |
 | `benchmarks/compare_*.py` | Fixture + pytest asli, adapter/provisioning OpenCode 2.6.4/DCP 3.2.2, agregasi & Gate |
