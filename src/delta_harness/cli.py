@@ -25,7 +25,14 @@ from delta_harness import __version__, awareness, usage as usage_mod
 from delta_harness.compiler import jit_rules, memory as memory_mod, repo_map
 from delta_harness.compiler.precompile import collect_precompile_metrics
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
-from delta_harness.config import find_config, load_config
+from delta_harness.config import (
+    ConfigError,
+    ResolvedConfig,
+    find_config,
+    load_config,
+    parse_jsonc,
+    resolve_config,
+)
 from delta_harness.guard import (
     BudgetGuard,
     GuardViolation,
@@ -3685,25 +3692,25 @@ class HarnessSession:
 def _resolve_config_option(
     config: Path | None,
 ) -> tuple[dict[str, Any], Path]:
-    if config is not None:
-        path = Path(config).resolve()
-        return load_config(path), path
-    found = find_config()
-    if found is None:
-        raise FileNotFoundError("harness.config.json not found")
-    resolved = found.resolve()
-    return load_config(resolved), resolved
+    resolved = _resolve_config(config)
+    return resolved.data, resolved.path
+
+
+def _resolve_config(config: Path | None) -> ResolvedConfig:
+    return resolve_config(config)
 
 
 def _print_status(
     console: Console, config_path: Path | None, model_override: str | None
 ) -> None:
     try:
-        cfg, path = _resolve_config_option(config_path)
+        resolved = _resolve_config(config_path)
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Config error: {exc}[/red]")
         raise typer.Exit(code=1)
-    workspace = path.parent
+    cfg = resolved.data
+    path = resolved.path
+    workspace = resolved.workspace
     models_cfg = cfg.get("models", {}) or {}
     role = str(models_cfg.get("default_single_lane_role", "executor") or "executor")
     try:
@@ -3737,6 +3744,7 @@ def _print_status(
     lines = [
         f"DeltaHarness v{__version__}",
         f"Config: {path}",
+        f"Config source: {resolved.source_label}",
         f"Workspace: {workspace}",
         f"Model aktif ({role}): {model_id}",
         f"Gateway: {gateway_cfg.get('base_url', 'http://localhost:20128/v1')} "
@@ -3753,7 +3761,7 @@ def _print_status(
 @app.command("status")
 def status_command(
     config: Optional[Path] = typer.Option(
-        None, "--config", help="Path to harness.config.json."
+        None, "--config", help="Path to harness.config.json(c)."
     ),
     model: Optional[str] = typer.Option(
         None, "--model", "-m", help="Override the active model id."
@@ -3766,7 +3774,7 @@ def status_command(
 @app.command("info")
 def info_command(
     config: Optional[Path] = typer.Option(
-        None, "--config", help="Path to harness.config.json."
+        None, "--config", help="Path to harness.config.json(c)."
     ),
     model: Optional[str] = typer.Option(
         None, "--model", "-m", help="Override the active model id."
@@ -3774,6 +3782,252 @@ def info_command(
 ) -> None:
     """Alias for status."""
     _print_status(Console(), config, model)
+
+
+_INIT_CONFIG_TEMPLATE = '''{
+  // DeltaHarness project config (single source; global config is not merged).
+  // Keep API keys out of this file: use {env:NAME} or `delta-harness connect`
+  // with {auth:name}.
+  "providers": {
+    "9router": {
+      "preset": "9router",
+      "type": "openai-compatible",
+      "base_url": "http://localhost:20128/v1",
+      "api_key": "{env:NINE_ROUTER_API_KEY}",
+      "gateway_prompt_buffer_tokens": 2000,
+    },
+    "openai": {
+      "preset": "openai",
+      "type": "openai-compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "{env:OPENAI_API_KEY}",
+    },
+    "anthropic": {
+      "preset": "anthropic",
+      "type": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "api_key": "{env:ANTHROPIC_API_KEY}",
+    },
+    // Other presets: gemini, openrouter, deepseek, groq, mistral, ollama, custom
+  },
+  "models": {
+    "default_single_lane_role": "executor",
+    "planner": {
+      "provider": "9router",
+      "id": "kenari/deepseek-v4-1-flash-1214",
+      "context_limit": 120000,
+      "output_limit": 16000,
+      "reasoning_effort": "high",
+      "currency": "IDR",
+      "price_miss_per_1m": 3250,
+      "price_hit_per_1m": 95,
+      "price_write_per_1m": 0,
+      "price_out_per_1m": 6000,
+      "fallback": "kenari/glm-5-3-flash",
+    },
+    "executor": {
+      "provider": "9router",
+      "id": "kenari/muse-ember-1-1",
+      "context_limit": 120000,
+      "output_limit": 16000,
+      "reasoning_effort": "low",
+      "currency": "IDR",
+      "price_miss_per_1m": 1500,
+      "price_hit_per_1m": 50,
+      "price_write_per_1m": 0,
+      "price_out_per_1m": 5500,
+      "fallback": "kenari/deepseek-v4-1-flash-1214",
+    },
+    "worker_free": [
+      "deepseek-v4.1-flash-free",
+      "oc/muse-ember-1.1-free",
+    ],
+  },
+  "planner_executor": {
+    "require_plan_approval": true,
+    "max_plan_tokens": 800,
+    "escalate_after_same_error": 2,
+    "max_escalations": 2,
+    "read_only_planner": true,
+    "separate_context_lanes": true,
+  },
+  "memory": {
+    "checkpoint_file": "AGENTS_CHECKPOINT.md",
+    "checkpoint_max_tokens": 600,
+    "checkpoint_max_lines": 60,
+    "checkpoint_read_once_ttl": true,
+    "learnings_file": "AGENT_LEARNINGS.md",
+    "learnings_max_active_rules": 30,
+    "learnings_promote_after_hits": 2,
+    "learnings_graduate_tier0_hits": 3,
+    "learnings_evict_days": 60,
+    "learnings_jit_top_k": 5,
+    "net_memory_roi_max_pct": 3.0,
+  },
+  "guard": {
+    "max_turns_per_task": 30,
+    "max_tokens_per_task": 500000,
+    "max_same_error": 3,
+    "max_tokens_per_day": 2000000,
+    "deny_paths": ["**/.env*", "**/*.pem", "**/*.key", "**/credentials/**", "**/.ssh/**", "**/.aws/**", "**/.npmrc", "**/.git-credentials", "**/.netrc", "**/*.pfx", "**/*.tfstate*"],
+  },
+  "runtime": {
+    "default_mode": "coding",
+    "approval_policy": "workspace_auto",
+    "global_usage_db": "D:/.delta_harness/global_usage.db",
+    "max_concurrent_subagents": 3,
+  },
+  "ledger": {
+    "db_path": ".delta_harness/ledger.db",
+    "safety_margin_tokens": 4000,
+    "auto_promote_after_rehydrates": 2,
+  },
+  "tool_output": {
+    "max_lines_raw": 200,
+    "max_bytes_raw": 10000,
+    "receipt_preview_lines": 3,
+    "precompile_json_to_tsv": true,
+  },
+  "watcher_ignore": ["**/__pycache__/**", "**/.delta_harness/**", "**/.git/**", "**/.venv/**", "**/node_modules/**", "**/*.log", "**/*.png", "**/*.jpg", "**/*.bak"],
+  "jit_rules": {
+    "sources": ["AGENTS.md", "SECURITY.md", "AGENT_LEARNINGS.md", "AGENTS_CHECKPOINT.md"],
+    "default_always_on": ["AGENTS.md#core"],
+  },
+  "vault": {
+    "enabled": true,
+    "redact_entropy_min_hex": 3.0,
+    "redact_entropy_min_base64": 4.5,
+    "custom_patterns_file": ".delta_harness/vault_patterns.toml",
+  },
+}
+'''
+
+
+@app.command("init")
+def init_command(
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing config."),
+    as_json: bool = typer.Option(
+        False, "--json", help="Create harness.config.json instead of .jsonc."
+    ),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Explicit destination config path."
+    ),
+) -> None:
+    """Create a starter project config (JSONC with comments)."""
+    console = Console()
+    directory = Path.cwd().resolve()
+    target = (
+        Path(config).resolve()
+        if config is not None
+        else directory / ("harness.config.json" if as_json else "harness.config.jsonc")
+    )
+    existing = _list_existing_configs(config, directory)
+    if target.exists() and not force:
+        console.print(f"Config sudah ada: {target} (gunakan --force untuk menimpa).")
+        raise typer.Exit(code=1)
+    if not target.exists() and existing and not force:
+        console.print(
+            "Config proyek sudah ada: "
+            + ", ".join(str(item) for item in existing)
+            + " (gunakan --force untuk menimpa)."
+        )
+        raise typer.Exit(code=1)
+    if force:
+        other = (
+            directory / "harness.config.json"
+            if target.name == "harness.config.jsonc"
+            else directory / "harness.config.jsonc"
+        )
+        if other.is_file() and other != target:
+            try:
+                other.unlink()
+            except OSError:
+                pass
+    content = _INIT_CONFIG_TEMPLATE
+    if as_json or target.suffix.lower() == ".json":
+        content = json.dumps(
+            parse_jsonc(_INIT_CONFIG_TEMPLATE, source="template"), indent=2
+        ) + "\n"
+    else:
+        content = content.rstrip() + "\n"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    try:
+        resolve_config(target)
+    except ConfigError as exc:
+        console.print(f"Config tidak valid: {exc}")
+        raise typer.Exit(code=1)
+    console.print(f"Config dibuat: {target}")
+    console.print("Sumber: project")
+
+
+def _list_existing_configs(
+    explicit: Path | None, directory: Path
+) -> list[Path]:
+    if explicit is not None:
+        return []
+    return [
+        directory / name
+        for name in ("harness.config.jsonc", "harness.config.json")
+        if (directory / name).is_file()
+    ]
+
+
+@app.command("config")
+def config_command(
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json(c)."
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Override the active model id."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON metadata."),
+) -> None:
+    """Show which config source/path is currently active."""
+    console = Console()
+    try:
+        resolved = _resolve_config(config)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"Config error: {exc}", markup=False, highlight=False)
+        raise typer.Exit(code=1)
+    cfg = resolved.data
+    if as_json:
+        payload = {
+            "active": True,
+            "path": str(resolved.path),
+            "source": resolved.source,
+            "source_label": resolved.source_label,
+            "workspace": str(resolved.workspace),
+            "providers": sorted((cfg.get("providers") or {}).keys())
+            if isinstance(cfg.get("providers"), Mapping)
+            else ["9router (legacy gateway)"],
+        }
+        console.print(
+            json.dumps(payload, indent=2, sort_keys=True),
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        return
+    models_cfg = cfg.get("models", {}) or {}
+    role = str(models_cfg.get("default_single_lane_role", "executor") or "executor")
+    try:
+        binding = resolve_model_binding(cfg, role, model_override=model)
+        model_id = binding.model_id
+        provider = binding.provider
+    except ValueError:
+        model_id = "tidak diketahui"
+        provider = "tidak diketahui"
+    lines = [
+        f"Config aktif: {resolved.path}",
+        f"Sumber: {resolved.source_label}",
+        f"Workspace: {resolved.workspace}",
+        f"Provider aktif: {provider}",
+        f"Model aktif ({role}): {model_id}",
+    ]
+    console.print(
+        "\n".join(lines), markup=False, highlight=False, soft_wrap=True
+    )
 
 
 @app.command("export")
@@ -3797,10 +4051,11 @@ def export_command(
     """Export scrubbed turns per lane, file hashes and receipt outputs."""
     console = Console()
     try:
-        cfg, config_path = _resolve_config_option(config)
+        resolved = _resolve_config(config)
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Config error: {exc}[/red]")
         raise typer.Exit(code=1)
+    cfg, config_path = resolved.data, resolved.path
 
     if ledger is not None:
         ledger_path = Path(ledger)
@@ -3809,7 +4064,7 @@ def export_command(
         raw_path = ledger_cfg.get("db_path", ".delta_harness/ledger.db")
         ledger_path = Path(raw_path)
         if not ledger_path.is_absolute():
-            ledger_path = config_path.parent / ledger_path
+            ledger_path = resolved.workspace / ledger_path
     if not ledger_path.is_file():
         console.print(f"[red]Ledger DB not found: {ledger_path}[/red]")
         raise typer.Exit(code=1)
@@ -3843,7 +4098,7 @@ def export_command(
 
 def _resolve_usage_db_path(
     cfg: Mapping[str, Any],
-    config_path: Path,
+    workspace_or_config_path: Path,
     usage_db: Path | None,
 ) -> Path | None:
     if usage_db is not None:
@@ -3854,7 +4109,7 @@ def _resolve_usage_db_path(
         return None
     path = Path(str(raw))
     if not path.is_absolute():
-        path = config_path.parent / path
+        path = workspace_or_config_path / path
     return path
 
 
@@ -3888,10 +4143,11 @@ def usage_command(
     """Show token/cost usage for 1/7/14/30 days or export CSV (FR-14)."""
     console = Console()
     try:
-        cfg, config_path = _resolve_config_option(config)
+        resolved = _resolve_config(config)
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Config error: {exc}[/red]")
         raise typer.Exit(code=1)
+    cfg, config_path = resolved.data, resolved.path
 
     if days not in usage_mod.SUPPORTED_USAGE_DAYS:
         console.print(
@@ -3908,7 +4164,7 @@ def usage_command(
         console.print(f"[red]Tanggal tidak valid: {exc}[/red]")
         raise typer.Exit(code=1)
 
-    path = _resolve_usage_db_path(cfg, config_path, usage_db)
+    path = _resolve_usage_db_path(cfg, resolved.workspace, usage_db)
     if path is None:
         console.print(
             "[red]Global usage DB tidak dikonfigurasi "
@@ -4010,11 +4266,17 @@ def run_session(
     """Run a CLI session; separated from Typer so tests can inject a client."""
     console = console or Console()
     try:
-        cfg, path = _resolve_config_option(config_path)
+        resolved = _resolve_config(config_path)
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Config error: {exc}[/red]")
         return 1, ""
-    ws = Path(workspace).resolve() if workspace is not None else path.parent
+    cfg = resolved.data
+    path = resolved.path
+    ws = (
+        Path(workspace).resolve()
+        if workspace is not None
+        else resolved.workspace
+    )
     interactive = (not non_interactive) and prompt is None
     try:
         session = HarnessSession(

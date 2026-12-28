@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import IO, Any
 from urllib.parse import unquote
 
-from delta_harness.config import find_config, load_config
+from delta_harness.config import find_config, load_raw_config
 
 __all__ = [
     "PathCheckResult",
@@ -293,7 +293,7 @@ class PathGuard:
         path = Path(config_path) if config_path is not None else find_config()
         if path is None:
             raise FileNotFoundError("harness.config.json not found")
-        config = load_config(path)
+        config = load_raw_config(path)
         workspace = root if root is not None else path.parent
         return cls(workspace, config=config)
 
