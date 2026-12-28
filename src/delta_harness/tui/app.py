@@ -2605,6 +2605,7 @@ if _TEXTUAL_AVAILABLE:
                 md = markdown.strip()
                 if md and (buffer == md or md in buffer or buffer in md):
                     self._stream_buffer = ""
+                    self._streamed_text = markdown
                     self._update_stream_live()
                 else:
                     self._flush_stream_buffer()

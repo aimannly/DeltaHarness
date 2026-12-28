@@ -663,7 +663,8 @@ def test_reducer_snapshot_layer_tokens_and_gateway_endpoint() -> None:
     assert state.tool_schema_tokens == 50
     kapsul = str(render.render_inspector(state, "Kapsul"))
     assert "hash hash-ful" in kapsul
-    assert "sys + tool schema dikirim (4 schema)  150 tok" in kapsul
+    assert "sys + tool schema dikirim" in kapsul
+    assert "4 schema · 150 tok" in kapsul
     assert "repo L0 + ledger  200 tok" in kapsul
     assert "turn delta + rcpt  300 tok" in kapsul
     assert "Total: 600 / 120k (0%)" in kapsul

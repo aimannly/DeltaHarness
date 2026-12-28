@@ -476,8 +476,14 @@ def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:
 
     kapsul = str(render.render_inspector(state, "Kapsul"))
     assert "1. Pinned   hash abcdef12" in kapsul
-    assert "sys + tool schema dikirim (9 schema)  5.2k tok" in kapsul
+    assert "sys + tool schema dikirim" in kapsul
+    assert "9 schema · 5.2k tok" in kapsul
     assert "status: IMMUTABLE √" in kapsul
+    # Narrow inspector label lines must fit 33 columns without folding.
+    for line in kapsul.splitlines():
+        if "Pinned" in line or "schema" in line or "tok" in line:
+            if line.strip().startswith(("1. Pinned", "sys +", "9 schema", "status:")):
+                assert len(line) <= 33, line
     assert "2. Frozen   epoch #2" in kapsul
     assert "repo L0 + ledger  11.6k tok" in kapsul
     assert "fence: 15.8k tok" in kapsul

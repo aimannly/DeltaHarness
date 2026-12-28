@@ -1206,9 +1206,13 @@ def test_pilot_plan_card_approve_revise_cancel_and_disabled_after_status_change(
             assert "PLAN-01" in rendered
             assert "DRAFT" in rendered
             assert "MENUNGGU APPROVAL" in rendered
-            assert "Approve (/build)" in rendered
-            assert "Revisi (/revise)" in rendered
-            assert "Batal (/cancel)" in rendered
+            # Plan body renders once in the transcript; action labels live only
+            # on the dedicated PlanCard buttons (not duplicated in the block).
+            assert rendered.count("Tujuan: ubah target") == 1
+            assert rendered.count("PLAN-01  ·  v1") == 1
+            assert "Approve (/build)" not in rendered
+            assert "Revisi (/revise)" not in rendered
+            assert "Batal (/cancel)" not in rendered
             card = app.query_one("#plan-card")
             approve = card.query_one("#plan-approve", Button)
             revise = card.query_one("#plan-revise", Button)

@@ -1966,15 +1966,9 @@ class HarnessSession:
         )
         # The plan (or its streamed body plus metadata) has been rendered here;
         # callers must not print the returned response again.
+        # The plan body is rendered from the dedicated PlanEvent; emitting a
+        # second ReportEvent would duplicate the plan in the TUI transcript.
         self.last_response_streamed = True
-        self._emit_ui_event(
-            tui_adapter.make_report_event(
-                self.vault,
-                title=f"Rencana {plan.get('plan_id') or 'PLAN-00'} v{int(plan.get('version') or 1)}",
-                text=self._render_plan_notice(plan, include_body=include_body),
-                kind="report",
-            )
-        )
         self._emit_plan_event(plan)
 
     def _plan_target_excerpts(self, target_files: Sequence[str]) -> str:

@@ -1197,7 +1197,7 @@ def _inspector_kapsul(state: CockpitState) -> list[Text]:
 
     if not state.snapshot_received:
         lines.append(Text("1. Pinned   " + f"hash {hash_text}", style=CYAN))
-        lines.append(Text("   sys prefix + schema tool  " + UNKNOWN, style=MUTED))
+        lines.append(Text("   sys prefix + schema tool", style=MUTED))
         lines.append(Text(f"   status: {UNKNOWN}", style=MUTED))
         lines.append(Text(""))
         lines.append(Text(f"2. Frozen   epoch #{epoch}", style=PURPLE))
@@ -1221,25 +1221,23 @@ def _inspector_kapsul(state: CockpitState) -> list[Text]:
     fence = int(state.fence_tokens or 0)
     fence_text = format_compact_tokens(fence) if fence > 0 else UNKNOWN
     schema_tokens = state.tool_schema_tokens
+    schema_count = state.tool_schema_count
+    lines.append(Text(f"1. Pinned   hash {hash_text}", style=CYAN))
     if pinned is not None and schema_tokens is not None:
         # The capsule pinned layer only carries the system prompt + prefix
         # metadata; the request also sends the full JSON tool schemas.  Show
-        # the honest sum of what is actually sent.
+        # the honest sum of what is actually sent, on separate lines so the
+        # narrow inspector panel never folds the label.
         pinned_total = int(pinned) + max(0, int(schema_tokens))
         pinned_text = format_compact_tokens(pinned_total)
-        count_suffix = (
-            f" ({int(state.tool_schema_count)} schema)"
-            if state.tool_schema_count is not None
-            else ""
-        )
-        pinned_label = f"sys + tool schema dikirim{count_suffix}"
+        lines.append(Text("   sys + tool schema dikirim", style=TEXT))
+        count_text = f"{int(schema_count)} schema" if schema_count is not None else "schema"
+        lines.append(Text(f"   {count_text} · {pinned_text} tok", style=MUTED))
     elif pinned is not None:
-        pinned_label = "sys prefix (schema tidak dihitung)"
+        lines.append(Text("   sys prefix (schema tidak dihitung)", style=TEXT))
+        lines.append(Text(f"   {pinned_text} tok", style=MUTED))
     else:
-        pinned_label = "sys + tool schema dikirim"
-
-    lines.append(Text(f"1. Pinned   hash {hash_text}", style=CYAN))
-    lines.append(Text(f"   {pinned_label}  {pinned_text} tok", style=TEXT))
+        lines.append(Text("   sys + tool schema dikirim", style=TEXT))
     lines.append(Text("   status: ", style=MUTED))
     lines[-1].append("IMMUTABLE √", style=f"bold {GREEN}")
     lines.append(Text(""))
@@ -2533,11 +2531,6 @@ def render_plan_block(
     if targets and "target" not in markdown.lower():
         out.append("\nTarget:", style=f"bold {CYAN}")
         out.append(" " + ", ".join(targets), style=TEAL)
-    action_style = f"bold {PURPLE}" if waiting else MUTED
-    out.append(
-        "\nApprove (/build)  ·  Revisi (/revise)  ·  Batal (/cancel)",
-        style=action_style,
-    )
     return out
 
 

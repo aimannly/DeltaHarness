@@ -757,6 +757,22 @@ class CockpitState:
                 for item in event.target_files
             ]
             version = int(event.version)
+            # The Planner answer is the plan markdown itself. Drop the
+            # streamed assistant copy so the plan appears exactly once.
+            if self.transcript and markdown.strip():
+                last = self.transcript[-1]
+                md = markdown.strip()
+                if (
+                    last.kind == "assistant"
+                    and last.streaming
+                    and (
+                        last.text.strip() == md
+                        or md in last.text
+                        or last.text.strip() in md
+                    )
+                ):
+                    self.transcript.pop()
+                    self._streamed_this_turn = ""
             is_new = (
                 plan_id != self.plan_id
                 or version != self.plan_version
