@@ -519,3 +519,125 @@ def test_provider_specific_buffer_override() -> None:
     from delta_harness.router import resolve_model_binding
 
     assert resolve_model_binding(cfg, "executor").prompt_buffer_tokens == 1234
+
+
+def test_read_file_read_zoom_and_ripgrep_reject_literal_config_and_auth_json(
+    tmp_path: Path,
+) -> None:
+    from delta_harness.tools import ToolDenied, read_file, read_zoom, ripgrep
+    from delta_harness.tools import ripgrep as _ripgrep_fn  # noqa: F401
+    import importlib
+
+    ripgrep_mod = importlib.import_module("delta_harness.tools.ripgrep")
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    literal = "literal-tool-secret-abcdef1234567890"
+    config = workspace / "harness.config.json"
+    config.write_text(
+        json.dumps(_custom_config(api_key=literal)), encoding="utf-8"
+    )
+    auth = workspace / ".delta_harness" / "auth.json"
+    auth.parent.mkdir()
+    auth.write_text(json.dumps({"auth": {"x": {"key": literal}}}), encoding="utf-8")
+    (workspace / "visible.py").write_text("NEEDLE = 1\n", encoding="utf-8")
+
+    guard = PathGuard(workspace, config=load_config(CONFIG_PATH))
+    vault = LocalTokenVault(
+        include_repo_git_shas=False, include_lockfile_hashes=False
+    )
+
+    for target in (config, auth):
+        with pytest.raises(ToolDenied) as exc_rf:
+            read_file(
+                target,
+                guard=guard,
+                vault=vault,
+                config=load_config(CONFIG_PATH),
+                workspace=workspace,
+            )
+        assert exc_rf.value.code == "path_denied"
+        with pytest.raises(ToolDenied) as exc_rz:
+            read_zoom(
+                target,
+                level="L3",
+                guard=guard,
+                vault=vault,
+                config=load_config(CONFIG_PATH),
+                workspace=workspace,
+            )
+        assert exc_rz.value.code == "path_denied"
+        with pytest.raises(ToolDenied) as exc_rg:
+            ripgrep(
+                "NEEDLE",
+                target,
+                guard=guard,
+                vault=vault,
+                config=load_config(CONFIG_PATH),
+                workspace=workspace,
+            )
+        assert exc_rg.value.code == "path_denied"
+
+    assert ripgrep(
+        "literal-tool-secret",
+        guard=guard,
+        vault=vault,
+        config=load_config(CONFIG_PATH),
+        workspace=workspace,
+    ) == ""
+    assert ripgrep(
+        "NEEDLE",
+        guard=guard,
+        vault=vault,
+        config=load_config(CONFIG_PATH),
+        workspace=workspace,
+    ).strip() == "visible.py:1:NEEDLE = 1"
+    # rg backend re-checks the guard as well, so a widened file list still
+    # cannot leak guarded files.
+    assert ripgrep_mod._rg_search(
+        "rg-does-not-exist",
+        [config, auth, workspace / "visible.py"],
+        pattern="NEEDLE",
+        case_sensitive=True,
+        base_root=workspace,
+        guard=guard,
+        max_results=10,
+    ) in (None, [])
+
+
+def test_execute_tool_call_denies_config_with_literal_key(tmp_path: Path) -> None:
+    from delta_harness.cli import execute_tool_call
+    from delta_harness.ledger import db as ledger_db
+    from delta_harness.tools import ToolError
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    literal = "literal-tool-secret-abcdef1234567890"
+    (workspace / "harness.config.json").write_text(
+        json.dumps(_custom_config(api_key=literal)), encoding="utf-8"
+    )
+    ledger_path = tmp_path / "ledger.db"
+    ledger_db.init_ledger_db(ledger_path)
+    conn = ledger_db.connect(ledger_path)
+    try:
+        ledger_db.insert_session(conn, session_id="S-tool", pinned_prefix_hash="h")
+        conn.commit()
+        guard = PathGuard(workspace, config=load_config(CONFIG_PATH))
+        vault = LocalTokenVault(
+            include_repo_git_shas=False, include_lockfile_hashes=False
+        )
+        with pytest.raises(ToolError) as excinfo:
+            execute_tool_call(
+                "read_file",
+                {"path": "harness.config.json"},
+                path_guard=guard,
+                vault=vault,
+                conn=conn,
+                session_id="S-tool",
+                config=load_config(CONFIG_PATH),
+                workspace=workspace,
+                confirm_fn=None,
+            )
+        assert excinfo.value.code == "path_denied"
+    finally:
+        conn.close()

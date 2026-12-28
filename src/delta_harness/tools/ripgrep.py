@@ -219,8 +219,21 @@ def _rg_search(
     pattern: str,
     case_sensitive: bool,
     base_root: Path,
+    guard: PathGuard,
     max_results: int,
 ) -> list[str] | None:
+    """Run ``rg`` only on guard-approved, regular (non-reparse) files."""
+    if guard is not None:
+        approved: list[Path] = []
+        for path in files:
+            if _is_link_like(path):
+                continue
+            if guard.check(path, operation="read").denied:
+                continue
+            approved.append(path)
+        files = approved
+    if not files:
+        return []
     args: list[str] = [
         rg_path,
         "--line-number",
@@ -325,6 +338,7 @@ def ripgrep(
             pattern=pattern,
             case_sensitive=case_sensitive,
             base_root=base_root,
+            guard=guard,
             max_results=int(max_results),
         )
     else:
