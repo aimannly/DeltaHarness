@@ -2143,6 +2143,43 @@ def test_configured_denied_tools_block_shell_before_confirmation(
     assert not (ws / "should_not_exist.txt").exists()
 
 
+def test_execute_tool_call_rejects_unsafe_shell_characters_before_confirmation(
+    tmp_path: Path,
+) -> None:
+    from delta_harness.tools.base import ephemeral_ledger
+    from delta_harness.tools.path_guard import PathGuard
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    config = copy.deepcopy(load_config(CONFIG_PATH))
+    prompts: list[str] = []
+
+    def confirm(prompt: str) -> bool:
+        prompts.append(prompt)
+        return True
+
+    conn = ephemeral_ledger("S-unsafe")
+    try:
+        for bad_char in ("\r", "\x1b", "\u202e"):
+            with pytest.raises(ToolError) as excinfo:
+                execute_tool_call(
+                    "shell",
+                    {"command": _shell_touch("should_not_exist.txt") + bad_char},
+                    path_guard=PathGuard(ws, config=config),
+                    vault=LocalTokenVault(),
+                    conn=conn,
+                    session_id="S-unsafe",
+                    config=config,
+                    workspace=ws,
+                    confirm_fn=confirm,
+                )
+            assert excinfo.value.code == "unsafe_command"
+    finally:
+        conn.close()
+    assert prompts == []
+    assert not (ws / "should_not_exist.txt").exists()
+
+
 def test_session_omits_denied_tool_schemas_from_model_request(
     tmp_path: Path,
 ) -> None:

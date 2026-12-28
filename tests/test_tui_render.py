@@ -714,6 +714,35 @@ def test_render_transcript_cards_safe_markdown_errors_diff_and_receipts() -> Non
     assert str(render.render_tool_card("shell", '{"command":"ls"}', "", finished=False)).startswith("● shell")
 
 
+def test_render_confirmation_header_vault_line_only_with_handle_and_no_prd_ref() -> None:
+    from delta_harness.tui.confirmation import parse_confirmation_request
+
+    plain = parse_confirmation_request(
+        "Shell command requires manual confirmation (no OS sandbox in v0.1):\n"
+        "  echo hello\n"
+        "  timeout: 60s",
+        cwd="/ws",
+        request_id=1,
+    )
+    plain_body = str(render.render_confirmation_body(plain))
+    assert "Konfirmasi Perintah Shell" in plain_body
+    assert "tanpa sandbox OS" in plain_body
+    assert "Vault:" not in plain_body
+    assert "PRD §3.6" not in plain_body
+
+    handled = parse_confirmation_request(
+        "Shell command requires manual confirmation (no OS sandbox in v0.1):\n"
+        "  echo [SEC_01]\n"
+        "  timeout: 60s",
+        cwd="/ws",
+        request_id=2,
+    )
+    handled_body = str(render.render_confirmation_body(handled))
+    assert "Vault:" in handled_body
+    assert "[SEC_01]" in handled_body
+    assert "PRD §3.6" not in handled_body
+
+
 def test_block_renders_full_width_rows_with_gap_and_padding() -> None:
     text = Text("satu dua tiga empat lima enam tujuh delapan sembilan sepuluh")
     block = render.Block(

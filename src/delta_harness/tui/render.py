@@ -2143,7 +2143,7 @@ def render_confirmation_header(request: ConfirmationRequest) -> Text:
     if request.kind == CONFIRM_KIND_SHELL:
         title = "Konfirmasi Perintah Shell"
         reason = (
-            "Alasan: Sandbox OS belum aktif (tanpa sandbox OS; PRD §3.6). "
+            "Alasan: Sandbox OS belum aktif (tanpa sandbox OS). "
             "Periksa perintah penuh di bawah."
         )
     elif request.kind == CONFIRM_KIND_PROTECTED_PATH:
@@ -2164,12 +2164,6 @@ def render_confirmation_header(request: ConfirmationRequest) -> Text:
         out.append(
             "\nVault: Token sensitif sudah diganti handle "
             f"{handles} sebelum dikirim ke UI / LLM.",
-            style=MAGENTA,
-        )
-    else:
-        out.append(
-            "\nVault: Token sensitif sudah diganti handle sebelum dikirim "
-            "ke UI / LLM.",
             style=MAGENTA,
         )
     return out

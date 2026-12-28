@@ -92,6 +92,13 @@ def _echo(text: str) -> str:
     return f"printf '%s\\n' '{escaped}'"
 
 
+def _touch(name: str) -> str:
+    """Return a portable command that creates *name* in the working directory."""
+    if os.name == "nt":
+        return f"New-Item -ItemType File -Path {name} -Force | Out-Null"
+    return f"touch {name}"
+
+
 # --- read_file ---------------------------------------------------------------
 
 
@@ -761,6 +768,79 @@ def test_shell_single_digit_placeholder_literal_rejected(
         )
     assert excinfo.value.code == "placeholder_forbidden"
     assert called == []
+
+
+@pytest.mark.parametrize(
+    "bad_char",
+    [
+        "\r",
+        "\x00",
+        "\x07",
+        "\x1b",
+        "\x7f",
+        "\u202e",
+        "\u2066",
+        "\u200f",
+        "\u061c",
+    ],
+)
+def test_shell_rejects_control_and_bidi_characters_before_confirmation(
+    workspace: Path,
+    vault: LocalTokenVault,
+    ledger_conn: sqlite3.Connection,
+    bad_char: str,
+) -> None:
+    called: list[str] = []
+    marker = workspace / "blocked_unsafe.txt"
+
+    def confirm(prompt: str) -> bool:
+        called.append(prompt)
+        return True
+
+    with pytest.raises(ToolError) as excinfo:
+        shell(
+            f"{_touch(marker.name)}{bad_char}",
+            vault=vault,
+            conn=ledger_conn,
+            config=make_config(),
+            workspace=workspace,
+            confirm_fn=confirm,
+        )
+    assert excinfo.value.code == "unsafe_command"
+    assert called == []
+    assert not marker.exists()
+
+
+def test_shell_normalizes_crlf_and_allows_newline_and_tab(
+    workspace: Path, vault: LocalTokenVault, ledger_conn: sqlite3.Connection
+) -> None:
+    called: list[str] = []
+
+    def confirm(prompt: str) -> bool:
+        called.append(prompt)
+        return True
+
+    command = f"{_echo('baris1')}\r\n{_echo('baris2')}\t{_echo('baris3')}"
+    pointer = shell(
+        command,
+        vault=vault,
+        conn=ledger_conn,
+        config=make_config(),
+        workspace=workspace,
+        confirm_fn=confirm,
+    )
+    assert pointer.startswith("[RCPT-01]")
+    assert called
+    assert "\r" not in called[0]
+    normalized = f"{_echo('baris1')}\n{_echo('baris2')}\t{_echo('baris3')}"
+    assert normalized in called[0]
+    row = ledger_conn.execute(
+        "SELECT artifact_scrubbed FROM action_receipts WHERE receipt_id = 'RCPT-01'"
+    ).fetchone()
+    artifact = row["artifact_scrubbed"]
+    assert "baris1" in artifact
+    assert "baris2" in artifact
+    assert "baris3" in artifact
 
 
 def test_shell_runs_with_clean_env_and_utf8(

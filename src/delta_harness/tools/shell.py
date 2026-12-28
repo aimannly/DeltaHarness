@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import subprocess
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,36 @@ from delta_harness.tools.base import (
     ephemeral_ledger,
     require_confirmation,
 )
+
+# Unicode bidirectional control characters (marks, embeddings, overrides,
+# isolates, and deprecated bidi format controls).
+_BIDI_CONTROL_CHARS = frozenset(
+    "\u061c\u200e\u200f"
+    "\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069"
+    "\u206a\u206b\u206c\u206d\u206e\u206f"
+)
+
+
+def _normalize_and_validate_command(command: str) -> str:
+    """Normalize CRLF to LF and reject dangerous control/bidi characters."""
+    normalized = str(command).replace("\r\n", "\n")
+    for char in normalized:
+        if char in ("\n", "\t"):
+            continue
+        if unicodedata.category(char) == "Cc":
+            raise ToolError(
+                "shell command contains forbidden control character "
+                f"U+{ord(char):04X}",
+                code="unsafe_command",
+            )
+        if char in _BIDI_CONTROL_CHARS:
+            raise ToolError(
+                "shell command contains forbidden bidi character "
+                f"U+{ord(char):04X}",
+                code="unsafe_command",
+            )
+    return normalized
 
 
 def _load_cfg(config: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -59,6 +90,7 @@ def shell(
     """Run a shell command after confirmation; output always goes through receipts."""
     vault = vault if vault is not None else LocalTokenVault()
     cfg = _load_cfg(config)
+    command = _normalize_and_validate_command(command)
 
     if PLACEHOLDER_RE.search(command):
         raise ToolError(

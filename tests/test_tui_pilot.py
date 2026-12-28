@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -26,6 +27,12 @@ from delta_harness.tui.app import CockpitApp
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+
+
+def _shell_touch(name: str) -> str:
+    if os.name == "nt":
+        return f"New-Item -ItemType File -Path {name} -Force"
+    return f"touch {name}"
 
 
 def _json_response(model: str, content: str, *, tool_calls=None) -> httpx.Response:
@@ -800,11 +807,7 @@ def test_pilot_shell_allow_once_runs_exactly_one_call_and_prompts_again(
             "function": {
                 "name": "shell",
                 "arguments": json.dumps(
-                    {
-                        "command": (
-                            f"New-Item -ItemType File -Path {marker_one.name} -Force"
-                        )
-                    }
+                    {"command": _shell_touch(marker_one.name)}
                 ),
             },
         },
@@ -814,11 +817,7 @@ def test_pilot_shell_allow_once_runs_exactly_one_call_and_prompts_again(
             "function": {
                 "name": "shell",
                 "arguments": json.dumps(
-                    {
-                        "command": (
-                            f"New-Item -ItemType File -Path {marker_two.name} -Force"
-                        )
-                    }
+                    {"command": _shell_touch(marker_two.name)}
                 ),
             },
         },
@@ -846,6 +845,7 @@ def test_pilot_shell_allow_once_runs_exactly_one_call_and_prompts_again(
             await pilot.pause(0.05)
             first_modal = app._active_modal
             assert marker_one.name in first_modal.request.command
+            assert "Vault:" not in _find_modal_text(first_modal)
             allow = first_modal.query_one("#confirm-allow", Button)
             await pilot.click(allow)
             # The first call runs, then the second call prompts again (no
@@ -881,6 +881,67 @@ def test_pilot_shell_allow_once_runs_exactly_one_call_and_prompts_again(
             ]
             assert [r.ok for r in results] == [True, False]
             assert "confirmation_denied" in results[1].text.text
+
+    asyncio.run(run())
+
+
+def test_pilot_shell_unsafe_control_character_rejected_without_modal_or_run(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    marker = ws / "unsafe_should_not_run.txt"
+    tool_calls = [
+        {
+            "id": "call-shell-unsafe",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": json.dumps(
+                    {"command": _shell_touch(marker.name) + "\r"}
+                ),
+            },
+        }
+    ]
+    calls: list[dict[str, Any]] = []
+    session_id = "S-pilot-shell-unsafe"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if len(calls) == 1:
+            return _json_response(body["model"], "", tool_calls=tool_calls)
+        return _json_response(body["model"], "selesai setelah perintah ditolak")
+
+    app = _make_app(tmp_path, handler, session_id=session_id, workspace=ws)
+
+    async def run() -> None:
+        async with app.run_test(size=(110, 30)) as pilot:
+            await _wait_until(lambda: app.state.session_id == session_id, pilot)
+            composer = app.query_one("#composer")
+            composer.value = "jalankan perintah tidak aman"
+            await pilot.press("enter")
+            await _wait_until(
+                lambda: app.state.busy is False
+                and len(calls) >= 2
+                and any(
+                    e.kind == "assistant"
+                    and "selesai setelah perintah ditolak" in e.text
+                    for e in app.state.transcript
+                ),
+                pilot,
+            )
+            await pilot.pause(0.2)
+            assert app._active_modal is None
+            assert not marker.exists()
+            results = [
+                e
+                for e in app._processed_events
+                if isinstance(e, ev.ToolResultEvent)
+            ]
+            assert len(results) == 1
+            assert results[0].ok is False
+            assert "unsafe_command" in results[0].text.text
 
     asyncio.run(run())
 
