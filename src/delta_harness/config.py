@@ -451,3 +451,7 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
         value = data.get(section)
         if value is not None and not isinstance(value, dict):
             raise ConfigError(f"{source}: {section} must be an object")
+    if providers is not None:
+        from delta_harness.providers import validate_providers_config
+
+        validate_providers_config(data, source=source)

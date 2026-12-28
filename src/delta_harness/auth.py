@@ -1,0 +1,307 @@
+"""User-only API key store (~/.delta_harness/auth.json) and host approvals.
+
+Auth entries are bound to the provider base URL used at ``/connect`` so a
+later config change cannot silently redirect a stored credential to another
+host.  Host approvals for non-official/non-local hosts using ``{env:}`` /
+``{auth:}`` keys are stored once per project + host under the project's
+``.delta_harness`` directory.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from delta_harness.config import ConfigError, auth_store_path, harness_home
+
+__all__ = [
+    "AuthStoreError",
+    "approval_file_path",
+    "host_is_approved",
+    "load_auth_store",
+    "normalize_base_url",
+    "resolve_auth_entry",
+    "resolve_api_key_ref",
+    "save_auth_credential",
+    "approve_host",
+]
+
+
+class AuthStoreError(RuntimeError):
+    """Raised when auth.json is invalid or an auth reference cannot resolve."""
+
+
+def normalize_base_url(value: str) -> str:
+    parsed = urlparse(str(value or "").strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = host
+    if port and not default_port:
+        netloc = f"{host}:{port}"
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _restrict_file_permissions(path: Path) -> None:
+    """Best-effort user-only permissions on POSIX and Windows."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            import subprocess
+
+            user = os.environ.get("USERNAME") or ""
+            if not user:
+                return
+            subprocess.run(
+                [
+                    "icacls",
+                    str(path),
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"{user}:(R,W)",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except Exception:
+            pass
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, private: bool) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if private:
+            os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    temp_path = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+        if private:
+            _restrict_file_permissions(temp_path)
+        os.replace(temp_path, path)
+        if private:
+            _restrict_file_permissions(path)
+    finally:
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except OSError:
+            pass
+
+
+def load_auth_store() -> dict[str, Any]:
+    path = auth_store_path()
+    if not path.is_file():
+        return {"version": 1, "auth": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AuthStoreError(f"auth store tidak bisa dibaca: {path}") from exc
+    if not isinstance(data, dict):
+        raise AuthStoreError(f"auth store tidak valid: {path}")
+    entries = data.get("auth")
+    if entries is None:
+        data["auth"] = {}
+    elif not isinstance(entries, dict):
+        raise AuthStoreError(f"auth store tidak valid: {path}")
+    return data
+
+
+def save_auth_credential(name: str, api_key: str, base_url: str) -> Path:
+    clean_name = str(name or "").strip()
+    secret = str(api_key or "").strip()
+    if not clean_name:
+        raise AuthStoreError("nama auth wajib diisi")
+    if not secret:
+        raise AuthStoreError("API key tidak boleh kosong")
+    if any(ch.isspace() for ch in secret):
+        raise AuthStoreError("API key tidak boleh mengandung spasi")
+    parsable = urlparse(str(base_url or "").strip())
+    if parsable.scheme not in {"http", "https"} or not parsable.netloc:
+        raise AuthStoreError("base_url auth tidak valid")
+    store = load_auth_store()
+    entries = store.setdefault("auth", {})
+    entries[clean_name] = {
+        "key": secret,
+        "base_url": normalize_base_url(str(base_url)),
+        "provider": clean_name,
+    }
+    store["version"] = 1
+    path = auth_store_path()
+    _atomic_write_json(path, store, private=True)
+    return path
+
+
+def resolve_auth_entry(name: str, expected_base_url: str) -> str:
+    clean_name = str(name or "").strip()
+    store = load_auth_store()
+    entry = (store.get("auth") or {}).get(clean_name)
+    if not isinstance(entry, dict) or not entry.get("key"):
+        raise AuthStoreError(
+            f"auth {clean_name!r} tidak ditemukan di ~/.delta_harness/auth.json; "
+            "jalankan /connect"
+        )
+    bound = normalize_base_url(str(entry.get("base_url") or ""))
+    expected = normalize_base_url(expected_base_url)
+    if not bound or bound != expected:
+        raise AuthStoreError(
+            f"auth {clean_name!r} terikat ke base_url lain ({bound or 'kosong'}); "
+            f"tidak boleh dipakai untuk {expected}"
+        )
+    return str(entry["key"])
+
+
+def resolve_api_key_ref(
+    api_key_ref: Any,
+    *,
+    base_url: str,
+    provider_label: str = "provider",
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve literal / ``{env:NAME}`` / ``{auth:name}`` key references."""
+    if api_key_ref is None:
+        return None
+    text = str(api_key_ref).strip()
+    if not text:
+        return None
+    environ = env if env is not None else os.environ
+    if text.startswith("{env:") and text.endswith("}"):
+        name = text[5:-1].strip()
+        value = environ.get(name)
+        if value is None or not value.strip():
+            return None
+        return value.strip()
+    if text.startswith("{auth:") and text.endswith("}"):
+        name = text[6:-1].strip()
+        return resolve_auth_entry(name, base_url)
+    return text
+
+
+def api_key_ref_kind(api_key_ref: Any) -> str:
+    text = "" if api_key_ref is None else str(api_key_ref).strip()
+    if text.startswith("{env:") and text.endswith("}"):
+        return "env"
+    if text.startswith("{auth:") and text.endswith("}"):
+        return "auth"
+    return "literal" if text else "none"
+
+
+# --- Host approvals (once per project+host) ---------------------------------
+
+
+def approval_file_path(workspace: str | os.PathLike[str]) -> Path:
+    return Path(workspace) / ".delta_harness" / "trusted_hosts.json"
+
+
+def _project_key(workspace: str | os.PathLike[str]) -> str:
+    try:
+        return os.path.normcase(str(Path(workspace).resolve()))
+    except OSError:
+        return os.path.normcase(str(Path(workspace).absolute()))
+
+
+def load_approvals(workspace: str | os.PathLike[str]) -> set[str]:
+    path = approval_file_path(workspace)
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    hosts = data.get("hosts")
+    return {str(host).lower() for host in hosts} if isinstance(hosts, list) else set()
+
+
+def host_is_approved(workspace: str | os.PathLike[str], host: str) -> bool:
+    return str(host or "").strip().lower() in load_approvals(workspace)
+
+
+def approve_host(workspace: str | os.PathLike[str], host: str) -> Path:
+    normalized = str(host or "").strip().lower()
+    if not normalized:
+        raise ConfigError("host untuk persetujuan tidak boleh kosong")
+    path = approval_file_path(workspace)
+    hosts = load_approvals(workspace)
+    hosts.add(normalized)
+    payload = {"version": 1, "project": _project_key(workspace), "hosts": sorted(hosts)}
+    _atomic_write_json(path, payload, private=True)
+    return path
+
+
+def ensure_host_approval(
+    *,
+    workspace: str | os.PathLike[str],
+    provider_key: str,
+    host: str,
+    api_key_ref: Any,
+    official_hosts: tuple[str, ...],
+    interactive: bool,
+    confirm_fn: Any = None,
+) -> None:
+    """Require one-time approval for non-official/non-local env/auth keys.
+
+    Raises :class:`AuthStoreError` in non-interactive mode (including ``-p``)
+    or when the user declines.
+    """
+    from delta_harness.providers import is_official_or_local_host
+
+    if api_key_ref_kind(api_key_ref) not in {"env", "auth"}:
+        return
+    if is_official_or_local_host(host, official_hosts=official_hosts):
+        return
+    if host_is_approved(workspace, host):
+        return
+    if not interactive:
+        raise AuthStoreError(
+            f"host {host!r} untuk provider {provider_key!r} memakai key "
+            f"{api_key_ref_kind(api_key_ref)} bukan host resmi/localhost dan "
+            "butuh persetujuan sekali per proyek; mode -p/non-interaktif tidak "
+            "dapat menyetujui"
+        )
+    prompt = (
+        f"Provider {provider_key} memakai {api_key_ref_kind(api_key_ref)} key "
+        f"ke host non-resmi {host}. Setujui untuk proyek ini? [y/N]: "
+    )
+    if confirm_fn is not None:
+        approved = bool(confirm_fn(prompt))
+    else:
+        try:
+            from delta_harness.tools.base import default_confirm
+
+            approved = bool(default_confirm(prompt))
+        except Exception:
+            approved = False
+    if not approved:
+        raise AuthStoreError(
+            f"persetujuan host {host!r} ditolak untuk provider {provider_key!r}"
+        )
+    approve_host(workspace, host)
+
+
+def auth_file_mode_is_private(path: Path) -> bool:
+    if os.name == "nt":
+        return path.is_file()
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        return False
+    return mode & 0o077 == 0 and bool(mode & 0o600)

@@ -778,6 +778,21 @@ class LocalTokenVault:
 
     # --- Scrubbing ---------------------------------------------------------
 
+    def register_secret(
+        self,
+        value: str,
+        *,
+        origin_path: str | os.PathLike[str] | None = None,
+    ) -> str | None:
+        """Register a known secret so it is always replaced by a handle."""
+        if value is None:
+            return None
+        secret = str(value)
+        if not secret.strip():
+            return None
+        origin = _canonical_path(origin_path) if origin_path is not None else None
+        return self._intern(secret, origin)
+
     def scrub(
         self,
         text: str,
@@ -791,6 +806,20 @@ class LocalTokenVault:
         origin = _canonical_path(origin_path) if origin_path is not None else None
 
         candidates: list[tuple[int, int, int]] = []  # (start, end, priority)
+
+        # Explicitly registered provider keys / vault secrets are redacted
+        # even when their format does not match a heuristic pattern.
+        if self._secrets and cleaned:
+            for secret in sorted(self._secrets.values(), key=len, reverse=True):
+                if not secret:
+                    continue
+                start = 0
+                while True:
+                    index = cleaned.find(secret, start)
+                    if index < 0:
+                        break
+                    candidates.append((index, index + len(secret), 5))
+                    start = index + max(1, len(secret))
 
         for _name, custom_pattern in self._custom_patterns:
             for match in custom_pattern.finditer(cleaned):

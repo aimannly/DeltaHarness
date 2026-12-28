@@ -30,6 +30,7 @@ import httpx
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import load_config
 from delta_harness.ledger import db
+from delta_harness.providers import ProviderSpec, resolve_provider
 
 __all__ = [
     "API_KEY_ENV",
@@ -44,6 +45,7 @@ __all__ = [
     "UsageMetrics",
     "api_key_issue",
     "normalize_usage",
+    "resolve_fallback_binding",
     "resolve_model_binding",
 ]
 
@@ -114,6 +116,17 @@ class ModelBinding:
     reasoning_effort: str | None = None
     fallback_model: str | None = None
     currency: str | None = None
+    provider_key: str = ""
+    protocol: str = "openai-compatible"
+    base_url: str = ""
+    api_key_ref: str | None = None
+    headers: tuple[tuple[str, str], ...] = ()
+    prompt_buffer_tokens: int = 0
+    gateway_version: str | None = None
+    anthropic_version: str | None = None
+    prompt_caching: bool = True
+    official_hosts: tuple[str, ...] = ()
+    fallback_provider_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +215,241 @@ def _load_config(config: Mapping[str, Any] | str | Path | None) -> dict[str, Any
     return load_config(config)
 
 
+def _has_providers(config: Mapping[str, Any]) -> bool:
+    providers = config.get("providers")
+    return isinstance(providers, Mapping) and bool(providers)
+
+
+def _parse_model_ref(
+    config: Mapping[str, Any], ref: str, default_provider: str
+) -> tuple[str, str]:
+    """Parse ``provider:id`` / ``provider/id`` when the prefix is a provider."""
+    providers = config.get("providers")
+    if not isinstance(providers, Mapping) or not providers:
+        return default_provider, ref
+    text = str(ref or "").strip()
+    for separator in (":", "/"):
+        if separator in text:
+            prefix, rest = text.split(separator, 1)
+            if prefix in providers and rest.strip():
+                return str(prefix), rest.strip()
+    return default_provider, text
+
+
+def _find_configured_binding(
+    config: Mapping[str, Any], model_id: str
+) -> tuple[dict[str, Any], str] | None:
+    models = config.get("models", {}) or {}
+    if not isinstance(models, Mapping):
+        return None
+    provider_hint = None
+    target_id = model_id
+    if ":" in model_id:
+        prefix, rest = model_id.split(":", 1)
+        if isinstance(config.get("providers"), Mapping) and prefix in (config.get("providers") or {}):
+            provider_hint, target_id = prefix, rest
+    for role_cfg in models.values():
+        if not isinstance(role_cfg, Mapping):
+            continue
+        if str(role_cfg.get("id") or "") == target_id:
+            if provider_hint and str(role_cfg.get("provider") or "") != provider_hint:
+                continue
+            provider = str(role_cfg.get("provider") or "9router")
+            return dict(role_cfg), provider
+        fallback = role_cfg.get("fallback")
+        if isinstance(fallback, Mapping):
+            if str(fallback.get("id") or "") == target_id:
+                provider = str(fallback.get("provider") or role_cfg.get("provider") or "9router")
+                if not provider_hint or provider == provider_hint:
+                    return dict(fallback), provider
+    return None
+
+
+def _make_binding(
+    config: Mapping[str, Any],
+    *,
+    role: str,
+    agent_tier: str,
+    model_id: str,
+    binding_cfg: Mapping[str, Any],
+    provider_key: str,
+    fallback_model: str | None = None,
+    fallback_provider_key: str | None = None,
+    legacy_telemetry: bool | None = None,
+) -> ModelBinding:
+    spec = resolve_provider(config, provider_key)
+    has_providers = _has_providers(config)
+    if legacy_telemetry is None:
+        legacy_telemetry = not has_providers
+    provider = _provider_for(model_id) if legacy_telemetry else spec.key
+    return ModelBinding(
+        role=role,
+        agent_tier=agent_tier,
+        model_id=model_id,
+        provider=provider,
+        context_limit=int(binding_cfg.get("context_limit", 120_000)),
+        output_limit=int(binding_cfg.get("output_limit", 16_000)),
+        reasoning_effort=binding_cfg.get("reasoning_effort"),
+        fallback_model=fallback_model,
+        currency=binding_cfg.get("currency"),
+        provider_key=spec.key,
+        protocol=spec.protocol,
+        base_url=spec.base_url,
+        api_key_ref=spec.api_key_ref,
+        headers=spec.headers,
+        prompt_buffer_tokens=spec.gateway_prompt_buffer_tokens,
+        gateway_version=spec.gateway_version,
+        anthropic_version=spec.anthropic_version,
+        prompt_caching=spec.prompt_caching,
+        official_hosts=spec.official_hosts,
+        fallback_provider_key=fallback_provider_key,
+    )
+
+
+def _parse_fallback(
+    config: Mapping[str, Any], role_cfg: Mapping[str, Any], fallback: Any
+) -> tuple[str, str, dict[str, Any]] | None:
+    if not fallback:
+        return None
+    default_provider = str(role_cfg.get("provider") or "9router")
+    if _has_providers(config):
+        if isinstance(fallback, Mapping):
+            provider_key = str(fallback.get("provider") or default_provider)
+            model_id = str(fallback.get("id") or fallback.get("model") or "").strip()
+            if not model_id:
+                return None
+            merged = dict(role_cfg)
+            merged.update({k: v for k, v in fallback.items() if k in {
+                "context_limit",
+                "output_limit",
+                "reasoning_effort",
+                "currency",
+                "price_miss_per_1m",
+                "price_hit_per_1m",
+                "price_write_per_1m",
+                "price_out_per_1m",
+            }})
+            return provider_key, model_id, merged
+        text = str(fallback).strip()
+        if not text:
+            return None
+        provider_key, model_id = _parse_model_ref(config, text, default_provider)
+        return provider_key, model_id, dict(role_cfg)
+    text = str(fallback).strip()
+    return ("9router", text, dict(role_cfg)) if text else None
+
+
+def _role_cfg_binding(
+    config: Mapping[str, Any],
+    role: str,
+    role_cfg: Mapping[str, Any],
+    *,
+    tier: str,
+    model_id: str | None = None,
+    legacy_telemetry: bool | None = None,
+) -> ModelBinding:
+    has_providers = _has_providers(config)
+    default_provider = str(role_cfg.get("provider") or "9router")
+    chosen_model = str(model_id or role_cfg.get("id") or "").strip()
+    if not chosen_model:
+        raise ValueError(f"models.{role}.id is missing in config")
+    provider_key = default_provider
+    fallback = _parse_fallback(config, role_cfg, role_cfg.get("fallback"))
+    fallback_model = None
+    fallback_provider = None
+    if fallback is not None:
+        fallback_provider, fallback_model, _ = fallback
+    # Resolve an override that names a configured provider (provider:id or
+    # provider/model) or another configured binding/model id.
+    if model_id is not None:
+        if has_providers:
+            provider_candidate, id_candidate = _parse_model_ref(config, chosen_model, default_provider)
+            provider_key = provider_candidate
+            chosen_model = id_candidate
+        else:
+            provider_key = "9router"
+    return _make_binding(
+        config,
+        role=role,
+        agent_tier=tier,
+        model_id=chosen_model,
+        binding_cfg=role_cfg,
+        provider_key=provider_key,
+        fallback_model=fallback_model,
+        fallback_provider_key=fallback_provider,
+        legacy_telemetry=legacy_telemetry,
+    )
+
+
+def resolve_fallback_binding(
+    config: Mapping[str, Any],
+    binding: ModelBinding,
+    *,
+    model_override: str | None = None,
+) -> ModelBinding:
+    """Resolve a fallback binding preserving the target provider."""
+    if model_override is not None:
+        model_id = str(model_override).strip()
+        role_cfg = dict(
+            (config.get("models", {}) or {}).get(
+                "executor" if binding.role != "planner" else "planner", {}
+            )
+            or {}
+        )
+        has_providers = _has_providers(config)
+        if has_providers:
+            provider_key = binding.fallback_provider_key or binding.provider_key or "9router"
+            provider_key, model_id = _parse_model_ref(config, model_id, provider_key)
+        else:
+            provider_key = "9router"
+        return _make_binding(
+            config,
+            role="fallback",
+            agent_tier="fallback",
+            model_id=model_id,
+            binding_cfg=role_cfg,
+            provider_key=provider_key,
+            legacy_telemetry=not has_providers,
+        )
+    fallback = binding.fallback_model
+    if not fallback:
+        raise ValueError("no fallback model configured")
+    if _has_providers(config):
+        # Recover the fallback config from the owning role.
+        role_name = "planner" if binding.role in ("planner", "fallback") and binding.agent_tier == "fallback" else binding.role
+        models = config.get("models", {}) or {}
+        candidates = []
+        for candidate_role in ("planner", "executor"):
+            cfg = models.get(candidate_role)
+            if isinstance(cfg, Mapping) and str(cfg.get("id") or "") == binding.model_id:
+                candidates.append((candidate_role, cfg))
+        if not candidates:
+            candidates.append((binding.role, models.get(binding.role, {}) or {}))
+        role_cfg = candidates[0][1]
+        parsed = _parse_fallback(config, role_cfg, role_cfg.get("fallback"))
+        if parsed is None:
+            raise ValueError("no fallback model configured")
+        provider_key, model_id, merged_cfg = parsed
+        return _make_binding(
+            config,
+            role="fallback",
+            agent_tier="fallback",
+            model_id=model_id,
+            binding_cfg=merged_cfg,
+            provider_key=provider_key,
+            legacy_telemetry=False,
+        )
+    return _make_binding(
+        config,
+        role="fallback",
+        agent_tier="fallback",
+        model_id=str(fallback),
+        binding_cfg=dict((config.get("models", {}) or {}).get("executor", {}) or {}),
+        provider_key="9router",
+        legacy_telemetry=True,
+    )
+
+
 def resolve_model_binding(
     config: Mapping[str, Any],
     role: str = "executor",
@@ -209,31 +457,89 @@ def resolve_model_binding(
     model_override: str | None = None,
     use_fallback: bool = False,
 ) -> ModelBinding:
-    """Map a logical role to a concrete 9Router model and limits (FR-01)."""
+    """Map a logical role to a concrete provider/model and limits (FR-01)."""
     models = config.get("models", {})
     normalized = (role or "executor").strip().lower()
     if normalized == "worker":
         normalized = "worker_free"
+    has_providers = _has_providers(config)
 
     if normalized == "fallback":
-        return _binding_for(config, "fallback", model_override)
+        models_cfg = models if isinstance(models, Mapping) else {}
+        base_role = "executor"
+        base_cfg = models_cfg.get(base_role)
+        if not isinstance(base_cfg, Mapping) or not base_cfg.get("id"):
+            raise ValueError(f"models.{base_role}.id is missing in config")
+        parsed = _parse_fallback(config, base_cfg, base_cfg.get("fallback"))
+        if parsed is None:
+            raise ValueError(f"models.{base_role}.fallback is not configured")
+        provider_key, fallback_id, merged_cfg = parsed
+        if model_override:
+            fallback_id = str(model_override)
+            if has_providers:
+                provider_key, fallback_id = _parse_model_ref(config, fallback_id, provider_key)
+        return _make_binding(
+            config,
+            role="fallback",
+            agent_tier="fallback",
+            model_id=fallback_id,
+            binding_cfg=merged_cfg,
+            provider_key=provider_key,
+            legacy_telemetry=not has_providers,
+        )
 
     if normalized == "worker_free":
         free_models = list(models.get("worker_free") or [])
         if model_override:
             model_id = model_override
-        elif free_models:
-            model_id = free_models[0]
-        else:
+            provider_key = "9router"
+            if has_providers:
+                provider_key, model_id = _parse_model_ref(config, model_id, "9router")
+            entry_cfg: Mapping[str, Any] = {
+                "context_limit": DEFAULT_WORKER_LIMITS[0],
+                "output_limit": DEFAULT_WORKER_LIMITS[1],
+            }
+            if isinstance(config.get("models"), Mapping):
+                for item in free_models:
+                    if isinstance(item, Mapping) and str(item.get("id") or "") == model_id:
+                        entry_cfg = dict(item)
+                        provider_key = str(item.get("provider") or provider_key)
+                        break
+            return _make_binding(
+                config,
+                role="worker_free",
+                agent_tier="worker_free",
+                model_id=model_id,
+                binding_cfg=entry_cfg,
+                provider_key=provider_key,
+                legacy_telemetry=not has_providers,
+            )
+        if not free_models:
             raise ValueError("models.worker_free is empty in config")
-        ctx, out = DEFAULT_WORKER_LIMITS
-        return ModelBinding(
+        first = free_models[0]
+        if isinstance(first, Mapping):
+            model_id = str(first.get("id") or "").strip()
+            if not model_id:
+                raise ValueError("models.worker_free[0].id is missing in config")
+            provider_key = str(first.get("provider") or "9router")
+            entry_cfg = dict(first)
+        else:
+            model_id = str(first)
+            provider_key = "9router"
+            if has_providers:
+                provider_key, model_id = _parse_model_ref(config, model_id, "9router")
+            entry_cfg = {
+                "context_limit": DEFAULT_WORKER_LIMITS[0],
+                "output_limit": DEFAULT_WORKER_LIMITS[1],
+            }
+        return _make_binding(
+            config,
             role="worker_free",
             agent_tier="worker_free",
             model_id=model_id,
-            provider=_provider_for(model_id),
-            context_limit=ctx,
-            output_limit=out,
+            binding_cfg=entry_cfg,
+            provider_key=provider_key,
+            legacy_telemetry=not has_providers,
         )
 
     if normalized not in ("planner", "executor", "subagent"):
@@ -243,56 +549,50 @@ def resolve_model_binding(
     role_cfg = models.get(base_role)
     if not isinstance(role_cfg, Mapping) or not role_cfg.get("id"):
         raise ValueError(f"models.{base_role}.id is missing in config")
-
     tier = "subagent" if normalized == "subagent" else normalized
-    fallback_model = role_cfg.get("fallback")
+    override_cfg: Mapping[str, Any] | None = None
+    override_provider: str | None = None
+    if model_override:
+        found = _find_configured_binding(config, str(model_override)) if has_providers else None
+        if found is not None:
+            override_cfg, override_provider = found
     if use_fallback:
-        if not fallback_model:
+        parsed = _parse_fallback(config, role_cfg, role_cfg.get("fallback"))
+        if parsed is None:
             raise ValueError(f"models.{base_role}.fallback is not configured")
-        return ModelBinding(
+        provider_key, fallback_id, merged_cfg = parsed
+        if model_override:
+            fallback_id = str(model_override)
+            if has_providers:
+                provider_key, fallback_id = _parse_model_ref(
+                    config, fallback_id, provider_key
+                )
+        return _make_binding(
+            config,
             role="fallback",
             agent_tier="fallback",
-            model_id=str(fallback_model),
-            provider=_provider_for(str(fallback_model)),
-            context_limit=int(role_cfg.get("context_limit", 120_000)),
-            output_limit=int(role_cfg.get("output_limit", 16_000)),
-            reasoning_effort=role_cfg.get("reasoning_effort"),
-            fallback_model=None,
-            currency=role_cfg.get("currency"),
+            model_id=fallback_id,
+            binding_cfg=merged_cfg,
+            provider_key=provider_key,
+            legacy_telemetry=not has_providers,
         )
-
-    model_id = str(model_override or role_cfg["id"])
-    return ModelBinding(
-        role=normalized,
-        agent_tier=tier,
-        model_id=model_id,
-        provider=_provider_for(model_id),
-        context_limit=int(role_cfg.get("context_limit", 120_000)),
-        output_limit=int(role_cfg.get("output_limit", 16_000)),
-        reasoning_effort=role_cfg.get("reasoning_effort"),
-        fallback_model=str(fallback_model) if fallback_model else None,
-        currency=role_cfg.get("currency"),
-    )
-
-
-def _binding_for(
-    config: Mapping[str, Any], role: str, model_override: str | None
-) -> ModelBinding:
-    models = config.get("models", {})
-    role_cfg = models.get("executor") or {}
-    fallback_model = model_override or role_cfg.get("fallback")
-    if not fallback_model:
-        raise ValueError("no fallback model configured")
-    return ModelBinding(
-        role=role,
-        agent_tier="fallback",
-        model_id=str(fallback_model),
-        provider=_provider_for(str(fallback_model)),
-        context_limit=int(role_cfg.get("context_limit", 120_000)),
-        output_limit=int(role_cfg.get("output_limit", 16_000)),
-        reasoning_effort=role_cfg.get("reasoning_effort"),
-        fallback_model=None,
-        currency=role_cfg.get("currency"),
+    if override_cfg is not None:
+        chosen_model = str(override_cfg.get("id") or model_override)
+        return _role_cfg_binding(
+            config,
+            base_role,
+            override_cfg,
+            tier=tier,
+            model_id=chosen_model,
+            legacy_telemetry=not has_providers,
+        )
+    return _role_cfg_binding(
+        config,
+        base_role,
+        role_cfg,
+        tier=tier,
+        model_id=model_override,
+        legacy_telemetry=not has_providers,
     )
 
 
@@ -332,8 +632,9 @@ def normalize_usage(
     *,
     buffer_tokens: int = DEFAULT_BUFFER_TOKENS,
     gateway_version: str | None = DEFAULT_GATEWAY_VERSION,
+    protocol: str | None = None,
 ) -> UsageMetrics:
-    """Normalize provider usage fields and correct the 9Router prompt buffer.
+    """Normalize provider usage fields and correct the prompt buffer.
 
     ``raw_input_tokens`` is what the gateway reports (already inflated by the
     9Router prompt buffer).  ``gateway_buffer_applied`` is the actual buffer
@@ -341,9 +642,57 @@ def normalize_usage(
     or incomplete usage yields ``NULL`` token fields and ``usage_status``
     ``"unknown"`` instead of zeroes.  ``cost_usd_est`` stays ``None`` until a
     USD conversion rate exists (config prices are in IDR).
+
+    Anthropic native usage reports ``input_tokens`` as uncached input only;
+    total input is ``input_tokens + cache_read_input_tokens +
+    cache_creation_input_tokens``.  Passing ``protocol="anthropic"`` applies
+    that normalization without changing the legacy generic behavior.
     """
     if not raw_usage:
         return UsageMetrics(usage_status="unknown", cost_usd_est=None)
+
+    if protocol == "anthropic":
+        anthropic_input = _as_int(raw_usage.get("input_tokens"))
+        anthropic_output = _as_int(
+            raw_usage.get("output_tokens", raw_usage.get("completion_tokens"))
+        )
+        cache_read_value = _as_int(raw_usage.get("cache_read_input_tokens"))
+        cache_create_value = _as_int(raw_usage.get("cache_creation_input_tokens"))
+        if anthropic_input is None or anthropic_output is None:
+            return UsageMetrics(usage_status="unknown", cost_usd_est=None)
+        cached_total = max(0, int(cache_read_value or 0))
+        cache_write_total = max(0, int(cache_create_value or 0))
+        total_input = max(0, int(anthropic_input)) + cached_total + cache_write_total
+        raw_input = total_input
+        output = anthropic_output
+        cached: int | None = cache_read_value if cache_read_value is not None else 0
+        cache_write: int | None = (
+            cache_create_value if cache_create_value is not None else 0
+        )
+        buffer = max(0, int(buffer_tokens))
+        buffer_applied = min(buffer, max(0, raw_input))
+        clamped = 0 < raw_input < buffer
+        input_tokens = max(0, raw_input - buffer_applied)
+        reasoning = _first_int(
+            _nested_int(raw_usage, "completion_tokens_details", "reasoning_tokens"),
+            _nested_int(raw_usage, "output_tokens_details", "reasoning_tokens"),
+            raw_usage.get("reasoning_tokens"),
+        )
+        t_miss = max(0, input_tokens - (cached or 0) - (cache_write or 0))
+        return UsageMetrics(
+            raw_input_tokens=raw_input,
+            gateway_buffer_applied=buffer_applied,
+            gateway_version=gateway_version,
+            input_tokens=input_tokens,
+            cached_tokens=cached,
+            cache_write_tokens=cache_write,
+            reasoning_tokens=reasoning,
+            output_tokens=output,
+            usage_status="exact",
+            cost_usd_est=None,
+            buffer_clamped=clamped,
+            t_miss=t_miss,
+        )
 
     raw_input = _first_int(
         raw_usage.get("raw_input_tokens"),
@@ -461,11 +810,32 @@ class NineRouterClient:
         max_retries: int = 2,
         retry_backoff_sec: float = 0.0,
         on_attempt_event: Callable[[RouterAttemptEvent], Any] | None = None,
+        workspace: str | Path | None = None,
+        interactive: bool = False,
+        confirm_fn: Any | None = None,
+        auth_store_path_override: str | Path | None = None,
+        allow_insecure_host_keys: bool = False,
     ) -> None:
         self.config = _load_config(config)
         gateway = self.config.get("gateway", {}) or {}
         runtime = self.config.get("runtime", {}) or {}
-        self.base_url = str(base_url or gateway.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        try:
+            default_provider = resolve_provider(self.config)
+        except Exception:
+            default_provider = ProviderSpec(
+                key="9router",
+                preset="9router",
+                protocol="openai-compatible",
+                base_url=str(gateway.get("base_url") or DEFAULT_BASE_URL).rstrip("/"),
+                api_key_ref="{env:NINE_ROUTER_API_KEY}",
+                gateway_prompt_buffer_tokens=DEFAULT_BUFFER_TOKENS,
+                gateway_version=DEFAULT_GATEWAY_VERSION,
+                official_hosts=("localhost", "127.0.0.1", "::1"),
+                legacy_gateway=True,
+            )
+        self.base_url = str(
+            base_url or default_provider.base_url or gateway.get("base_url") or DEFAULT_BASE_URL
+        ).rstrip("/")
         self.timeout_sec = float(
             timeout_sec if timeout_sec is not None else gateway.get("timeout_sec", 120)
         )
@@ -495,16 +865,23 @@ class NineRouterClient:
                 parsed_total_timeout = None
         self.request_timeout_sec = parsed_total_timeout
         self.total_timeout_sec = parsed_total_timeout
+        self._gateway_version_override = gateway_version
         self.gateway_version = str(
             gateway_version
             if gateway_version is not None
-            else gateway.get("version", DEFAULT_GATEWAY_VERSION)
+            else default_provider.gateway_version
+            or gateway.get("version", DEFAULT_GATEWAY_VERSION)
         )
-        self.buffer_tokens = int(
-            buffer_tokens
-            if buffer_tokens is not None
-            else runtime.get("gateway_prompt_buffer_tokens", DEFAULT_BUFFER_TOKENS)
-        )
+        self._buffer_tokens_override = buffer_tokens
+        if buffer_tokens is not None:
+            resolved_buffer = int(buffer_tokens)
+        elif isinstance(self.config.get("providers"), Mapping) and self.config.get("providers"):
+            resolved_buffer = int(default_provider.gateway_prompt_buffer_tokens)
+        else:
+            resolved_buffer = int(
+                runtime.get("gateway_prompt_buffer_tokens", DEFAULT_BUFFER_TOKENS)
+            )
+        self.buffer_tokens = resolved_buffer
         self.usage_db_path = Path(usage_db_path) if usage_db_path is not None else None
         self.vault = vault or LocalTokenVault()
         self._client = client
@@ -515,7 +892,19 @@ class NineRouterClient:
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
         self.on_attempt_event = on_attempt_event
+        workspace_value = workspace
+        if workspace_value is None:
+            raw_runtime_workspace = runtime.get("workspace") if isinstance(runtime, Mapping) else None
+            if raw_runtime_workspace:
+                workspace_value = Path(str(raw_runtime_workspace))
+        self.workspace = Path(workspace_value).resolve() if workspace_value is not None else Path.cwd()
+        self.interactive = bool(interactive)
+        self.confirm_fn = confirm_fn
+        self._auth_store_override = auth_store_path_override
+        self._allow_insecure_host_keys = bool(allow_insecure_host_keys)
         self._usage_db_initialized = False
+        self._known_keys: set[str] = set()
+        self._binding_buffer_overrides: dict[str, int] = {}
 
     # --- Public helpers ---------------------------------------------------
 
@@ -530,9 +919,38 @@ class NineRouterClient:
         )
         return self.resolve(role)
 
-    def _api_key(self) -> str | None:
-        # Read directly from the process environment at request time; the
-        # subprocess env sanitizer strips this variable from child processes.
+    def _spec_for_binding(self, binding: ModelBinding) -> ProviderSpec:
+        try:
+            return resolve_provider(self.config, binding.provider_key or None)
+        except Exception:
+            return ProviderSpec(
+                key=binding.provider_key or "9router",
+                preset=None,
+                protocol=binding.protocol or "openai-compatible",
+                base_url=(binding.base_url or self.base_url).rstrip("/"),
+                api_key_ref=binding.api_key_ref,
+                headers=binding.headers,
+                gateway_prompt_buffer_tokens=int(binding.prompt_buffer_tokens),
+                gateway_version=binding.gateway_version,
+                anthropic_version=binding.anthropic_version,
+                prompt_caching=binding.prompt_caching,
+                official_hosts=binding.official_hosts,
+                legacy_gateway=not _has_providers(self.config),
+            )
+
+    def _buffer_for_binding(self, binding: ModelBinding) -> int:
+        if self._buffer_tokens_override is not None:
+            return int(self._buffer_tokens_override)
+        return int(binding.prompt_buffer_tokens)
+
+    def _gateway_version_for_binding(self, binding: ModelBinding) -> str | None:
+        if self._gateway_version_override is not None:
+            return str(self._gateway_version_override)
+        if binding.gateway_version is not None:
+            return str(binding.gateway_version)
+        return self.gateway_version
+
+    def _api_key_legacy(self) -> str | None:
         value = os.environ.get(API_KEY_ENV)
         if value is None:
             return None
@@ -542,7 +960,64 @@ class NineRouterClient:
         issue = api_key_issue(value)
         if issue is not None:
             raise RouterError(f"{API_KEY_ENV} {issue}.")
+        self._remember_key(value)
         return value
+
+    def _remember_key(self, value: str | None) -> None:
+        if not value:
+            return
+        self._known_keys.add(value)
+        try:
+            self.vault.register_secret(value)
+        except Exception:
+            pass
+
+    def _resolve_api_key_for_spec(self, spec: ProviderSpec) -> str | None:
+        ref = spec.api_key_ref
+        if ref is None:
+            if spec.legacy_gateway:
+                return self._api_key_legacy()
+            return None
+        text = str(ref).strip()
+        if not text:
+            return None
+        if text.startswith("{env:") and text.endswith("}"):
+            name = text[5:-1].strip()
+            value = os.environ.get(name)
+            if value is None:
+                if spec.legacy_gateway and name == API_KEY_ENV:
+                    return None
+                return None
+            value = value.strip()
+            if not value:
+                return None
+            issue = api_key_issue(value)
+            if issue is not None:
+                raise RouterError(f"{name} {issue}.")
+            self._remember_key(value)
+            return value
+        if text.startswith("{auth:") and text.endswith("}"):
+            name = text[6:-1].strip()
+            try:
+                from delta_harness.auth import resolve_auth_entry
+
+                value = resolve_auth_entry(name, spec.base_url)
+            except Exception as exc:
+                raise RouterError(self._safe_error(str(exc))) from exc
+            issue = api_key_issue(value)
+            if issue is not None:
+                raise RouterError(f"auth {name!r} {issue}.")
+            self._remember_key(value)
+            return value
+        issue = api_key_issue(text)
+        if issue is not None:
+            raise RouterError(f"{spec.key} API key {issue}.")
+        self._remember_key(text)
+        return text
+
+    def _api_key(self) -> str | None:
+        # Backwards-compatible legacy accessor.
+        return self._api_key_legacy()
 
     async def aclose(self) -> None:
         """Release any persistent resources held by the client."""
@@ -560,12 +1035,237 @@ class NineRouterClient:
         ) as client:
             yield client
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(
+        self,
+        spec: ProviderSpec | None = None,
+        key: str | None = None,
+    ) -> dict[str, str]:
+        provider = spec or ProviderSpec(
+            key="9router",
+            preset="9router",
+            protocol="openai-compatible",
+            base_url=self.base_url,
+            api_key_ref="{env:NINE_ROUTER_API_KEY}",
+            legacy_gateway=not _has_providers(self.config),
+        )
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        key = self._api_key()
+        headers.update(provider.headers_dict)
         if key:
-            headers["Authorization"] = f"Bearer {key}"
+            if provider.protocol == "anthropic":
+                headers["x-api-key"] = key
+                headers["anthropic-version"] = (
+                    provider.anthropic_version or "2023-06-01"
+                )
+            else:
+                headers["Authorization"] = f"Bearer {key}"
+        elif provider.protocol == "anthropic":
+            headers["anthropic-version"] = provider.anthropic_version or "2023-06-01"
         return headers
+
+    def _endpoint_url(self, spec: ProviderSpec) -> str:
+        base = (spec.base_url or self.base_url).rstrip("/")
+        if spec.protocol == "anthropic":
+            if base.endswith("/v1"):
+                return f"{base}/messages"
+            return f"{base}/v1/messages"
+        return f"{base}/chat/completions"
+
+    @staticmethod
+    def _anthropic_messages(
+        messages: list[dict[str, Any]]
+    ) -> tuple[str, list[dict[str, Any]]]:
+        system_parts: list[str] = []
+        converted: list[dict[str, Any]] = []
+
+        def as_blocks(value: Any) -> list[dict[str, Any]]:
+            if isinstance(value, str):
+                return [{"type": "text", "text": value}] if value else []
+            if isinstance(value, list):
+                return [dict(item) for item in value if isinstance(item, Mapping)]
+            return []
+
+        def append_message(role: str, content: Any) -> None:
+            if not content:
+                return
+            if converted and converted[-1]["role"] == role:
+                previous = converted[-1]["content"]
+                if isinstance(previous, str) and isinstance(content, str):
+                    converted[-1]["content"] = (
+                        previous + "\n\n" + content if previous and content else previous or content
+                    )
+                    return
+                converted[-1]["content"] = as_blocks(previous) + as_blocks(content)
+                return
+            converted.append({"role": role, "content": content})
+
+        for raw in messages:
+            if not isinstance(raw, Mapping):
+                continue
+            role = str(raw.get("role") or "user")
+            content = raw.get("content")
+            if role == "system":
+                if isinstance(content, str) and content:
+                    system_parts.append(content)
+                continue
+            if role == "system_jit":
+                if isinstance(content, str) and content:
+                    append_message("user", content)
+                continue
+            if role == "tool":
+                tool_call_id = str(raw.get("tool_call_id") or "")
+                text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, sort_keys=True)
+                append_message(
+                    "user",
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tool_call_id,
+                            "content": text,
+                        }
+                    ],
+                )
+                continue
+            if role == "assistant":
+                tool_calls = raw.get("tool_calls")
+                if isinstance(tool_calls, list) and tool_calls:
+                    blocks: list[dict[str, Any]] = []
+                    if isinstance(content, str) and content:
+                        blocks.append({"type": "text", "text": content})
+                    for call in tool_calls:
+                        if not isinstance(call, Mapping):
+                            continue
+                        function = call.get("function") if isinstance(call.get("function"), Mapping) else {}
+                        arguments_raw = function.get("arguments")
+                        if isinstance(arguments_raw, str):
+                            try:
+                                parsed_args = json.loads(arguments_raw)
+                            except ValueError:
+                                parsed_args = {}
+                        elif isinstance(arguments_raw, Mapping):
+                            parsed_args = dict(arguments_raw)
+                        else:
+                            parsed_args = {}
+                        if not isinstance(parsed_args, Mapping):
+                            parsed_args = {}
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": str(call.get("id") or f"toolu_{len(blocks)}"),
+                                "name": str(function.get("name") or ""),
+                                "input": dict(parsed_args),
+                            }
+                        )
+                    append_message("assistant", blocks)
+                elif isinstance(content, str) and content:
+                    append_message("assistant", content)
+                continue
+            # user / developer
+            if isinstance(content, str):
+                append_message("user", content)
+            elif isinstance(content, list):
+                blocks = []
+                for item in content:
+                    if isinstance(item, str):
+                        blocks.append({"type": "text", "text": item})
+                    elif isinstance(item, Mapping) and item.get("type") == "text":
+                        blocks.append({"type": "text", "text": str(item.get("text") or "")})
+                append_message("user", blocks)
+        return "\n\n".join(system_parts), converted
+
+    @staticmethod
+    def _anthropic_tools(
+        tools: list[dict[str, Any]] | None,
+        prompt_caching: bool,
+    ) -> list[dict[str, Any]] | None:
+        if tools is None:
+            return None
+        converted: list[dict[str, Any]] = []
+        for tool in tools:
+            if not isinstance(tool, Mapping):
+                continue
+            function = tool.get("function") if isinstance(tool.get("function"), Mapping) else tool
+            name = str(function.get("name") or "").strip()
+            if not name:
+                continue
+            schema_value = function.get("parameters")
+            if not isinstance(schema_value, Mapping):
+                schema_value = {"type": "object", "properties": {}}
+            converted.append(
+                {
+                    "name": name,
+                    "description": str(function.get("description") or ""),
+                    "input_schema": dict(schema_value),
+                }
+            )
+        if converted and prompt_caching:
+            last = dict(converted[-1])
+            last["cache_control"] = {"type": "ephemeral"}
+            converted[-1] = last
+        return converted or None
+
+    @staticmethod
+    def _anthropic_tool_choice(tool_choice: Any) -> dict[str, Any] | None:
+        if tool_choice is None:
+            return None
+        if isinstance(tool_choice, str):
+            normalized = tool_choice.strip().lower()
+            if normalized == "auto":
+                return {"type": "auto"}
+            if normalized == "required":
+                return {"type": "any"}
+            return None
+        if isinstance(tool_choice, Mapping):
+            function = tool_choice.get("function")
+            if isinstance(function, Mapping) and function.get("name"):
+                return {"type": "tool", "name": str(function["name"])}
+            if tool_choice.get("type") == "tool" and tool_choice.get("name"):
+                return {"type": "tool", "name": str(tool_choice["name"])}
+        return None
+
+    def _build_anthropic_body(
+        self,
+        binding: ModelBinding,
+        messages: list[dict[str, Any]],
+        *,
+        stream: bool,
+        max_tokens: int | None,
+        temperature: float | None,
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any,
+        extra_body: Mapping[str, Any] | None,
+        reasoning_effort: str | None,
+        prompt_caching: bool | None = None,
+    ) -> dict[str, Any]:
+        system, converted_messages = self._anthropic_messages(messages)
+        body: dict[str, Any] = {
+            "model": binding.model_id,
+            "messages": _scrub_value(converted_messages, self.vault),
+            "stream": bool(stream),
+        }
+        if system:
+            body["system"] = self.vault.scrub(system).text
+        effective_max_tokens = (
+            binding.output_limit if max_tokens is None else max_tokens
+        )
+        if effective_max_tokens is None or int(effective_max_tokens) <= 0:
+            effective_max_tokens = 4096
+        body["max_tokens"] = int(effective_max_tokens)
+        if temperature is not None:
+            body["temperature"] = temperature
+        anthropic_tools = self._anthropic_tools(
+            tools, bool(binding.prompt_caching if prompt_caching is None else prompt_caching)
+        )
+        if anthropic_tools is not None:
+            body["tools"] = _scrub_value(anthropic_tools, self.vault)
+        choice = self._anthropic_tool_choice(tool_choice)
+        if choice is not None:
+            body["tool_choice"] = choice
+        if bool(binding.prompt_caching if prompt_caching is None else prompt_caching):
+            body["cache_control"] = {"type": "ephemeral"}
+        if extra_body:
+            for key, value in extra_body.items():
+                body[key] = _scrub_value(value, self.vault)
+        return body
 
     def _build_body(
         self,
@@ -580,6 +1280,18 @@ class NineRouterClient:
         extra_body: Mapping[str, Any] | None,
         reasoning_effort: str | None,
     ) -> dict[str, Any]:
+        if binding.protocol == "anthropic":
+            return self._build_anthropic_body(
+                binding,
+                messages,
+                stream=stream,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                tools=tools,
+                tool_choice=tool_choice,
+                extra_body=extra_body,
+                reasoning_effort=reasoning_effort,
+            )
         body: dict[str, Any] = {
             "model": binding.model_id,
             "messages": messages,
@@ -611,13 +1323,21 @@ class NineRouterClient:
         return body
 
     async def _post_non_stream(
-        self, body: dict[str, Any]
+        self,
+        body: dict[str, Any],
+        *,
+        spec: ProviderSpec | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any], str | None, str | None]:
-        url = f"{self.base_url}/chat/completions"
+        provider = spec or resolve_provider(self.config)
+        url = self._endpoint_url(provider)
         try:
             async with self._http() as client:
                 response = await client.post(
-                    url, json=body, headers=self._headers(), timeout=self.timeout_sec
+                    url,
+                    json=body,
+                    headers=headers if headers is not None else self._headers(provider),
+                    timeout=self.timeout_sec,
                 )
         except httpx.HTTPError as exc:
             raise RouterTransportError(self._safe_error(f"9Router transport error: {exc}")) from exc
@@ -637,8 +1357,13 @@ class NineRouterClient:
         self,
         body: dict[str, Any],
         on_delta: Callable[[str], Any] | None = None,
+        *,
+        spec: ProviderSpec | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[str, list[dict[str, Any]] | None, Mapping[str, Any] | None, str | None, str | None, str | None]:
-        url = f"{self.base_url}/chat/completions"
+        provider = spec or resolve_provider(self.config)
+        url = self._endpoint_url(provider)
+        request_headers = headers if headers is not None else self._headers(provider)
         content_parts: list[str] = []
         tool_calls: dict[int, dict[str, Any]] = {}
         usage: Mapping[str, Any] | None = None
@@ -654,15 +1379,86 @@ class NineRouterClient:
                 await outcome
 
         data_lines: list[str] = []
+        anthropic_event = False
 
         async def handle_event_payload() -> bool:
-            nonlocal response_id, model_name, usage, finish_reason
+            nonlocal response_id, model_name, usage, finish_reason, anthropic_event
             if not data_lines:
                 return False
             payload = "\n".join(data_lines)
             data_lines.clear()
             chunk = self._parse_sse_payload(payload)
             if chunk is None:
+                return False
+            if provider.protocol == "anthropic":
+                event_type = str(chunk.get("type") or "")
+                if event_type == "message_start":
+                    message = chunk.get("message")
+                    if isinstance(message, Mapping):
+                        if message.get("id") and response_id is None:
+                            response_id = str(message["id"])
+                        if message.get("model"):
+                            model_name = str(message["model"])
+                        if isinstance(message.get("usage"), Mapping):
+                            usage = dict(message["usage"])
+                elif event_type == "content_block_start":
+                    block = chunk.get("content_block")
+                    index = _as_int(chunk.get("index")) or 0
+                    if isinstance(block, Mapping):
+                        if block.get("type") == "tool_use":
+                            tool_calls[index] = {
+                                "id": block.get("id"),
+                                "type": "function",
+                                "function": {
+                                    "name": str(block.get("name") or ""),
+                                    "arguments": "",
+                                },
+                            }
+                        elif block.get("type") == "text" and block.get("text"):
+                            piece = str(block["text"])
+                            content_parts.append(piece)
+                            await emit(piece)
+                elif event_type == "content_block_delta":
+                    delta = chunk.get("delta")
+                    if isinstance(delta, Mapping):
+                        delta_type = str(delta.get("type") or "")
+                        if delta_type == "text_delta" and isinstance(delta.get("text"), str):
+                            piece = str(delta["text"])
+                            content_parts.append(piece)
+                            if piece:
+                                await emit(piece)
+                        elif delta_type == "input_json_delta":
+                            index = _as_int(chunk.get("index")) or 0
+                            entry = tool_calls.setdefault(
+                                index,
+                                {
+                                    "id": f"toolu_{index}",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            entry["function"]["arguments"] += str(delta.get("partial_json") or "")
+                elif event_type == "message_delta":
+                    delta = chunk.get("delta")
+                    if isinstance(delta, Mapping) and delta.get("stop_reason") is not None:
+                        finish_reason = str(delta["stop_reason"])
+                    if isinstance(chunk.get("usage"), Mapping):
+                        merged = dict(usage or {})
+                        merged.update(chunk["usage"])
+                        usage = merged
+                elif event_type == "message_stop":
+                    return True
+                elif event_type == "error":
+                    error_value = chunk.get("error")
+                    if isinstance(error_value, Mapping):
+                        message = error_value.get("message") or json.dumps(
+                            dict(error_value), ensure_ascii=False, sort_keys=True
+                        )
+                    else:
+                        message = error_value
+                    raise RouterError(
+                        self._safe_error(f"9Router stream error: {message}")[:500]
+                    )
                 return False
             if "error" in chunk and chunk.get("error") not in (None, "", False):
                 error_value = chunk.get("error")
@@ -705,7 +1501,7 @@ class NineRouterClient:
         try:
             async with self._http() as client:
                 async with client.stream(
-                    "POST", url, json=body, headers=self._headers(), timeout=self.timeout_sec
+                    "POST", url, json=body, headers=request_headers, timeout=self.timeout_sec
                 ) as response:
                     if response.status_code >= 400:
                         raw = await response.aread()
@@ -731,6 +1527,45 @@ class NineRouterClient:
                             ) from exc
                         if not isinstance(payload, Mapping):
                             raise RouterError("9Router returned an unexpected payload")
+                        if provider.protocol == "anthropic":
+                            response_id = str(payload["id"]) if payload.get("id") else None
+                            if payload.get("model"):
+                                model_name = str(payload["model"])
+                            if isinstance(payload.get("usage"), Mapping):
+                                usage = payload["usage"]
+                            if payload.get("stop_reason") is not None:
+                                finish_reason = str(payload["stop_reason"])
+                            blocks = payload.get("content")
+                            if isinstance(blocks, list):
+                                for block in blocks:
+                                    if not isinstance(block, Mapping):
+                                        continue
+                                    if block.get("type") == "text":
+                                        piece = str(block.get("text") or "")
+                                        if piece:
+                                            content_parts.append(piece)
+                                            await emit(piece)
+                                    elif block.get("type") == "tool_use":
+                                        tool_calls[len(tool_calls)] = {
+                                            "id": block.get("id"),
+                                            "type": "function",
+                                            "function": {
+                                                "name": str(block.get("name") or ""),
+                                                "arguments": json.dumps(
+                                                    block.get("input") or {},
+                                                    ensure_ascii=False,
+                                                    sort_keys=True,
+                                                ),
+                                            },
+                                        }
+                            return (
+                                "".join(content_parts),
+                                [tool_calls[index] for index in sorted(tool_calls)] or None,
+                                usage,
+                                finish_reason,
+                                model_name,
+                                response_id,
+                            )
                         response_id = (
                             str(payload["id"]) if payload.get("id") else None
                         )
@@ -776,6 +1611,10 @@ class NineRouterClient:
                                 break
                             continue
                         if line.startswith(":"):
+                            continue
+                        if line.startswith("event:"):
+                            if provider.protocol == "anthropic":
+                                anthropic_event = True
                             continue
                         if line.startswith("data:"):
                             value = line[5:]
@@ -868,12 +1707,12 @@ class NineRouterClient:
     def _safe_error(self, message: str) -> str:
         text = str(message)
         raw_key = os.environ.get(API_KEY_ENV)
+        keys: set[str] = set(self._known_keys)
         if raw_key:
-            key = raw_key.strip()
-            if raw_key != key:
-                text = text.replace(raw_key, "[REDACTED]")
-            if key:
-                text = text.replace(key, "[REDACTED]")
+            keys.add(raw_key)
+            keys.add(raw_key.strip())
+        for key in sorted((item for item in keys if item), key=len, reverse=True):
+            text = text.replace(key, "[REDACTED]")
         return self.vault.scrub(text).text
 
     # --- Telemetry --------------------------------------------------------
@@ -1084,10 +1923,16 @@ class NineRouterClient:
                 "fallback",
                 "worker_free",
             ):
-                fallback_binding = resolve_model_binding(
-                    self.config, "fallback", model_override=binding.fallback_model
-                )
-                if fallback_binding.model_id != binding.model_id:
+                try:
+                    fallback_binding = resolve_fallback_binding(
+                        self.config, binding
+                    )
+                except ValueError:
+                    fallback_binding = None
+                if (
+                    fallback_binding is not None
+                    and fallback_binding.model_id != binding.model_id
+                ):
                     candidates.append((fallback_binding, True))
 
             scrubbed_messages = _scrub_messages(messages, self.vault)
@@ -1355,6 +2200,25 @@ class NineRouterClient:
         reasoning_effort: str | None,
         extra_body: Mapping[str, Any] | None,
     ) -> ChatResult:
+        spec = self._spec_for_binding(binding)
+        key = self._resolve_api_key_for_spec(spec)
+        if key is not None and not self._allow_insecure_host_keys:
+            from delta_harness.auth import api_key_ref_kind, ensure_host_approval
+
+            if api_key_ref_kind(spec.api_key_ref) in {"env", "auth"}:
+                try:
+                    ensure_host_approval(
+                        workspace=self.workspace,
+                        provider_key=spec.key,
+                        host=spec.host,
+                        api_key_ref=spec.api_key_ref,
+                        official_hosts=spec.official_hosts,
+                        interactive=self.interactive,
+                        confirm_fn=self.confirm_fn,
+                    )
+                except Exception as exc:
+                    raise RouterError(self._safe_error(str(exc))) from exc
+        headers = self._headers(spec, key)
         body = self._build_body(
             binding,
             messages,
@@ -1374,39 +2238,81 @@ class NineRouterClient:
                 finish_reason,
                 model_name,
                 response_id,
-            ) = await self._post_stream(body, on_delta)
+            ) = await self._post_stream(
+                body, on_delta, spec=spec, headers=headers
+            )
         else:
-            payload, response_id, _ = await self._post_non_stream(body)
+            payload, response_id, _ = await self._post_non_stream(
+                body, spec=spec, headers=headers
+            )
             model_name = str(payload.get("model") or binding.model_id)
             if payload.get("id"):
                 response_id = str(payload["id"])
-            choices = payload.get("choices")
-            choice = (
-                choices[0]
-                if isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
-                else {}
-            )
-            message = choice.get("message") if isinstance(choice.get("message"), Mapping) else {}
-            content_value = message.get("content")
-            content = content_value if isinstance(content_value, str) else ""
-            tool_calls = _normalize_tool_calls(message.get("tool_calls"))
-            finish_reason = (
-                str(choice["finish_reason"])
-                if choice.get("finish_reason") is not None
-                else None
-            )
+            if spec.protocol == "anthropic":
+                blocks = payload.get("content")
+                text_parts: list[str] = []
+                normalized_tools: list[dict[str, Any]] = []
+                if isinstance(blocks, list):
+                    for block in blocks:
+                        if not isinstance(block, Mapping):
+                            continue
+                        if block.get("type") == "text":
+                            text_parts.append(str(block.get("text") or ""))
+                        elif block.get("type") == "tool_use":
+                            normalized_tools.append(
+                                {
+                                    "id": block.get("id"),
+                                    "type": "function",
+                                    "function": {
+                                        "name": str(block.get("name") or ""),
+                                        "arguments": json.dumps(
+                                            block.get("input") or {},
+                                            ensure_ascii=False,
+                                            sort_keys=True,
+                                        ),
+                                    },
+                                }
+                            )
+                content = "".join(text_parts)
+                tool_calls = normalized_tools or None
+                if payload.get("stop_reason") is not None:
+                    finish_reason = str(payload["stop_reason"])
+                else:
+                    finish_reason = None
+            else:
+                choices = payload.get("choices")
+                choice = (
+                    choices[0]
+                    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+                    else {}
+                )
+                message = choice.get("message") if isinstance(choice.get("message"), Mapping) else {}
+                content_value = message.get("content")
+                content = content_value if isinstance(content_value, str) else ""
+                tool_calls = _normalize_tool_calls(message.get("tool_calls"))
+                finish_reason = (
+                    str(choice["finish_reason"])
+                    if choice.get("finish_reason") is not None
+                    else None
+                )
             raw_usage = payload.get("usage") if isinstance(payload.get("usage"), Mapping) else None
 
         usage = normalize_usage(
             raw_usage,
-            buffer_tokens=self.buffer_tokens,
-            gateway_version=self.gateway_version,
+            buffer_tokens=self._buffer_for_binding(binding),
+            gateway_version=self._gateway_version_for_binding(binding),
+            protocol=spec.protocol,
+        )
+        provider_name = (
+            _provider_for(str(model_name or binding.model_id))
+            if spec.legacy_gateway
+            else spec.key
         )
         return ChatResult(
             request_id=request_id,
             content=content,
             model_id=str(model_name or binding.model_id),
-            provider=_provider_for(str(model_name or binding.model_id)),
+            provider=provider_name,
             agent_tier=binding.agent_tier,
             usage=usage,
             tool_calls=tool_calls,
