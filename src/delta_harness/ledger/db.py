@@ -87,6 +87,13 @@ def init_ledger_db(db_path: str | Path) -> Path:
                 "ADD COLUMN promote_ranges TEXT NOT NULL DEFAULT ''"
             )
             changed = True
+        binding_columns = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(lane_bindings)").fetchall()
+        }
+        if "provider" not in binding_columns:
+            conn.execute("ALTER TABLE lane_bindings ADD COLUMN provider TEXT")
+            changed = True
         if changed:
             conn.commit()
     finally:
@@ -225,17 +232,19 @@ def upsert_lane_binding(
     pinned_prefix_hash: str,
     context_limit: int = 120_000,
     output_limit: int = 16_000,
+    provider: str | None = None,
 ) -> None:
     conn.execute(
         "INSERT INTO lane_bindings "
         "(session_id, lane, role, model_id, pinned_prefix_hash, "
-        "context_limit, output_limit) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "context_limit, output_limit, provider) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(session_id, lane) DO UPDATE SET "
         "role = excluded.role, "
         "model_id = excluded.model_id, "
         "pinned_prefix_hash = excluded.pinned_prefix_hash, "
         "context_limit = excluded.context_limit, "
         "output_limit = excluded.output_limit, "
+        "provider = COALESCE(excluded.provider, lane_bindings.provider), "
         "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
         (
             session_id,
@@ -245,6 +254,7 @@ def upsert_lane_binding(
             pinned_prefix_hash,
             int(context_limit),
             int(output_limit),
+            provider,
         ),
     )
 

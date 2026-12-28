@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS lane_bindings (
     pinned_prefix_hash TEXT NOT NULL,
     context_limit INTEGER NOT NULL DEFAULT 120000,
     output_limit INTEGER NOT NULL DEFAULT 16000,
+    provider TEXT,
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     PRIMARY KEY (session_id, lane),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE

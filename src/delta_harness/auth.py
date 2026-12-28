@@ -14,6 +14,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any
+from collections.abc import Mapping
 from urllib.parse import urlparse
 
 from delta_harness.config import ConfigError, auth_store_path, harness_home
@@ -295,6 +296,63 @@ def ensure_host_approval(
             f"persetujuan host {host!r} ditolak untuk provider {provider_key!r}"
         )
     approve_host(workspace, host)
+
+
+def literal_key_warnings(
+    config: Mapping[str, Any] | None,
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    workspace: str | os.PathLike[str] | None = None,
+) -> list[str]:
+    """Warn when a literal API key sits in a git-tracked config file."""
+    if not isinstance(config, Mapping):
+        return []
+    providers = config.get("providers")
+    literal_providers: list[str] = []
+    containers: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(providers, Mapping):
+        for name, entry in providers.items():
+            if isinstance(entry, Mapping):
+                containers.append((str(name), entry))
+    elif isinstance(config.get("gateway"), Mapping):
+        containers.append(("gateway", config["gateway"]))
+    for name, entry in containers:
+        ref = entry.get("api_key")
+        if ref is not None and api_key_ref_kind(ref) == "literal":
+            literal_providers.append(name)
+    if not literal_providers:
+        return []
+    path = Path(config_path) if config_path is not None else None
+    root = Path(workspace).resolve() if workspace is not None else (path.parent if path is not None else Path.cwd())
+    if path is None or not path.is_file():
+        return []
+    if not (root / ".git").exists() and not (root.parent / ".git").exists():
+        return []
+    tracked = False
+    try:
+        import subprocess
+
+        try:
+            relative = str(path.resolve().relative_to(root.resolve()))
+        except ValueError:
+            relative = str(path.resolve())
+        completed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", relative],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        tracked = completed.returncode == 0
+    except Exception:
+        tracked = False
+    if not tracked:
+        return []
+    return [
+        "Peringatan: API key literal ditemukan di config yang di-track git "
+        f"({path}): provider {', '.join(sorted(literal_providers))}. "
+        "Pindahkan ke {env:NAMA} atau {auth:nama}."
+    ]
 
 
 def auth_file_mode_is_private(path: Path) -> bool:

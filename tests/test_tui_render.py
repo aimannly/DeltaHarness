@@ -64,15 +64,20 @@ def test_palette_catalog_contains_only_real_commands_and_filters_queries() -> No
         "/new",
         "/explore",
         "/learnings",
+        "/model",
+        "/connect",
         "/exit",
     )
-    assert len(palette.COMMANDS) == len(set(palette.command_names())) == 14
+    assert len(palette.COMMANDS) == len(set(palette.command_names())) == 16
     assert palette.palette_query_for_text("/") == ""
     assert palette.palette_query_for_text("/con") == "con"
     assert palette.palette_query_for_text("/etc/hosts") is None
     assert palette.palette_query_for_text("/plan dua\nbaris") is None
     assert palette.palette_query_for_text("halo") is None
-    assert [c.name for c in palette.filter_commands("con")] == ["/context"]
+    assert [c.name for c in palette.filter_commands("con")] == [
+        "/context",
+        "/connect",
+    ]
     assert [c.name for c in palette.filter_commands("")] == list(
         palette.command_names()
     )
@@ -780,7 +785,7 @@ def test_render_palette_windows_items_and_marks_selection() -> None:
     assert "/context" in full
     assert "/planner" in full
     assert "/learnings" not in full
-    assert "9 perintah berikutnya" in full
+    assert "11 perintah berikutnya" in full
     assert "› /context" in full
     _assert_supported_glyphs(full)
 
@@ -789,7 +794,7 @@ def test_render_palette_windows_items_and_marks_selection() -> None:
     assert "perintah berikutnya" in middle
     assert "/revise" in middle
     assert "/learnings" not in middle
-    tail = str(render.render_palette(items, selected_index=12, max_items=5))
+    tail = str(render.render_palette(items, selected_index=14, max_items=5))
     assert "/learnings" in tail
     assert "perintah sebelumnya" in tail
     # Only five command rows are rendered (plus header/indicators).

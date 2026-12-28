@@ -27,6 +27,7 @@ from typing import Any
 
 import httpx
 
+from delta_harness.auth import api_key_ref_kind, ensure_host_approval
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import load_config
 from delta_harness.ledger import db
@@ -456,6 +457,7 @@ def resolve_model_binding(
     *,
     model_override: str | None = None,
     use_fallback: bool = False,
+    provider_override: str | None = None,
 ) -> ModelBinding:
     """Map a logical role to a concrete provider/model and limits (FR-01)."""
     models = config.get("models", {})
@@ -584,6 +586,26 @@ def resolve_model_binding(
             override_cfg,
             tier=tier,
             model_id=chosen_model,
+            legacy_telemetry=not has_providers,
+        )
+    if provider_override:
+        override_cfg_map = dict(role_cfg)
+        override_cfg_map["provider"] = provider_override
+        chosen = str(model_override or role_cfg.get("id") or "")
+        if has_providers:
+            _, chosen = _parse_model_ref(config, chosen, provider_override)
+        return _make_binding(
+            config,
+            role=base_role,
+            agent_tier=tier,
+            model_id=chosen,
+            binding_cfg=override_cfg_map,
+            provider_key=provider_override,
+            fallback_model=(
+                str(role_cfg.get("fallback"))
+                if isinstance(role_cfg.get("fallback"), str)
+                else None
+            ),
             legacy_telemetry=not has_providers,
         )
     return _role_cfg_binding(
@@ -2201,23 +2223,23 @@ class NineRouterClient:
         extra_body: Mapping[str, Any] | None,
     ) -> ChatResult:
         spec = self._spec_for_binding(binding)
+        if not self._allow_insecure_host_keys and api_key_ref_kind(spec.api_key_ref) in {
+            "env",
+            "auth",
+        }:
+            try:
+                ensure_host_approval(
+                    workspace=self.workspace,
+                    provider_key=spec.key,
+                    host=spec.host,
+                    api_key_ref=spec.api_key_ref,
+                    official_hosts=spec.official_hosts,
+                    interactive=self.interactive,
+                    confirm_fn=self.confirm_fn,
+                )
+            except Exception as exc:
+                raise RouterError(self._safe_error(str(exc))) from exc
         key = self._resolve_api_key_for_spec(spec)
-        if key is not None and not self._allow_insecure_host_keys:
-            from delta_harness.auth import api_key_ref_kind, ensure_host_approval
-
-            if api_key_ref_kind(spec.api_key_ref) in {"env", "auth"}:
-                try:
-                    ensure_host_approval(
-                        workspace=self.workspace,
-                        provider_key=spec.key,
-                        host=spec.host,
-                        api_key_ref=spec.api_key_ref,
-                        official_hosts=spec.official_hosts,
-                        interactive=self.interactive,
-                        confirm_fn=self.confirm_fn,
-                    )
-                except Exception as exc:
-                    raise RouterError(self._safe_error(str(exc))) from exc
         headers = self._headers(spec, key)
         body = self._build_body(
             binding,

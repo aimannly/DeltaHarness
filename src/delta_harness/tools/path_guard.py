@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import IO, Any
 from urllib.parse import unquote
 
+from delta_harness.auth import api_key_ref_kind
 from delta_harness.config import find_config, load_raw_config
 
 __all__ = [
@@ -48,10 +49,14 @@ DEFAULT_DENY_PATTERNS: tuple[str, ...] = (
 NEVER_WRITE_PATTERNS: tuple[str, ...] = (
     "harness.config.json",
     "**/harness.config.json",
+    "harness.config.jsonc",
+    "**/harness.config.jsonc",
     ".delta_harness",
     ".delta_harness/**",
     "**/.delta_harness",
     "**/.delta_harness/**",
+    "auth.json",
+    "**/auth.json",
 )
 
 PROTECTED_PATTERNS: tuple[str, ...] = (
@@ -223,6 +228,29 @@ def _match_patterns(
     return None
 
 
+def _config_file_has_literal_key(canonical: str) -> bool:
+    try:
+        data = load_raw_config(canonical)
+    except Exception:
+        return False
+    containers: list[Mapping[str, Any]] = []
+    if isinstance(data, Mapping):
+        containers.append(data)
+        providers = data.get("providers")
+        if isinstance(providers, Mapping):
+            for entry in providers.values():
+                if isinstance(entry, Mapping):
+                    containers.append(entry)
+        gateway = data.get("gateway")
+        if isinstance(gateway, Mapping):
+            containers.append(gateway)
+    for container in containers:
+        ref = container.get("api_key")
+        if ref is not None and api_key_ref_kind(ref) == "literal":
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class PathCheckResult:
     canonical_path: str
@@ -328,6 +356,27 @@ class PathGuard:
                 decision="deny",
                 reason="outside_workspace",
             )
+
+        # Agent tools must never read auth.json or a config containing a
+        # literal API key. Config files with only env/auth references remain
+        # readable (legacy tests expect read access to harness.config.json).
+        basename = os.path.basename(canonical).lower()
+        if operation == "read":
+            if basename == "auth.json":
+                return PathCheckResult(
+                    canonical_path=canonical,
+                    operation=operation,
+                    decision="deny",
+                    reason="auth_store",
+                )
+            if basename in {"harness.config.json", "harness.config.jsonc"}:
+                if _config_file_has_literal_key(canonical):
+                    return PathCheckResult(
+                        canonical_path=canonical,
+                        operation=operation,
+                        decision="deny",
+                        reason="config_contains_key",
+                    )
 
         matched = _match_patterns(
             self._deny_patterns, canonical, self._root_canonical

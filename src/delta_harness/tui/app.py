@@ -73,7 +73,7 @@ try:  # Textual is an optional dependency.
     from textual.containers import Container, Horizontal, VerticalScroll
     from textual.css.query import NoMatches
     from textual.screen import ModalScreen
-    from textual.widgets import Button, RichLog, Static, TextArea
+    from textual.widgets import Button, Input, RichLog, Static, TextArea
 
     _TEXTUAL_AVAILABLE = True
 except Exception:  # pragma: no cover - exercised only without the extra
@@ -83,6 +83,7 @@ except Exception:  # pragma: no cover - exercised only without the extra
     Button = object  # type: ignore[assignment,misc]
     Container = object  # type: ignore[assignment,misc]
     Horizontal = object  # type: ignore[assignment,misc]
+    Input = object  # type: ignore[assignment,misc]
     ModalScreen = object  # type: ignore[assignment,misc]
     RichLog = object  # type: ignore[assignment,misc]
     Static = object  # type: ignore[assignment,misc]
@@ -573,6 +574,35 @@ class _SessionWorker:
         self._requests.put(("command", raw.strip()))
         self._wake()
 
+    def connect_credential(
+        self,
+        provider: str | None,
+        auth_name: str | None,
+        api_key: str,
+    ) -> str:
+        """Save a credential on the worker thread without printing the key."""
+
+        def run() -> str:
+            session = self.session
+            if session is None:
+                return "Session belum siap."
+            try:
+                text = session.connect_auth(
+                    provider,
+                    api_key=api_key,
+                    auth_name=auth_name,
+                )
+            except Exception as exc:
+                text = f"Connect gagal: {exc}"
+            try:
+                text = session.vault.scrub(text).text
+                session._emit_warning_event(text, source="connect", level="warning")
+            except Exception:
+                pass
+            return text
+
+        return self._call(run)
+
     async def _handle_command(self, raw: str) -> None:
         text = str(raw or "").strip()
         parsed = parse_slash_command(text)
@@ -825,6 +855,82 @@ if _TEXTUAL_AVAILABLE:
             event.stop()
             button_id = str(getattr(event.button, "id", "") or "")
             self._decide(button_id == "confirm-allow")
+
+    class ConnectModal(ModalScreen[Any]):
+        """Masked API-key entry for ``/connect``; never logs or echoes the key."""
+
+        BINDINGS = [Binding("escape", "cancel", "Batal")]
+
+        def __init__(
+            self,
+            *,
+            provider: str,
+            auth_name: str,
+            base_url: str = "",
+        ) -> None:
+            super().__init__()
+            self.provider = provider
+            self.auth_name = auth_name
+            self.base_url = base_url
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(
+                f"CONNECT {self.provider} -> auth '{self.auth_name}'",
+                id="connect-header",
+                markup=False,
+            )
+            if self.base_url:
+                yield Static(
+                    f"base_url terikat: {self.base_url}",
+                    id="connect-base",
+                    markup=False,
+                )
+            yield Static(
+                "API key (input tersamar, tidak disimpan di transcript):",
+                id="connect-label",
+                markup=False,
+            )
+            yield Input(
+                password=True,
+                id="connect-key",
+                placeholder="API key...",
+            )
+            with Horizontal(id="connect-actions"):
+                yield Button("Batal (Esc)", id="connect-cancel")
+                yield Button("Simpan", id="connect-save", variant="primary")
+
+        def on_mount(self) -> None:
+            try:
+                self.query_one("#connect-key", Input).focus()
+            except Exception:
+                pass
+
+        def _result(self) -> None:
+            try:
+                secret = str(self.query_one("#connect-key", Input).value or "").strip()
+            except Exception:
+                secret = ""
+            self.dismiss(
+                {
+                    "provider": self.provider,
+                    "auth_name": self.auth_name,
+                    "api_key": secret,
+                }
+            )
+
+        def on_input_submitted(self, event: Any) -> None:
+            event.stop()
+            self._result()
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            if str(getattr(event.button, "id", "")) == "connect-save":
+                self._result()
+            else:
+                self.dismiss(None)
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
 
     class PlanCard(Container):
         """Inline plan action bar with default-disabled buttons when stale."""
@@ -1161,8 +1267,22 @@ if _TEXTUAL_AVAILABLE:
             layout: horizontal;
             align-horizontal: right;
         }
-        #confirm-actions Button {
+        #connect-actions Button {
             margin-left: 1;
+        }
+        ConnectModal {
+            align: center middle;
+        }
+        #connect-header {
+            height: 1;
+            text-style: bold;
+        }
+        #connect-base, #connect-label {
+            height: auto;
+            margin-top: 1;
+        }
+        #connect-key {
+            margin-top: 1;
         }
         """
 
@@ -2017,9 +2137,74 @@ if _TEXTUAL_AVAILABLE:
             if worker is None:
                 return
             if parsed is not None:
+                if parsed[0] == "/connect":
+                    parts = parsed[1].split()
+                    provider = parts[0] if parts else None
+                    auth_name = parts[1] if len(parts) > 1 else None
+                    self._open_connect_modal(provider, auth_name)
+                    return
                 worker.command(text)
             else:
                 worker.prompt(text)
+
+        def _open_connect_modal(
+            self, provider: str | None, auth_name: str | None
+        ) -> None:
+            worker = self.worker
+            if worker is None:
+                return
+            resolved_provider = provider or ""
+            resolved_auth = auth_name or resolved_provider or "default"
+            base_url = ""
+            try:
+                session = getattr(worker, "session", None)
+                if session is not None:
+                    cfg = getattr(session, "config", {})
+                    providers = cfg.get("providers") if isinstance(cfg, dict) else None
+                    target = resolved_provider or (
+                        getattr(getattr(session, "binding", None), "provider_key", "") or "9router"
+                    )
+                    resolved_provider = target
+                    resolved_auth = auth_name or target
+                    try:
+                        from delta_harness.providers import resolve_provider
+
+                        if isinstance(providers, dict) and target in providers:
+                            base_url = resolve_provider(cfg, target).base_url
+                    except Exception:
+                        base_url = ""
+            except Exception:
+                pass
+
+            def on_closed(result: Any) -> None:
+                if isinstance(result, dict):
+                    secret = str(result.get("api_key") or "")
+                    if secret:
+                        try:
+                            worker.connect_credential(
+                                result.get("provider") or resolved_provider or None,
+                                result.get("auth_name") or resolved_auth,
+                                secret,
+                            )
+                        finally:
+                            secret = ""
+                    else:
+                        try:
+                            worker._emit_local_notice(
+                                "Connect dibatalkan: API key kosong."
+                            )
+                        except Exception:
+                            pass
+                self._focus_composer()
+
+            self.push_screen(
+                ConnectModal(
+                    provider=resolved_provider or "9router",
+                    auth_name=resolved_auth,
+                    base_url=base_url,
+                ),
+                on_closed,
+            )
 
         # --- event pump & rendering --------------------------------------
         def _pump_events(self) -> None:

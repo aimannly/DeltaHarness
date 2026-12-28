@@ -94,6 +94,16 @@ COMMANDS: tuple[PaletteCommand, ...] = (
         "Kelola auto-learnings",
     ),
     PaletteCommand(
+        "/model",
+        "/model [nomor|provider:id]",
+        "Tampilkan atau pilih model untuk lane aktif",
+    ),
+    PaletteCommand(
+        "/connect",
+        "/connect [provider] [auth-name]",
+        "Simpan API key tersamar ke auth.json",
+    ),
+    PaletteCommand(
         "/exit",
         "/exit",
         "Keluar dari Delta Cockpit",

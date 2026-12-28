@@ -1600,15 +1600,19 @@ def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
             )
             assert "/context" in str(palette_widget.render())
             assert "/planner" in str(palette_widget.render())
-            assert "... 9 perintah berikutnya" in str(palette_widget.render())
+            assert "... 11 perintah berikutnya" in str(palette_widget.render())
             # All listed commands are real commands (unique, start with '/').
-            assert len(palette_mod.COMMANDS) == 14
+            assert len(palette_mod.COMMANDS) == 16
             assert all(c.name.startswith("/") for c in app.palette_items)
             await pilot.press("c", "o")
             await pilot.pause(0.05)
             assert composer.text == "/co"
             assert app.palette_query == "co"
-            assert [c.name for c in app.palette_items] == ["/context", "/exit"]
+            assert [c.name for c in app.palette_items] == [
+                "/context",
+                "/connect",
+                "/exit",
+            ]
             assert app.palette_index == 0
             await pilot.press("enter")
             await pilot.pause(0.05)
@@ -1626,8 +1630,8 @@ def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
             await pilot.press("ctrl+p")
             await pilot.pause(0.05)
             assert app.palette_visible is True
-            assert len(app.palette_items) == 14
-            assert "9 perintah berikutnya" in str(palette_widget.render())
+            assert len(app.palette_items) == 16
+            assert "11 perintah berikutnya" in str(palette_widget.render())
             await pilot.press("down")
             await pilot.pause(0.05)
             assert app.palette_index == 1

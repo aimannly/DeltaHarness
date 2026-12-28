@@ -175,6 +175,27 @@ class ProviderSpec:
         return dict(self.headers)
 
 
+def configured_key_env_names(config: Mapping[str, Any] | None) -> set[str]:
+    """Return env var names referenced by provider ``{env:NAME}`` keys."""
+    names: set[str] = set()
+    if not isinstance(config, Mapping):
+        return names
+    providers = config.get("providers")
+    refs: list[Any] = []
+    if isinstance(providers, Mapping) and providers:
+        for entry in providers.values():
+            if isinstance(entry, Mapping):
+                refs.append(entry.get("api_key"))
+    else:
+        names.add("NINE_ROUTER_API_KEY")
+    for ref in refs:
+        if isinstance(ref, str) and ref.startswith("{env:") and ref.endswith("}"):
+            name = ref[5:-1].strip()
+            if name:
+                names.add(name)
+    return names
+
+
 def is_official_or_local_host(
     host: str, *, official_hosts: tuple[str, ...] = ()
 ) -> bool:

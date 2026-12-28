@@ -22,6 +22,12 @@ from rich.console import Console
 from rich.panel import Panel
 
 from delta_harness import __version__, awareness, usage as usage_mod
+from delta_harness.auth import (
+    api_key_ref_kind,
+    ensure_host_approval,
+    literal_key_warnings,
+    save_auth_credential,
+)
 from delta_harness.compiler import jit_rules, memory as memory_mod, repo_map
 from delta_harness.compiler.precompile import collect_precompile_metrics
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
@@ -32,6 +38,11 @@ from delta_harness.config import (
     load_config,
     parse_jsonc,
     resolve_config,
+)
+from delta_harness.providers import (
+    PROVIDER_PRESETS,
+    resolve_all_bindings,
+    resolve_provider,
 )
 from delta_harness.guard import (
     BudgetGuard,
@@ -251,6 +262,29 @@ class MeterState:
             cfg = models.get(role)
             if isinstance(cfg, Mapping) and cfg.get("id") == self.active_model_id:
                 if cfg.get("price_miss_per_1m") is not None:
+                    return cfg
+        for role in ("executor", "planner"):
+            cfg = models.get(role)
+            if not isinstance(cfg, Mapping):
+                continue
+            fallback = cfg.get("fallback")
+            if isinstance(fallback, Mapping):
+                if str(fallback.get("id") or "") == self.active_model_id:
+                    if fallback.get("price_miss_per_1m") is not None:
+                        merged = dict(cfg)
+                        merged.update(
+                            {
+                                k: v
+                                for k, v in fallback.items()
+                                if k.startswith("price_") or k == "currency"
+                            }
+                        )
+                        return merged
+            elif isinstance(fallback, str):
+                fallback_id = fallback
+                if ":" in fallback_id:
+                    fallback_id = fallback_id.split(":", 1)[1]
+                if fallback_id == self.active_model_id and cfg.get("price_miss_per_1m") is not None:
                     return cfg
         return None
 
@@ -716,6 +750,7 @@ class HarnessSession:
             self.workspace = Path.cwd()
         self.model_override = model_override
         self.interactive = interactive
+        self._api_key_providers_checked = False
         self.stream = bool(stream)
         self.stream_prefix = ""
         self.last_response_streamed = False
@@ -737,6 +772,10 @@ class HarnessSession:
                 repo_root=self.workspace,
                 custom_patterns_file=self._configured_custom_patterns_file(),
             )
+        )
+        self._register_provider_secrets()
+        self.startup_warnings = literal_key_warnings(
+            self.config, config_path=self.config_path, workspace=self.workspace
         )
         self.session_id = session_id or f"S-{uuid.uuid4().hex[:12]}"
         self.project_hash = project_hash
@@ -983,6 +1022,9 @@ class HarnessSession:
                     vault=self.vault,
                     session_id=self.session_id,
                     project_hash=self.project_hash,
+                    workspace=self.workspace,
+                    interactive=bool(self.interactive),
+                    confirm_fn=self.confirm_fn,
                 )
             )
             if hasattr(self.client, "on_attempt_event"):
@@ -1149,6 +1191,191 @@ class HarnessSession:
             path = self.workspace / path
         return str(path)
 
+    def _register_provider_secrets(self) -> None:
+        """Register resolved provider API keys in the vault (never logged)."""
+        from delta_harness.auth import resolve_api_key_ref
+
+        def register(ref: Any, base_url: str) -> None:
+            try:
+                value = resolve_api_key_ref(ref, base_url=base_url)
+            except Exception:
+                return
+            if value:
+                try:
+                    self.vault.register_secret(value)
+                except Exception:
+                    pass
+
+        providers = self.config.get("providers")
+        if isinstance(providers, Mapping) and providers:
+            for name in providers:
+                try:
+                    spec = resolve_provider(self.config, str(name))
+                except Exception:
+                    continue
+                register(spec.api_key_ref, spec.base_url)
+        else:
+            legacy = os.environ.get(API_KEY_ENV)
+            if legacy and legacy.strip():
+                try:
+                    self.vault.register_secret(legacy.strip())
+                except Exception:
+                    pass
+
+    def _validate_provider_key_hosts(self) -> None:
+        """Fail early in -p/non-interactive mode when host approval is needed."""
+        if self._api_key_providers_checked:
+            return
+        self._api_key_providers_checked = True
+        provider_keys: set[str] = set()
+        for role in ("planner", "executor", "worker_free", "subagent", "fallback"):
+            try:
+                binding = resolve_model_binding(self.config, role)
+                provider_keys.add(binding.provider_key or "9router")
+            except Exception:
+                continue
+        provider_keys.add(self.binding.provider_key or "9router")
+        for name in sorted(provider_keys):
+            try:
+                spec = resolve_provider(self.config, name)
+            except Exception:
+                continue
+            try:
+                ensure_host_approval(
+                    workspace=self.workspace,
+                    provider_key=spec.key,
+                    host=spec.host,
+                    api_key_ref=spec.api_key_ref,
+                    official_hosts=spec.official_hosts,
+                    interactive=bool(self.interactive),
+                    confirm_fn=self.confirm_fn,
+                )
+            except Exception as exc:
+                raise ConfigError(str(exc)) from exc
+
+    def list_models(self) -> list[dict[str, str]]:
+        return resolve_all_bindings(self.config)
+
+    def render_models(self) -> str:
+        options = self.list_models()
+        lines = [
+            f"Model aktif: {self.active_model_id} (lane {self.lane}, provider {self.binding.provider})",
+            "Model tersedia:",
+        ]
+        if not options:
+            lines.append("  (tidak ada binding model di config)")
+        for index, option in enumerate(options, start=1):
+            marker = "*" if (
+                option["id"] == self.active_model_id
+                and option["provider"] == self.binding.provider_key
+            ) else " "
+            lines.append(
+                f"  {marker} {index}. {option['provider']}:{option['id']} [{option['role']}]"
+            )
+        lines.append("Pakai /model <nomor|provider:id> untuk memilih model.")
+        return "\n".join(lines)
+
+    def select_model(self, arg: str) -> str:
+        raw = str(arg or "").strip()
+        if not raw:
+            return self.render_models()
+        options = self.list_models()
+        choice: dict[str, str] | None = None
+        if raw.isdigit():
+            index = int(raw)
+            if 1 <= index <= len(options):
+                choice = options[index - 1]
+            else:
+                return f"Model nomor {index} tidak tersedia (1..{len(options)})."
+        else:
+            for option in options:
+                if raw in (option["id"], f"{option['provider']}:{option['id']}") or (
+                    raw.startswith(f"{option['provider']}/")
+                    and raw.split("/", 1)[1] == option["id"]
+                ):
+                    choice = option
+                    break
+            if choice is None and ":" in raw:
+                provider_name, model_id = raw.split(":", 1)
+                try:
+                    resolve_provider(self.config, provider_name)
+                except Exception as exc:
+                    return f"Model tidak dikenal: {exc}"
+                choice = {"provider": provider_name, "id": model_id.strip(), "role": "custom"}
+            if choice is None:
+                provider_name = self.binding.provider_key or "9router"
+                target = raw
+                if isinstance(self.config.get("providers"), Mapping) and self.config.get("providers"):
+                    try:
+                        resolved_spec = resolve_provider(self.config, provider_name)
+                        if resolved_spec.key:
+                            pass
+                    except Exception:
+                        pass
+                choice = {"provider": provider_name, "id": target, "role": self.lane}
+        target_lane = self.lane if self.lane in ("planner", "executor") else "executor"
+        model_ref = choice["id"]
+        try:
+            self._validate_provider_key_hosts()
+            changed = self.set_lane_model(
+                target_lane,
+                model_ref,
+                provider=choice.get("provider")
+                if isinstance(self.config.get("providers"), Mapping)
+                and self.config.get("providers")
+                else None,
+            )
+        except Exception as exc:
+            return f"Model tidak dapat diganti: {exc}"
+        if not changed:
+            return f"Model {self.lane.capitalize()} tetap {choice['id']}."
+        return (
+            f"Model {self.lane.capitalize()} diganti ke {choice['provider']}:"
+            f"{self.active_model_id}; lane {self.lane.capitalize()} di-flush (model_swap)."
+        )
+
+    def connect_auth(
+        self,
+        provider_name: str | None = None,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        auth_name: str | None = None,
+    ) -> str:
+        providers = self.config.get("providers")
+        target = str(provider_name or "").strip() or self.binding.provider_key or "9router"
+        resolved_base = base_url
+        if not resolved_base:
+            if isinstance(providers, Mapping) and target in providers:
+                spec = resolve_provider(self.config, target)
+                resolved_base = spec.base_url
+            elif target in PROVIDER_PRESETS and PROVIDER_PRESETS[target].base_url:
+                resolved_base = str(PROVIDER_PRESETS[target].base_url)
+            else:
+                spec = resolve_provider(self.config, None)
+                resolved_base = spec.base_url
+        if api_key is None:
+            import getpass
+
+            api_key = getpass.getpass(f"API key untuk {target} (tersamar)> ")
+        secret = str(api_key or "").strip()
+        if not secret:
+            return "Connect dibatalkan: API key kosong."
+        name = str(auth_name or target).strip()
+        try:
+            path = save_auth_credential(name, secret, str(resolved_base))
+        except Exception as exc:
+            return f"Connect gagal: {exc}"
+        try:
+            self.vault.register_secret(secret)
+        except Exception:
+            pass
+        return (
+            f"Auth {name!r} disimpan ke {path} (izin pengguna saja), "
+            f"terikat ke base_url {resolved_base}. "
+            f"Pakai api_key \"{{auth:{name}}}\" pada provider."
+        )
+
     def _digest_for_names(self, names: Sequence[str]) -> str:
         return self.vault.internal_hash(json.dumps(list(names), sort_keys=True))
 
@@ -1215,8 +1442,19 @@ class HarnessSession:
                     if override
                     else (str(row.get("model_id") or "") or None)
                 )
+                row_provider = row.get("provider")
+                provider_override = (
+                    str(row_provider)
+                    if row_provider
+                    and isinstance(self.config.get("providers"), Mapping)
+                    and self.config.get("providers")
+                    else None
+                )
                 binding = resolve_model_binding(
-                    self.config, lane_name, model_override=model
+                    self.config,
+                    lane_name,
+                    model_override=model,
+                    provider_override=provider_override,
                 )
                 state.binding = binding
                 state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
@@ -1275,6 +1513,7 @@ class HarnessSession:
                 pinned_prefix_hash=state.pinned_prefix_hash,
                 context_limit=int(state.binding.context_limit),
                 output_limit=int(state.binding.output_limit),
+                provider=getattr(state.binding, "provider_key", None) or None,
             )
         self.conn.commit()
 
@@ -1349,7 +1588,13 @@ class HarnessSession:
         self.meter.context_limit = int(self.binding.context_limit)
         self.meter.output_limit = int(self.binding.output_limit)
 
-    def set_lane_model(self, lane: str, model_id: str) -> bool:
+    def set_lane_model(
+        self,
+        lane: str,
+        model_id: str,
+        *,
+        provider: str | None = None,
+    ) -> bool:
         """Change one lane's model, flushing only that lane on a real change."""
         if lane not in ("planner", "executor"):
             raise ValueError(f"unknown lane: {lane!r}")
@@ -1357,13 +1602,21 @@ class HarnessSession:
         if not new_model:
             raise ValueError("model_id must not be empty")
         state = self._lane_states[lane]
-        if state.model_id == new_model:
-            return False
-        state.binding = resolve_model_binding(
-            self.config, lane, model_override=new_model
+        target_binding = resolve_model_binding(
+            self.config,
+            lane,
+            model_override=new_model,
+            provider_override=provider,
         )
+        resolved_model = str(target_binding.model_id)
+        if (
+            state.model_id == resolved_model
+            and state.binding.provider_key == target_binding.provider_key
+        ):
+            return False
+        state.binding = target_binding
         state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
-            __version__, new_model, state.system_prompt, state.toolset_digest
+            __version__, resolved_model, state.system_prompt, state.toolset_digest
         )
         previous = self._active_lane
         if previous == lane:
@@ -1374,10 +1627,11 @@ class HarnessSession:
             session_id=self.session_id,
             lane=lane,
             role=state.role,
-            model_id=new_model,
+            model_id=resolved_model,
             pinned_prefix_hash=state.pinned_prefix_hash,
             context_limit=int(state.binding.context_limit),
             output_limit=int(state.binding.output_limit),
+            provider=getattr(state.binding, "provider_key", None) or None,
         )
         self.conn.commit()
         self._switch_lane(previous)
@@ -2561,16 +2815,36 @@ class HarnessSession:
             if not args:
                 self._switch_lane("planner")
                 return f"Lane Planner aktif ({self.active_model_id})."
-            if not self.set_lane_model("planner", args):
+            try:
+                changed = self.set_lane_model("planner", args)
+            except Exception as exc:
+                return f"Model tidak dapat diganti: {exc}"
+            if not changed:
                 return f"Model Planner tetap {args}."
             return f"Model Planner diganti ke {args}; lane Planner di-flush (model_swap)."
         if name == "/executor":
             if not args:
                 self._switch_lane("executor")
                 return f"Lane Executor aktif ({self.active_model_id})."
-            if not self.set_lane_model("executor", args):
+            try:
+                changed = self.set_lane_model("executor", args)
+            except Exception as exc:
+                return f"Model tidak dapat diganti: {exc}"
+            if not changed:
                 return f"Model Executor tetap {args}."
             return f"Model Executor diganti ke {args}; lane Executor di-flush (model_swap)."
+        if name == "/model":
+            return self.select_model(args)
+        if name == "/connect":
+            parts = args.split(None, 1)
+            provider_name = parts[0] if parts else None
+            auth_name = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+            if not self.interactive:
+                return (
+                    "Connect ditolak: mode non-interaktif tidak dapat meminta "
+                    "API key secara tersamar."
+                )
+            return self.connect_auth(provider_name, auth_name=auth_name)
         if name == "/swap":
             p_model, e_model, changed = self.swap_lane_models()
             if not changed:
@@ -3755,6 +4029,9 @@ def _print_status(
     ]
     if key_warning is not None:
         lines.append(key_warning)
+    lines.extend(
+        literal_key_warnings(cfg, config_path=path, workspace=resolved.workspace)
+    )
     console.print("\n".join(lines))
 
 
@@ -3973,6 +4250,122 @@ def _list_existing_configs(
     ]
 
 
+@app.command("connect")
+def connect_command(
+    provider: Optional[str] = typer.Argument(
+        None, help="Nama provider/preset (mis. 9router, openai, anthropic)."
+    ),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json(c)."
+    ),
+    name: Optional[str] = typer.Option(
+        None, "--name", help="Nama entri auth.json (default: nama provider)."
+    ),
+    base_url: Optional[str] = typer.Option(
+        None, "--base-url", help="Override base_url yang diikat ke auth."
+    ),
+) -> None:
+    """Save an API key to ~/.delta_harness/auth.json with masked input."""
+    import getpass
+
+    console = Console()
+    try:
+        resolved = _resolve_config(config)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"Config error: {exc}", markup=False, highlight=False)
+        raise typer.Exit(code=1)
+    cfg = resolved.data
+    target = str(provider or "").strip() or "9router"
+    resolved_base = base_url
+    if not resolved_base:
+        providers = cfg.get("providers")
+        if isinstance(providers, Mapping) and target in providers:
+            try:
+                resolved_base = resolve_provider(cfg, target).base_url
+            except Exception as exc:
+                console.print(f"Config error: {exc}", markup=False, highlight=False)
+                raise typer.Exit(code=1)
+        elif target in PROVIDER_PRESETS and PROVIDER_PRESETS[target].base_url:
+            resolved_base = str(PROVIDER_PRESETS[target].base_url)
+        else:
+            try:
+                resolved_base = resolve_provider(cfg, None).base_url
+            except Exception:
+                resolved_base = "http://localhost:20128/v1"
+    try:
+        secret = getpass.getpass(f"API key untuk {target} (tersamar)> ")
+    except (EOFError, KeyboardInterrupt):
+        console.print("Connect dibatalkan.")
+        raise typer.Exit(code=1)
+    secret = str(secret or "").strip()
+    if not secret:
+        console.print("Connect dibatalkan: API key kosong.", markup=False)
+        raise typer.Exit(code=1)
+    try:
+        path = save_auth_credential(name or target, secret, str(resolved_base))
+    except Exception as exc:
+        console.print(f"Connect gagal: {exc}", markup=False)
+        raise typer.Exit(code=1)
+    console.print(
+        f"Auth {name or target!r} disimpan ke {path} (izin pengguna saja), "
+        f"terikat ke base_url {resolved_base}.",
+        markup=False,
+        highlight=False,
+    )
+
+
+@app.command("model")
+def model_command(
+    selection: Optional[str] = typer.Argument(
+        None, help="Nomor atau provider:id untuk dipilih."
+    ),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Path to harness.config.json(c)."
+    ),
+) -> None:
+    """List configured model bindings (and optionally validate a selection)."""
+    console = Console()
+    try:
+        resolved = _resolve_config(config)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"Config error: {exc}", markup=False, highlight=False)
+        raise typer.Exit(code=1)
+    options = resolve_all_bindings(resolved.data)
+    if selection is not None:
+        raw = selection.strip()
+        matched = None
+        if raw.isdigit():
+            index = int(raw)
+            if 1 <= index <= len(options):
+                matched = options[index - 1]
+        else:
+            for option in options:
+                if raw in (option["id"], f"{option['provider']}:{option['id']}"):
+                    matched = option
+                    break
+        if matched is None:
+            console.print(f"Model tidak ditemukan: {raw}", markup=False)
+            raise typer.Exit(code=1)
+        console.print(
+            f"Model dipilih: {matched['provider']}:{matched['id']} [{matched['role']}] "
+            "(gunakan /model di sesi untuk menerapkan ke lane aktif)",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        return
+    lines = ["Model tersedia:"]
+    for index, option in enumerate(options, start=1):
+        lines.append(
+            f"  {index}. {option['provider']}:{option['id']} [{option['role']}]"
+        )
+    if not options:
+        lines.append("  (tidak ada binding model di config)")
+    console.print(
+        "\n".join(lines), markup=False, highlight=False, soft_wrap=True
+    )
+
+
 @app.command("config")
 def config_command(
     config: Optional[Path] = typer.Option(
@@ -4025,6 +4418,11 @@ def config_command(
         f"Provider aktif: {provider}",
         f"Model aktif ({role}): {model_id}",
     ]
+    lines.extend(
+        literal_key_warnings(
+            cfg, config_path=resolved.path, workspace=resolved.workspace
+        )
+    )
     console.print(
         "\n".join(lines), markup=False, highlight=False, soft_wrap=True
     )
@@ -4293,6 +4691,8 @@ def run_session(
             ledger_path=ledger_path,
             usage_db_path=usage_db_path,
         )
+        if not interactive:
+            session._validate_provider_key_hosts()
     except Exception as exc:
         console.print(
             f"Session error: {exc}",
@@ -4301,6 +4701,14 @@ def run_session(
             soft_wrap=True,
         )
         return 1, ""
+    if getattr(session, "startup_warnings", None):
+        for warning in session.startup_warnings:
+            try:
+                console.print(
+                    warning, markup=False, highlight=False, soft_wrap=True
+                )
+            except Exception:
+                pass
     if interactive:
         session.stream_prefix = "Assistant> "
     outputs: list[str] = []

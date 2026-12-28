@@ -13,6 +13,7 @@ from typing import Any
 from delta_harness.compiler.vault import PLACEHOLDER_RE, LocalTokenVault
 from delta_harness.config import load_config
 from delta_harness.procenv import clean_env
+from delta_harness.providers import configured_key_env_names
 from delta_harness.tools import receipts
 from delta_harness.tools.base import (
     ConfirmFn,
@@ -111,13 +112,18 @@ def shell(
 
     cwd = str(workspace) if workspace is not None else None
     timed_out = False
+    child_env = clean_env()
+    for name in configured_key_env_names(cfg):
+        child_env.pop(name, None)
+    if vault is not None and hasattr(vault, "scrub_env"):
+        child_env = vault.scrub_env(child_env)
     try:
         completed = subprocess.run(
             _command_argv(command),
             capture_output=True,
             encoding="utf-8",
             errors="replace",
-            env=clean_env(),
+            env=child_env,
             timeout=max(1, int(timeout_sec)),
             cwd=cwd,
             check=False,

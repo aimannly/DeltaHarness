@@ -1069,6 +1069,18 @@ class LocalTokenVault:
             self._next_id = max_id + 1
         return self._next_id
 
+    def scrub_env(self, env: Mapping[str, str]) -> dict[str, str]:
+        """Return a copy of *env* without any registered secret values."""
+        if not self._secrets:
+            return dict(env)
+        secrets = [value for value in self._secrets.values() if value]
+        cleaned: dict[str, str] = {}
+        for key, value in env.items():
+            if any(secret in str(value) for secret in secrets):
+                continue
+            cleaned[key] = value
+        return cleaned
+
     def origins_for(self, placeholder: str) -> frozenset[str]:
         return frozenset(self._origins.get(placeholder, set()))
 
