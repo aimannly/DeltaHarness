@@ -21,12 +21,23 @@ from typing import Any, Callable
 from rich.text import Text
 
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
-from delta_harness.config import load_config
+from delta_harness.config import (
+    ConfigError,
+    HARNESS_CONFIG_FILENAMES,
+    PACKAGE_DEFAULT_CONFIG,
+    harness_home,
+    load_config,
+    resolve_config,
+    save_tui_preferences,
+    tui_preferences,
+)
 from delta_harness.slash_commands import parse_slash_command
 from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
+from delta_harness.tui import keymap as keymap_mod
 from delta_harness.tui import palette as palette_mod
 from delta_harness.tui import render
+from delta_harness.tui import search as search_mod
 from delta_harness.tui.confirmation import (
     CONFIRM_KIND_PROTECTED_PATH,
     CONFIRM_KIND_SHELL,
@@ -603,6 +614,66 @@ class _SessionWorker:
 
         return self._call(run)
 
+    def list_models(self) -> list[dict[str, Any]]:
+        """Return scrubbed model bindings for the model picker modal."""
+
+        def run() -> list[dict[str, Any]]:
+            session = self.session
+            if session is None:
+                return []
+            vault = session.vault
+            options = session.list_models()
+            active_provider = getattr(
+                getattr(session, "binding", None), "provider_key", ""
+            )
+            rows: list[dict[str, Any]] = []
+            for option in options:
+                provider = str(option.get("provider") or "")
+                model_id = str(option.get("id") or "")
+                rows.append(
+                    {
+                        "provider": vault.scrub(provider).text,
+                        "id": vault.scrub(model_id).text,
+                        "role": vault.scrub(str(option.get("role") or "")).text,
+                        "active": model_id == session.active_model_id
+                        and provider == active_provider,
+                    }
+                )
+            return rows
+
+        return self._call(run)
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        """Return existing ledger sessions (read-only) for the session picker."""
+
+        def run() -> list[dict[str, Any]]:
+            session = self.session
+            if session is None:
+                return []
+            vault = session.vault
+            rows = session.conn.execute(
+                "SELECT session_id, active_mode, status, total_turns, updated_at "
+                "FROM sessions ORDER BY updated_at DESC, session_id ASC LIMIT 30"
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                session_id = str(row[0] or "")
+                detail = (
+                    f"{row[1] or '-'} · {int(row[3] or 0)} turn · "
+                    f"{row[4] or '-'}"
+                )
+                result.append(
+                    {
+                        "session_id": vault.scrub(session_id).text,
+                        "status": vault.scrub(str(row[2] or "")).text,
+                        "detail": vault.scrub(detail).text,
+                        "active": session_id == session.session_id,
+                    }
+                )
+            return result
+
+        return self._call(run)
+
     async def _handle_command(self, raw: str) -> None:
         text = str(raw or "").strip()
         parsed = parse_slash_command(text)
@@ -983,6 +1054,319 @@ if _TEXTUAL_AVAILABLE:
         def action_cancel(self) -> None:
             self.dismiss(None)
 
+    class HelpModal(ModalScreen[None]):
+        """Keyboard-shortcut help overlay (F1)."""
+
+        BINDINGS = [
+            Binding("escape", "close", "Tutup", priority=True),
+            Binding("enter", "close", "Tutup", priority=True),
+        ]
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            with VerticalScroll(id="help-scroll"):
+                yield Static(
+                    render.render_keymap_help(),
+                    id="help-content",
+                    markup=False,
+                )
+            with Horizontal(id="help-actions"):
+                yield Button("Tutup (Esc)", id="help-close")
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            self.dismiss(None)
+
+    class SearchModal(ModalScreen[Any]):
+        """Live transcript search modal (Ctrl+F)."""
+
+        BINDINGS = [
+            Binding("escape", "cancel", "Tutup", priority=True),
+            Binding("enter", "accept", "Lompat", priority=True),
+            Binding("up", "prev", show=False, priority=True),
+            Binding("down", "next", show=False, priority=True),
+        ]
+
+        def __init__(
+            self, *,
+            state: CockpitState,
+            initial_query: str = "",
+        ) -> None:
+            super().__init__()
+            self._state = state
+            self._initial_query = str(initial_query or "")
+            self._query = self._initial_query
+            self._selected = 0
+            self._matches: list[search_mod.TranscriptMatch] = (
+                search_mod.search_transcript(state, self._query)
+            )
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Input(
+                value=self._initial_query,
+                id="search-input",
+                placeholder="Cari di transcript...",
+            )
+            with VerticalScroll(id="search-scroll"):
+                yield Static(
+                    render.render_search_results(
+                        self._query, self._matches, self._selected
+                    ),
+                    id="search-results",
+                    markup=False,
+                )
+            with Horizontal(id="search-actions"):
+                yield Button("Tutup (Esc)", id="search-cancel")
+
+        def on_mount(self) -> None:
+            self._refresh()
+            try:
+                self.query_one("#search-input", Input).focus()
+            except Exception:
+                pass
+
+        def _refresh(self) -> None:
+            self._matches = search_mod.search_transcript(self._state, self._query)
+            if self._matches:
+                self._selected = max(
+                    0, min(self._selected, len(self._matches) - 1)
+                )
+            else:
+                self._selected = 0
+            try:
+                self.query_one("#search-results", Static).update(
+                    render.render_search_results(
+                        self._query, self._matches, self._selected
+                    )
+                )
+            except Exception:
+                pass
+
+        def on_input_changed(self, event: Any) -> None:
+            self._query = str(getattr(event, "value", "") or "")
+            self._selected = 0
+            self._refresh()
+
+        def on_input_submitted(self, event: Any) -> None:
+            event.stop()
+            self.action_accept()
+
+        def action_prev(self) -> None:
+            if self._matches:
+                self._selected = (self._selected - 1) % len(self._matches)
+                self._refresh()
+
+        def action_next(self) -> None:
+            if self._matches:
+                self._selected = (self._selected + 1) % len(self._matches)
+                self._refresh()
+
+        def action_accept(self) -> None:
+            matches = search_mod.search_transcript(self._state, self._query)
+            selected = (
+                max(0, min(self._selected, len(matches) - 1))
+                if matches
+                else 0
+            )
+            self.dismiss(
+                {
+                    "query": self._query,
+                    "matches": matches,
+                    "selected": selected,
+                }
+            )
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            self.dismiss(None)
+
+    class PickerModal(ModalScreen[Any]):
+        """Searchable single-select picker for sessions and models."""
+
+        BINDINGS = [
+            Binding("escape", "cancel", "Batal", priority=True),
+            Binding("enter", "accept", "Pilih", priority=True),
+            Binding("up", "prev", show=False, priority=True),
+            Binding("down", "next", show=False, priority=True),
+        ]
+
+        def __init__(
+            self,
+            *,
+            title: str,
+            items: list[dict[str, Any]],
+            initial_query: str = "",
+        ) -> None:
+            super().__init__()
+            self._title = str(title or "PILIH")
+            self._items = list(items)
+            self._query = str(initial_query or "")
+            self._selected = 0
+            self._filtered = self._filter(self._query)
+
+        def _filter(self, query: str) -> list[dict[str, Any]]:
+            needle = str(query or "").strip().casefold()
+            if not needle:
+                return list(self._items)
+            return [
+                item
+                for item in self._items
+                if needle
+                in (
+                    str(item.get("label") or "")
+                    + " "
+                    + str(item.get("detail") or "")
+                ).casefold()
+            ]
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Input(
+                value=self._query,
+                id="picker-input",
+                placeholder="Filter...",
+            )
+            with VerticalScroll(id="picker-scroll"):
+                yield Static(
+                    render.render_picker(
+                        self._title,
+                        self._filtered,
+                        self._selected,
+                        self._query,
+                    ),
+                    id="picker-results",
+                    markup=False,
+                )
+            with Horizontal(id="picker-actions"):
+                yield Button("Batal (Esc)", id="picker-cancel")
+
+        def on_mount(self) -> None:
+            self._refresh()
+            try:
+                self.query_one("#picker-input", Input).focus()
+            except Exception:
+                pass
+
+        def _refresh(self) -> None:
+            self._filtered = self._filter(self._query)
+            if self._filtered:
+                self._selected = max(
+                    0, min(self._selected, len(self._filtered) - 1)
+                )
+            else:
+                self._selected = 0
+            try:
+                self.query_one("#picker-results", Static).update(
+                    render.render_picker(
+                        self._title,
+                        self._filtered,
+                        self._selected,
+                        self._query,
+                    )
+                )
+            except Exception:
+                pass
+
+        def on_input_changed(self, event: Any) -> None:
+            self._query = str(getattr(event, "value", "") or "")
+            self._selected = 0
+            self._refresh()
+
+        def on_input_submitted(self, event: Any) -> None:
+            event.stop()
+            self.action_accept()
+
+        def action_prev(self) -> None:
+            if self._filtered:
+                self._selected = (self._selected - 1) % len(self._filtered)
+                self._refresh()
+
+        def action_next(self) -> None:
+            if self._filtered:
+                self._selected = (self._selected + 1) % len(self._filtered)
+                self._refresh()
+
+        def action_accept(self) -> None:
+            if not self._filtered:
+                self.dismiss(None)
+                return
+            index = max(0, min(self._selected, len(self._filtered) - 1))
+            item = self._filtered[index]
+            self.dismiss(item.get("value", item.get("label")))
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            self.dismiss(None)
+
+    class PreferencesModal(ModalScreen[Any]):
+        """TUI preferences editor bound to the active single config source."""
+
+        BINDINGS = [Binding("escape", "cancel", "Batal", priority=True)]
+
+        def __init__(
+            self,
+            *,
+            theme: str,
+            source_label: str,
+            config_path: str,
+            workspace: str = "",
+        ) -> None:
+            super().__init__()
+            self.theme = render.normalize_theme_name(theme)
+            self._source_label = source_label
+            self._config_path = config_path
+            self._workspace = workspace
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(
+                render.render_preferences_summary(
+                    theme=self.theme,
+                    source_label=self._source_label,
+                    config_path=self._config_path,
+                    workspace=self._workspace,
+                ),
+                id="prefs-summary",
+                markup=False,
+            )
+            yield Static("", id="prefs-theme-info", markup=False)
+            with Horizontal(id="prefs-actions"):
+                yield Button("Ganti tema", id="prefs-theme-toggle")
+                yield Button("Batal (Esc)", id="prefs-cancel")
+                yield Button("Simpan", id="prefs-save", variant="primary")
+
+        def on_mount(self) -> None:
+            self._refresh()
+
+        def _refresh(self) -> None:
+            try:
+                self.query_one("#prefs-theme-info", Static).update(
+                    f"Tema dipilih: {self.theme} (tekan Ganti tema untuk "
+                    "beralih gelap/terang)"
+                )
+            except Exception:
+                pass
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            if button_id == "prefs-theme-toggle":
+                self.theme = "light" if self.theme == "dark" else "dark"
+                self._refresh()
+            elif button_id == "prefs-save":
+                self.dismiss({"theme": self.theme, "save": True})
+            else:
+                self.dismiss(None)
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
     class PlanCard(Container):
         """Inline plan action bar with default-disabled buttons when stale."""
 
@@ -1342,6 +1726,133 @@ if _TEXTUAL_AVAILABLE:
         #connect-key {
             margin-top: 1;
         }
+        HelpModal, SearchModal, PickerModal, PreferencesModal {
+            align: center middle;
+        }
+        #help-modal, #search-modal, #picker-modal, #prefs-modal {
+            width: 82;
+            max-width: 92%;
+            height: auto;
+            max-height: 88%;
+            background: #161b22;
+            border: solid #38bdf8;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #help-scroll, #search-scroll, #picker-scroll {
+            height: auto;
+            max-height: 20;
+            border: solid #2a3240;
+            background: #0d1117;
+            padding: 0 1;
+            margin: 1 0;
+            overflow-y: auto;
+            scrollbar-size-vertical: 1;
+        }
+        #help-content, #search-results, #picker-results {
+            height: auto;
+            width: 100%;
+        }
+        #search-input, #picker-input {
+            margin-top: 1;
+            background: #1f232a;
+            color: #e6edf3;
+        }
+        #help-actions, #search-actions, #picker-actions, #prefs-actions {
+            height: auto;
+            width: 100%;
+            layout: horizontal;
+            align-horizontal: right;
+        }
+        #prefs-theme-info {
+            height: auto;
+            width: 100%;
+            margin: 1 0;
+        }
+        Screen.theme-light {
+            background: #f6f8fa;
+            color: #1f2328;
+        }
+        Screen.theme-light #top-bar {
+            background: #ffffff;
+            color: #1f2328;
+            border-bottom: solid #d0d7de;
+        }
+        Screen.theme-light #workspace,
+        Screen.theme-light #transcript-box,
+        Screen.theme-light #transcript-pane,
+        Screen.theme-light #stream-live,
+        Screen.theme-light #transcript-footer,
+        Screen.theme-light #rail-pane,
+        Screen.theme-light #status-bar,
+        Screen.theme-light #plan-card-slot,
+        Screen.theme-light #plan-card,
+        Screen.theme-light #plan-status,
+        Screen.theme-light #plan-buttons {
+            background: #f6f8fa;
+            color: #1f2328;
+        }
+        Screen.theme-light #top-bar,
+        Screen.theme-light #inspector-pane,
+        Screen.theme-light #inspector-content,
+        Screen.theme-light #rail-strip,
+        Screen.theme-light #palette,
+        Screen.theme-light #composer-shell,
+        Screen.theme-light #composer-body,
+        Screen.theme-light #composer-main,
+        Screen.theme-light #composer-head {
+            background: #ffffff;
+            color: #1f2328;
+        }
+        Screen.theme-light #transcript-footer,
+        Screen.theme-light #composer-head {
+            color: #59636e;
+        }
+        Screen.theme-light #rail-pane {
+            border-right: solid #d8dee4;
+        }
+        Screen.theme-light #inspector-pane {
+            border-left: solid #d8dee4;
+        }
+        Screen.theme-light #composer-shell {
+            border-top: solid #d0d7de;
+            border-bottom: solid #d0d7de;
+        }
+        Screen.theme-light #composer {
+            background: #ffffff;
+            color: #1f2328;
+        }
+        Screen.theme-light #composer .text-area--cursor-line {
+            background: #ffffff;
+        }
+        Screen.theme-light #composer .text-area--placeholder {
+            color: #59636e;
+        }
+        Screen.theme-light #palette {
+            border-top: solid #d0d7de;
+        }
+        Screen.theme-light #help-modal,
+        Screen.theme-light #search-modal,
+        Screen.theme-light #picker-modal,
+        Screen.theme-light #prefs-modal,
+        Screen.theme-light #confirm-modal,
+        Screen.theme-light ConnectModal {
+            background: #ffffff;
+            color: #1f2328;
+        }
+        Screen.theme-light #help-scroll,
+        Screen.theme-light #search-scroll,
+        Screen.theme-light #picker-scroll,
+        Screen.theme-light #confirm-scroll {
+            background: #f6f8fa;
+            border: solid #d0d7de;
+            color: #1f2328;
+        }
+        Screen.theme-light #search-input,
+        Screen.theme-light #picker-input {
+            background: #ffffff;
+            color: #1f2328;
+        }
         """
 
         BINDINGS = [
@@ -1360,6 +1871,14 @@ if _TEXTUAL_AVAILABLE:
             Binding("ctrl+r", "refresh_inspector", "Refresh", priority=True, show=False),
             Binding("pageup", "inspector_page_up", "Inspector atas", priority=True, show=False),
             Binding("pagedown", "inspector_page_down", "Inspector bawah", priority=True, show=False),
+            Binding("ctrl+t", "toggle_theme", "Tema", priority=True, show=False),
+            Binding("ctrl+f", "open_search", "Cari", priority=True, show=False),
+            Binding("f3", "search_next", "Hasil berikutnya", priority=True, show=False),
+            Binding("shift+f3", "search_prev", "Hasil sebelumnya", priority=True, show=False),
+            Binding("f1", "open_help", "Bantuan", priority=True, show=False),
+            Binding("ctrl+s", "open_sessions", "Sesi", priority=True, show=False),
+            Binding("ctrl+m", "open_models", "Model", priority=True, show=False),
+            Binding("ctrl+comma", "open_preferences", "Preferensi", priority=True, show=False),
         ]
 
         def __init__(
@@ -1372,6 +1891,7 @@ if _TEXTUAL_AVAILABLE:
             client: Any | None = None,
             ledger_path: Path | None = None,
             usage_db_path: Path | None = None,
+            theme: str | None = None,
         ) -> None:
             super().__init__()
             self._config_path = Path(config_path).resolve()
@@ -1381,6 +1901,49 @@ if _TEXTUAL_AVAILABLE:
             self._client = client
             self._ledger_path = ledger_path
             self._usage_db_path = usage_db_path
+            self._config_source = "explicit"
+            self._config_source_label = "explicit"
+            self._config_workspace = str(
+                Path(workspace).resolve() if workspace is not None else self._config_path.parent
+            )
+            preference_theme = "dark"
+            try:
+                resolved = resolve_config(self._config_path)
+                resolved_path = resolved.path.resolve()
+                if resolved_path == PACKAGE_DEFAULT_CONFIG.resolve():
+                    self._config_source = "package"
+                    self._config_source_label = "package-default"
+                elif (
+                    resolved_path.parent == harness_home().resolve()
+                    and resolved_path.name in ("config.json", "config.jsonc")
+                ):
+                    self._config_source = "global"
+                    self._config_source_label = resolved.source_label
+                elif resolved_path.name in HARNESS_CONFIG_FILENAMES:
+                    self._config_source = "project"
+                    self._config_source_label = "project"
+                else:
+                    self._config_source = "explicit"
+                    self._config_source_label = "explicit"
+                self._config_workspace = str(resolved.workspace)
+                preference_theme = str(
+                    tui_preferences(resolved.data).get("theme") or "dark"
+                )
+            except Exception:
+                try:
+                    cfg = load_config(self._config_path)
+                    preference_theme = str(
+                        tui_preferences(cfg).get("theme") or "dark"
+                    )
+                except Exception:
+                    preference_theme = "dark"
+            chosen_theme = (
+                render.normalize_theme_name(theme)
+                if theme is not None
+                else render.normalize_theme_name(preference_theme)
+            )
+            self.theme_name = render.set_theme(chosen_theme)
+            self._search_matches: list[Any] = []
             self.adapter = tui_adapter.EventAdapter()
             self.state = CockpitState()
             self._state_vault = LocalTokenVault(
@@ -1468,6 +2031,7 @@ if _TEXTUAL_AVAILABLE:
         def on_mount(self) -> None:
             self._unmounting = False
             self._widget_ready = True
+            self._apply_theme_ui(replay=False)
             self._mount_worker()
             self._apply_layout_for_width(self.size.width)
             self._render_state_widgets()
@@ -1586,6 +2150,360 @@ if _TEXTUAL_AVAILABLE:
             worker = self.worker
             if worker is not None:
                 worker.request_snapshot()
+
+        # --- theme, keymap & transcript search ---------------------------
+        def _apply_theme_ui(self, *, replay: bool = False) -> None:
+            try:
+                self.screen.set_class(self.theme_name == "light", "theme-light")
+            except Exception:
+                pass
+            if replay and self._widget_ready:
+                self._replay_transcript()
+                try:
+                    self._render_state_widgets()
+                except NoMatches:
+                    pass
+
+        def set_theme(self, name: str) -> str:
+            normalized = render.set_theme(name)
+            self.theme_name = normalized
+            if self._widget_ready:
+                self._apply_theme_ui(replay=True)
+            return normalized
+
+        def action_toggle_theme(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            if self._text_modal_open():
+                return
+            target = "light" if self.theme_name == "dark" else "dark"
+            self.set_theme(target)
+            self._focus_composer()
+
+        def _replay_transcript(self) -> None:
+            try:
+                transcript = self._transcript_widget()
+            except NoMatches:
+                return
+            try:
+                transcript.clear()
+            except Exception:
+                try:
+                    transcript.lines.clear()
+                except Exception:
+                    pass
+            self._stream_buffer = ""
+            self._streamed_text = ""
+            self._shown_vault_markers.clear()
+            self._pending_tool_calls.clear()
+            self._pending_tool_order.clear()
+            self._shown_receipts.clear()
+            self._shown_plan_signature = None
+            self._plan_action_mode = False
+            try:
+                self._update_stream_live()
+            except NoMatches:
+                pass
+            for event in list(self._processed_events):
+                try:
+                    self._render_event(event)
+                except NoMatches:
+                    return
+                except Exception:
+                    continue
+            try:
+                self._flush_stream_buffer()
+            except NoMatches:
+                pass
+
+        def action_open_help(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            if self._text_modal_open():
+                return
+            self.push_screen(HelpModal(), lambda _result: self._focus_composer())
+
+        def _open_search_modal(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            if self._text_modal_open():
+                return
+
+            def on_closed(result: Any) -> None:
+                if isinstance(result, dict):
+                    query = self._state_vault.scrub(
+                        str(result.get("query") or "")
+                    ).text.strip()
+                    matches = list(result.get("matches") or [])
+                    selected = int(result.get("selected") or 0)
+                    self._search_matches = matches
+                    self.state.search_query = query
+                    self.state.search_match_count = len(matches)
+                    self.state.search_match_index = (
+                        max(0, min(selected, len(matches) - 1))
+                        if matches
+                        else 0
+                    )
+                    if matches:
+                        self._scroll_to_search_match(
+                            matches[self.state.search_match_index]
+                        )
+                    try:
+                        self._render_state_widgets()
+                    except NoMatches:
+                        pass
+                self._focus_composer()
+
+            self.push_screen(
+                SearchModal(
+                    state=self.state,
+                    initial_query=self.state.search_query,
+                ),
+                on_closed,
+            )
+
+        def action_open_search(self) -> None:
+            self._open_search_modal()
+
+        def _scroll_to_search_match(self, match: Any) -> None:
+            try:
+                transcript = self._transcript_widget()
+            except NoMatches:
+                return
+            snippet = str(getattr(match, "snippet", "") or "").replace("...", "")
+            fragment = snippet.strip()[:24]
+            if not fragment:
+                fragment = str(getattr(match, "line", "") or "").strip()[:24]
+            if not fragment:
+                return
+            try:
+                for index, strip in enumerate(transcript.lines):
+                    if fragment in strip.text:
+                        try:
+                            transcript.scroll_to(
+                                y=max(0, index - 2), animate=False
+                            )
+                        except Exception:
+                            pass
+                        return
+            except Exception:
+                return
+
+        def _cycle_search(self, step: int) -> None:
+            matches = self._search_matches
+            if not matches:
+                return
+            current = int(self.state.search_match_index or 0)
+            new_index = (current + int(step)) % len(matches)
+            self.state.search_match_index = new_index
+            self.state.search_match_count = len(matches)
+            self._scroll_to_search_match(matches[new_index])
+            try:
+                self._render_state_widgets()
+            except NoMatches:
+                pass
+
+        def action_search_next(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            if self._text_modal_open():
+                return
+            self._cycle_search(1)
+
+        def action_search_prev(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            if self._text_modal_open():
+                return
+            self._cycle_search(-1)
+
+        # --- pickers & preferences ---------------------------------------
+        def _picker_guard(self) -> bool:
+            return (
+                self._active_modal is None
+                and self._modal_pending_request is None
+                and not self._text_modal_open()
+            )
+
+        def _notice(self, text: str) -> None:
+            worker = self.worker
+            if worker is not None:
+                try:
+                    worker._emit_local_notice(text)
+                    return
+                except Exception:
+                    pass
+            try:
+                self.adapter(
+                    tui_adapter.make_warning_event(
+                        self._state_vault, text, source="cockpit"
+                    )
+                )
+            except Exception:
+                pass
+
+        def action_open_models(self) -> None:
+            if not self._picker_guard():
+                return
+            worker = self.worker
+            if worker is None:
+                return
+            try:
+                rows = worker.list_models()
+            except Exception as exc:
+                self._notice(f"Gagal memuat daftar model: {exc}")
+                return
+            if not rows:
+                self._notice("Pilih model: tidak ada binding model di config.")
+                return
+            items = [
+                {
+                    "label": f"{row.get('provider')}:{row.get('id')}",
+                    "detail": f"[{row.get('role') or 'role'}]",
+                    "value": f"{row.get('provider')}:{row.get('id')}",
+                    "active": bool(row.get("active")),
+                }
+                for row in rows
+            ]
+
+            def on_closed(selection: Any) -> None:
+                if selection:
+                    worker.command(f"/model {selection}")
+                self._focus_composer()
+
+            self.push_screen(
+                PickerModal(title="Pilih model", items=items), on_closed
+            )
+
+        def action_open_sessions(self) -> None:
+            if not self._picker_guard():
+                return
+            worker = self.worker
+            if worker is None:
+                return
+            try:
+                rows = worker.list_sessions()
+            except Exception as exc:
+                self._notice(f"Gagal memuat daftar sesi: {exc}")
+                return
+            if not rows:
+                self._notice("Pilih sesi: belum ada sesi di ledger.")
+                return
+            items = [
+                {
+                    "label": str(row.get("session_id") or ""),
+                    "detail": f"{row.get('status') or '-'} · {row.get('detail') or ''}",
+                    "value": str(row.get("session_id") or ""),
+                    "active": bool(row.get("active")),
+                }
+                for row in rows
+            ]
+
+            def on_closed(selection: Any) -> None:
+                if selection:
+                    sid = str(selection)
+                    if sid == self._session_id:
+                        self._notice(f"Sesi {sid} sudah aktif.")
+                    else:
+                        self.switch_session(sid)
+                self._focus_composer()
+
+            self.push_screen(
+                PickerModal(title="Pilih sesi", items=items), on_closed
+            )
+
+        def switch_session(self, session_id: str) -> bool:
+            """Close the current worker session and mount a new one."""
+            sid = str(session_id or "").strip()
+            if not sid:
+                return False
+            if self.state.busy:
+                self._notice("Tidak bisa ganti sesi saat turn berjalan.")
+                return False
+            old = self.worker
+            self._ui_shutdown = True
+            self._cancel_all_confirmations()
+            self._dismiss_modal_quietly()
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            self.worker = None
+            self._session_id = sid
+            self._ui_shutdown = False
+            self._unmounting = False
+            self.adapter = tui_adapter.EventAdapter()
+            self.state = CockpitState()
+            self._processed_events.clear()
+            self._stream_buffer = ""
+            self._streamed_text = ""
+            self._shown_vault_markers.clear()
+            self._pending_tool_calls.clear()
+            self._pending_tool_order.clear()
+            self._shown_receipts.clear()
+            self._shown_plan_signature = None
+            self._plan_action_mode = False
+            self._search_matches = []
+            self._busy_started_at = None
+            try:
+                self._transcript_widget().clear()
+            except Exception:
+                pass
+            try:
+                self._update_stream_live()
+            except Exception:
+                pass
+            self._mount_worker()
+            try:
+                self._render_state_widgets()
+                self._sync_palette()
+                self._pump_events()
+            except NoMatches:
+                pass
+            return True
+
+        def action_open_preferences(self) -> None:
+            if not self._picker_guard():
+                return
+
+            def on_closed(result: Any) -> None:
+                if isinstance(result, dict) and result.get("save"):
+                    self._save_preference_theme(
+                        str(result.get("theme") or self.theme_name)
+                    )
+                self._focus_composer()
+
+            self.push_screen(
+                PreferencesModal(
+                    theme=self.theme_name,
+                    source_label=self._config_source_label,
+                    config_path=str(self._config_path),
+                    workspace=self._config_workspace,
+                ),
+                on_closed,
+            )
+
+        def _save_preference_theme(self, theme: str) -> None:
+            normalized = render.normalize_theme_name(theme)
+            try:
+                saved = save_tui_preferences(
+                    self._config_path,
+                    {"theme": normalized},
+                    source=self._config_source,
+                )
+                self._config_path = saved
+                if self._config_source == "package":
+                    self._config_source = "global"
+                    self._config_source_label = (
+                        "global (~/.delta_harness/config.jsonc)"
+                    )
+                self.set_theme(normalized)
+                self._notice(
+                    f"Preferensi TUI disimpan ke {saved} (tema {normalized})."
+                )
+            except Exception as exc:
+                self._notice(f"Preferensi gagal disimpan: {exc}")
 
         # --- responsive layout -------------------------------------------
         def on_resize(self, event: Any) -> None:
@@ -2210,6 +3128,15 @@ if _TEXTUAL_AVAILABLE:
             self._sync_palette()
             self._focus_composer()
 
+        def _text_modal_open(self) -> bool:
+            try:
+                return isinstance(
+                    self.screen,
+                    (HelpModal, SearchModal, PickerModal, PreferencesModal),
+                )
+            except Exception:
+                return False
+
         def action_dismiss_or_cancel(self) -> None:
             if self._active_modal is not None or self._modal_pending_request is not None:
                 request = self._modal_pending_request
@@ -2217,6 +3144,26 @@ if _TEXTUAL_AVAILABLE:
                     self.handle_modal_decision(request.request_id, False)
                 else:
                     self._dismiss_modal_quietly()
+                return
+            try:
+                current = self.screen
+            except Exception:
+                current = None
+            if isinstance(
+                current, (HelpModal, SearchModal, PickerModal, PreferencesModal)
+            ):
+                for method_name in ("action_cancel", "action_close"):
+                    method = getattr(current, method_name, None)
+                    if callable(method):
+                        try:
+                            method()
+                        except Exception:
+                            pass
+                        return
+                try:
+                    current.dismiss(None)
+                except Exception:
+                    pass
                 return
             if self._close_palette():
                 return

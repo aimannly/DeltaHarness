@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -276,6 +277,67 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     return resolve_config(path=path).data
 
 
+def tui_preferences(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return TUI preferences from the single active config (no merging)."""
+    theme = "dark"
+    if isinstance(config, Mapping):
+        section = config.get("tui")
+        if isinstance(section, Mapping):
+            candidate = str(section.get("theme") or "").strip().lower()
+            if candidate in {"dark", "light"}:
+                theme = candidate
+    return {"theme": theme}
+
+
+def save_tui_preferences(
+    path: str | Path,
+    preferences: Mapping[str, Any],
+    *,
+    source: str = "explicit",
+) -> Path:
+    """Persist TUI preferences into the active single-source config file.
+
+    A project/global/explicit config is updated in place (only its own ``tui``
+    section; no cross-file merge).  When the active config is the packaged
+    default, a complete global config is created at
+    ``~/.delta_harness/config.json`` from the packaged defaults plus the
+    preference so resolution remains single-source.
+    """
+    target = Path(path).expanduser()
+    resolved_target = target.resolve() if target.exists() else target
+    is_package = source == "package" or (
+        resolved_target == PACKAGE_DEFAULT_CONFIG.resolve()
+    )
+    if is_package:
+        target = harness_home() / "config.json"
+        data = parse_jsonc(
+            PACKAGE_DEFAULT_CONFIG.read_text(encoding="utf-8-sig"),
+            source=str(PACKAGE_DEFAULT_CONFIG),
+        )
+    else:
+        if not target.is_file():
+            raise FileNotFoundError(f"config file not found: {target}")
+        data = load_raw_config(target)
+    section = data.get("tui")
+    tui_data = dict(section) if isinstance(section, Mapping) else {}
+    for key, value in preferences.items():
+        if str(key) == "theme":
+            candidate = str(value or "").strip().lower()
+            if candidate not in {"dark", "light"}:
+                raise ConfigError("tui.theme must be 'dark' or 'light'")
+            tui_data["theme"] = candidate
+        else:
+            tui_data[str(key)] = value
+    data["tui"] = tui_data
+    _validate_config(data, path=target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return target.resolve()
+
+
 # --- Validation --------------------------------------------------------------
 
 
@@ -447,10 +509,17 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
                 raise ConfigError(
                     f"{source}: models.worker_free[{index}] must be a string or object"
                 )
-    for section in ("ledger", "runtime", "guard", "memory", "planner_executor", "tool_output", "vault"):
+    for section in ("ledger", "runtime", "guard", "memory", "planner_executor", "tool_output", "vault", "tui"):
         value = data.get(section)
         if value is not None and not isinstance(value, dict):
             raise ConfigError(f"{source}: {section} must be an object")
+    tui_section = data.get("tui")
+    if isinstance(tui_section, dict):
+        theme = tui_section.get("theme")
+        if theme is not None and (
+            not isinstance(theme, str) or theme.strip().lower() not in {"dark", "light"}
+        ):
+            raise ConfigError(f"{source}: tui.theme must be 'dark' or 'light'")
     if providers is not None:
         from delta_harness.providers import validate_providers_config
 

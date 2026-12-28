@@ -301,6 +301,9 @@ class CockpitState:
     checkpoint_lines: list[str] = field(default_factory=list)
     learnings: list[LearningView] = field(default_factory=list)
     subagents: list[SubagentView] = field(default_factory=list)
+    search_query: str = ""
+    search_match_count: int = 0
+    search_match_index: int = 0
 
     _seen_markers: set[str] = field(default_factory=set, repr=False)
     _tool_calls: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)

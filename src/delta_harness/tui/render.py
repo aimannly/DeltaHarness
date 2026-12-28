@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.measure import Measurement
@@ -22,7 +22,9 @@ from delta_harness.tui.confirmation import (
     CONFIRM_KIND_SHELL,
     ConfirmationRequest,
 )
+from delta_harness.tui.keymap import grouped_keymap
 from delta_harness.tui.palette import PaletteCommand
+from delta_harness.tui.search import TranscriptMatch
 from delta_harness.tui.state import CockpitState, RailEntry
 
 __all__ = [
@@ -52,6 +54,10 @@ __all__ = [
     "RULE",
     "TEAL",
     "TEXT",
+    "THEME_DARK",
+    "THEME_FIELDS",
+    "THEME_LIGHT",
+    "THEME_NAMES",
     "TOOL_BG",
     "UNKNOWN",
     "USER_BG",
@@ -67,6 +73,7 @@ __all__ = [
     "inspector_deep_tab_layout",
     "lane_badge",
     "normalize_inspector_tab",
+    "normalize_theme_name",
     "parse_tool_error",
     "render_assistant_markdown",
     "render_composer_header",
@@ -78,17 +85,21 @@ __all__ = [
     "render_diff_card",
     "render_footer_text",
     "render_inspector",
+    "render_keymap_help",
     "render_override_marker",
     "render_palette",
     "render_plan_action_status",
     "render_plan_block",
     "render_plan_card",
+    "render_picker",
+    "render_preferences_summary",
     "render_rail_strip",
     "render_receipt_block",
     "render_receipt_card",
     "render_report_block",
     "render_report_card",
     "render_router_block",
+    "render_search_results",
     "render_startup_error",
     "render_status_bar",
     "render_status_hint",
@@ -104,40 +115,142 @@ __all__ = [
     "render_vault_card",
     "render_warning_block",
     "render_warning_card",
+    "set_theme",
+    "theme_colors",
+    "theme_name",
     "top_bar_plain",
     "warning_label",
 ]
 
 UNKNOWN = "tidak diketahui"
 
-# Palette sampled from design/1-utama.png and design/4-tanpa-inspector.png.
-BG = "#0d1117"
-PANEL = "#161b22"
-BORDER = "#29313e"
-RULE = "#2a3240"
-TEXT = "#e6edf3"
-MUTED = "#7d8590"
-CYAN = "#38bdf8"
-TEAL = "#34d399"
-YELLOW = "#fbbf24"
-AMBER = "#fbbf24"
-MAGENTA = "#f472b6"
-PURPLE = "#a78bfa"
-RED = "#f87171"
-GREEN = "#34d399"
-BLUE = "#60a5fa"
-CODE_BG = "#121820"
-USER_BG = "#1a2230"
-TOOL_BG = "#161b22"
-VAULT_BG = "#231522"
-RECEIPT_BG = "#141e2e"
-DIFF_BG = "#121820"
-COMPOSER_BG = "#161b22"
-INPUT_BG = "#1f232a"
-ACTIVE_TAB_BG = "#1c232d"
-PLAN_BG = "#1a1626"
-DIM = "#53585e"
-BORDER_SOFT = "#3b4149"
+# Dark palette sampled from design/1-utama.png and design/4-tanpa-inspector.png;
+# the light palette mirrors the same semantic roles for bright terminals.
+_THEME_FIELDS = (
+    "BG",
+    "PANEL",
+    "BORDER",
+    "RULE",
+    "TEXT",
+    "MUTED",
+    "CYAN",
+    "TEAL",
+    "YELLOW",
+    "AMBER",
+    "MAGENTA",
+    "PURPLE",
+    "RED",
+    "GREEN",
+    "BLUE",
+    "CODE_BG",
+    "USER_BG",
+    "TOOL_BG",
+    "VAULT_BG",
+    "RECEIPT_BG",
+    "DIFF_BG",
+    "COMPOSER_BG",
+    "INPUT_BG",
+    "ACTIVE_TAB_BG",
+    "PLAN_BG",
+    "DIM",
+    "BORDER_SOFT",
+)
+
+THEME_DARK: dict[str, str] = {
+    "BG": "#0d1117",
+    "PANEL": "#161b22",
+    "BORDER": "#29313e",
+    "RULE": "#2a3240",
+    "TEXT": "#e6edf3",
+    "MUTED": "#7d8590",
+    "CYAN": "#38bdf8",
+    "TEAL": "#34d399",
+    "YELLOW": "#fbbf24",
+    "AMBER": "#fbbf24",
+    "MAGENTA": "#f472b6",
+    "PURPLE": "#a78bfa",
+    "RED": "#f87171",
+    "GREEN": "#34d399",
+    "BLUE": "#60a5fa",
+    "CODE_BG": "#121820",
+    "USER_BG": "#1a2230",
+    "TOOL_BG": "#161b22",
+    "VAULT_BG": "#231522",
+    "RECEIPT_BG": "#141e2e",
+    "DIFF_BG": "#121820",
+    "COMPOSER_BG": "#161b22",
+    "INPUT_BG": "#1f232a",
+    "ACTIVE_TAB_BG": "#1c232d",
+    "PLAN_BG": "#1a1626",
+    "DIM": "#53585e",
+    "BORDER_SOFT": "#3b4149",
+}
+
+THEME_LIGHT: dict[str, str] = {
+    "BG": "#f6f8fa",
+    "PANEL": "#ffffff",
+    "BORDER": "#d0d7de",
+    "RULE": "#d8dee4",
+    "TEXT": "#1f2328",
+    "MUTED": "#59636e",
+    "CYAN": "#0969da",
+    "TEAL": "#1a7f37",
+    "YELLOW": "#9a6700",
+    "AMBER": "#9a6700",
+    "MAGENTA": "#bf3989",
+    "PURPLE": "#8250df",
+    "RED": "#cf222e",
+    "GREEN": "#1a7f37",
+    "BLUE": "#0969da",
+    "CODE_BG": "#f0f2f4",
+    "USER_BG": "#ddf4ff",
+    "TOOL_BG": "#f6f8fa",
+    "VAULT_BG": "#fff0f6",
+    "RECEIPT_BG": "#e7f1ff",
+    "DIFF_BG": "#f0f2f4",
+    "COMPOSER_BG": "#ffffff",
+    "INPUT_BG": "#ffffff",
+    "ACTIVE_TAB_BG": "#dbeafe",
+    "PLAN_BG": "#f3e8ff",
+    "DIM": "#8c959f",
+    "BORDER_SOFT": "#afb8c1",
+}
+
+THEME_NAMES: tuple[str, ...] = ("dark", "light")
+THEME_FIELDS: tuple[str, ...] = _THEME_FIELDS
+_THEMES: dict[str, dict[str, str]] = {
+    "dark": THEME_DARK,
+    "light": THEME_LIGHT,
+}
+_THEME_CURRENT = "dark"
+globals().update(THEME_DARK)
+
+
+def theme_name() -> str:
+    return _THEME_CURRENT
+
+
+def theme_colors(name: str | None = None) -> dict[str, str]:
+    key = _normalize_theme_name(name if name is not None else _THEME_CURRENT)
+    return dict(_THEMES[key])
+
+
+def normalize_theme_name(name: object) -> str:
+    return _normalize_theme_name(name)
+
+
+def _normalize_theme_name(name: object) -> str:
+    value = str(name or "").strip().lower()
+    return value if value in _THEMES else "dark"
+
+
+def set_theme(name: str) -> str:
+    """Switch the active render palette (``dark`` or ``light``)."""
+    global _THEME_CURRENT
+    normalized = _normalize_theme_name(name)
+    _THEME_CURRENT = normalized
+    globals().update(_THEMES[normalized])
+    return normalized
 
 INSPECTOR_TABS: tuple[str, ...] = ("Kapsul", "Ledger", "Receipts", "Usage")
 INSPECTOR_DEEP_TABS: tuple[str, ...] = ("Plan", "Learn", "Check", "Agent")
@@ -2625,6 +2738,17 @@ def render_footer_text(
         out.append(suffix, style=MUTED)
     else:
         out.append("cache prefix belum terkunci", style=MUTED)
+    if state.search_query:
+        out.append("   ·   ", style=MUTED)
+        total = max(0, int(state.search_match_count))
+        index = max(0, int(state.search_match_index))
+        if total:
+            out.append(
+                f'cari "{state.search_query}" {min(index + 1, total)}/{total}',
+                style=YELLOW,
+            )
+        else:
+            out.append(f'cari "{state.search_query}" 0/0', style=MUTED)
     if width is not None and len(out.plain) > int(width):
         return _restyle_clipped(out, int(width))
     return out
@@ -2641,8 +2765,141 @@ def render_status_hint(state: CockpitState) -> Block:
     )
 
 
+def render_keymap_help() -> Text:
+    """Render the keyboard shortcut catalog for the help overlay."""
+    out = Text()
+    out.append("KEYMAP", style=f"bold {CYAN}")
+    out.append(" · bantuan pintasan keyboard", style=MUTED)
+    for group, entries in grouped_keymap():
+        out.append("\n\n")
+        out.append(group.upper(), style=f"bold {PURPLE}")
+        out.append("\n" + "─" * 28, style=RULE)
+        for entry in entries:
+            out.append("\n  ")
+            out.append(entry.keys, style=f"bold {YELLOW}")
+            out.append("  " + entry.label, style=TEXT)
+    out.append("\n\nF1 / Esc menutup bantuan ini.", style=MUTED)
+    return out
+
+
+def render_search_results(
+    query: str,
+    matches: Sequence[TranscriptMatch],
+    selected_index: int = 0,
+    *,
+    max_items: int = 8,
+) -> Text:
+    """Render live transcript search results inside the search modal."""
+    out = Text()
+    out.append("CARI TRANSCRIPT", style=f"bold {CYAN}")
+    if query:
+        out.append(f": {query}", style=f"bold {TEXT}")
+    out.append("  (Enter lompat, Esc tutup)", style=MUTED)
+    if not query:
+        out.append("\n  Ketik kata kunci lalu Enter.", style=MUTED)
+        return out
+    total = len(matches)
+    if not total:
+        out.append("\n  Tidak ada hasil.", style=MUTED)
+        return out
+    bounded = max(0, min(int(selected_index), total - 1))
+    out.append(f"\n  {total} hasil (case-insensitive)", style=MUTED)
+    start = 0
+    end = total
+    if max_items > 0 and total > max_items:
+        start = max(0, min(bounded - (max_items // 2), total - max_items))
+        end = start + max_items
+        if start > 0:
+            out.append(f"\n  ... {start} hasil sebelumnya", style=MUTED)
+    for index in range(start, end):
+        match = matches[index]
+        selected = index == bounded
+        out.append("\n")
+        out.append("› " if selected else "  ", style=f"bold {CYAN}" if selected else MUTED)
+        tag = f"[{match.kind}]"
+        if match.title:
+            tag += f" {match.title}"
+        out.append(tag + f" L{match.line_number}: ", style=PURPLE if selected else MUTED)
+        out.append(
+            match.snippet,
+            style=f"bold {TEXT}" if selected else TEXT,
+        )
+    if end < total:
+        out.append(f"\n  ... {total - end} hasil berikutnya", style=MUTED)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Palette
+
+
+def render_picker(
+    title: str,
+    items: Sequence[Mapping[str, Any]],
+    selected_index: int = 0,
+    query: str = "",
+    *,
+    max_items: int = 10,
+) -> Text:
+    """Render a filtered picker list (session/model) for a modal."""
+    out = Text()
+    out.append(str(title or "PILIH").upper(), style=f"bold {CYAN}")
+    if query:
+        out.append(f": {query}", style=f"bold {TEXT}")
+    out.append("  (Up/Down pilih, Enter, Esc)", style=MUTED)
+    total = len(items)
+    if not total:
+        out.append("\n  Tidak ada item yang cocok.", style=MUTED)
+        return out
+    bounded = max(0, min(int(selected_index), total - 1))
+    start = 0
+    end = total
+    if max_items > 0 and total > max_items:
+        start = max(0, min(bounded - (max_items // 2), total - max_items))
+        end = start + max_items
+        if start > 0:
+            out.append(f"\n  ... {start} item sebelumnya", style=MUTED)
+    for index in range(start, end):
+        item = items[index]
+        selected = index == bounded
+        out.append("\n")
+        out.append("› " if selected else "  ", style=f"bold {CYAN}" if selected else MUTED)
+        label = str(item.get("label") or "")
+        out.append(label, style=f"bold {TEXT}" if selected else TEXT)
+        if item.get("active"):
+            out.append(" ●", style=f"bold {GREEN}")
+        detail = str(item.get("detail") or "")
+        if detail:
+            out.append("  " + detail, style=MUTED)
+    if end < total:
+        out.append(f"\n  ... {total - end} item berikutnya", style=MUTED)
+    return out
+
+
+def render_preferences_summary(
+    *,
+    theme: str,
+    source_label: str,
+    config_path: str,
+    workspace: str = "",
+) -> Text:
+    """Render the read-only context shown in the preferences modal."""
+    out = Text()
+    out.append("PREFERENSI TUI", style=f"bold {CYAN}")
+    out.append("\nTema: ", style=MUTED)
+    out.append(str(theme), style=f"bold {TEXT}")
+    out.append("\nSumber config: ", style=MUTED)
+    out.append(str(source_label), style=TEXT)
+    out.append("\nPath config: ", style=MUTED)
+    out.append(str(config_path), style=TEXT)
+    if workspace:
+        out.append("\nWorkspace: ", style=MUTED)
+        out.append(str(workspace), style=TEXT)
+    out.append(
+        "\nPreferensi mengikuti satu sumber config aktif (proyek/global/package), tanpa merge.",
+        style=MUTED,
+    )
+    return out
 
 
 def render_palette(
