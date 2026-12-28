@@ -39,6 +39,8 @@ __all__ = [
     "DIM",
     "GREEN",
     "INPUT_BG",
+    "INSPECTOR_ALL_TABS",
+    "INSPECTOR_DEEP_TABS",
     "INSPECTOR_TABS",
     "MAGENTA",
     "MUTED",
@@ -62,6 +64,7 @@ __all__ = [
     "format_compact_tokens",
     "format_rail_entry",
     "inspector_tab_layout",
+    "inspector_deep_tab_layout",
     "lane_badge",
     "normalize_inspector_tab",
     "parse_tool_error",
@@ -137,6 +140,16 @@ DIM = "#53585e"
 BORDER_SOFT = "#3b4149"
 
 INSPECTOR_TABS: tuple[str, ...] = ("Kapsul", "Ledger", "Receipts", "Usage")
+INSPECTOR_DEEP_TABS: tuple[str, ...] = ("Plan", "Learn", "Check", "Agent")
+INSPECTOR_ALL_TABS: tuple[str, ...] = INSPECTOR_TABS + INSPECTOR_DEEP_TABS
+_INSPECTOR_TAB_ALIASES: dict[str, str] = {
+    "learnings": "Learn",
+    "learning": "Learn",
+    "checkpoint": "Check",
+    "subagent": "Agent",
+    "subagents": "Agent",
+    "tasks": "Agent",
+}
 
 PATCH_TOOLS = {"patch_symbol", "write_file", "replace_text"}
 PATCH_DIFF_PREFIX = "... diff truncated"
@@ -1078,17 +1091,30 @@ def render_timeline(state: CockpitState) -> Text:
 
 def normalize_inspector_tab(tab: object) -> str:
     value = str(tab or "").strip().lower()
-    for label in INSPECTOR_TABS:
+    for label in INSPECTOR_ALL_TABS:
         if label.lower() == value:
             return label
+    if value in _INSPECTOR_TAB_ALIASES:
+        return _INSPECTOR_TAB_ALIASES[value]
     return INSPECTOR_TABS[0]
 
 
 def inspector_tab_layout() -> list[tuple[str, int, int]]:
-    """Return ``(label, start_col, end_col)`` for the tab bar line."""
+    """Return ``(label, start_col, end_col)`` for the primary tab row."""
     layout: list[tuple[str, int, int]] = []
     column = 0
     for label in INSPECTOR_TABS:
+        token = f" {label} "
+        layout.append((label, column, column + len(token)))
+        column += len(token)
+    return layout
+
+
+def inspector_deep_tab_layout() -> list[tuple[str, int, int]]:
+    """Return ``(label, start_col, end_col)`` for the deep inspector row."""
+    layout: list[tuple[str, int, int]] = []
+    column = 0
+    for label in INSPECTOR_DEEP_TABS:
         token = f" {label} "
         layout.append((label, column, column + len(token)))
         column += len(token)
@@ -1108,15 +1134,27 @@ def _jit_summary(state: CockpitState) -> str:
     return summary
 
 
-def _render_inspector_tab_bar(active: str) -> Text:
+def _render_inspector_tab_row(
+    layout: Sequence[tuple[str, int, int]], active: str, *, panel_bg: str
+) -> Text:
     line = Text()
-    for label, _start, _end in inspector_tab_layout():
+    for label, _start, _end in layout:
         token = f" {label} "
         if label == active:
             line.append(token, style=f"bold {CYAN} on {ACTIVE_TAB_BG}")
         else:
-            line.append(token, style=f"{MUTED} on {PANEL}")
+            line.append(token, style=f"{MUTED} on {panel_bg}")
     return line
+
+
+def _render_inspector_tab_bar(active: str) -> Text:
+    return _render_inspector_tab_row(inspector_tab_layout(), active, panel_bg=PANEL)
+
+
+def _render_inspector_deep_tab_bar(active: str) -> Text:
+    return _render_inspector_tab_row(
+        inspector_deep_tab_layout(), active, panel_bg=PANEL
+    )
 
 
 def _parse_layer_tokens(value: str, prefix: str, explicit: int | None) -> int | None:
@@ -1239,7 +1277,15 @@ def _inspector_kapsul(state: CockpitState) -> list[Text]:
         for rule in state.jit_rules[1:]
         if rule.strip() and not rule.strip().startswith("(")
     ]
-    if cards:
+    if state.jit_details:
+        for rule in state.jit_details[:12]:
+            marker = "• " if rule.active else "· "
+            style = YELLOW if rule.active else MUTED
+            suffix = f" ({rule.risk_level})" if rule.risk_level else ""
+            lines.append(Text(f"{marker}{rule.card_id}{suffix}", style=style))
+        if not state.jit_details:
+            lines.append(Text(f"  {UNKNOWN}", style=MUTED))
+    elif cards:
         for index, card in enumerate(cards[:6]):
             lines.append(Text(f"• {card}", style=YELLOW if index == 0 else PURPLE))
     elif state.jit_rules and active_count == 0:
@@ -1287,12 +1333,50 @@ def _inspector_ledger(state: CockpitState) -> list[Text]:
     lines.append(Text("File Ledger (read-only)", style=f"bold {TEAL}"))
     if not state.file_ledger:
         lines.append(Text("  (kosong)", style=MUTED))
-        return lines
     for row in state.file_ledger[:20]:
         level = row.zoom_level or UNKNOWN
         ranges = row.visible_ranges or UNKNOWN
         lines.append(Text(f"  {row.path}", style=TEXT))
         lines.append(Text(f"    zoom {level} | visible {ranges}", style=MUTED))
+        meta: list[str] = []
+        if row.file_id:
+            meta.append(f"id {row.file_id}")
+        if row.hash_short:
+            meta.append(f"sha {row.hash_short[:8]}")
+        if row.last_seen_epoch:
+            meta.append(f"epoch {row.last_seen_epoch}")
+        if meta:
+            lines.append(Text("    " + " | ".join(meta), style=MUTED))
+        if row.rehydrate_count or not row.in_active_context:
+            status = f"rehydrate {row.rehydrate_count}"
+            if not row.in_active_context:
+                status += " | tidak di konteks aktif"
+            lines.append(Text(f"    {status}", style=MUTED))
+    lines.append(Text(""))
+    lines.append(Text("REHYDRATE / REF", style=f"bold {TEXT}"))
+    lines.append(Text("─" * 24, style=RULE))
+    lines.append(Text("REF detail (read-only)", style=f"bold {TEAL}"))
+    if not state.ref_details:
+        lines.append(Text("  (belum ada ref)", style=MUTED))
+        return lines
+    for ref in state.ref_details[:20]:
+        lines.append(Text(f"  [{ref.file_id}] {ref.path}", style=TEAL))
+        lines.append(
+            Text(
+                f"    visible {ref.visible_ranges or UNKNOWN} | "
+                f"rehydrate {ref.rehydrate_count}",
+                style=MUTED,
+            )
+        )
+        extra: list[str] = []
+        if ref.hash_short:
+            extra.append(f"sha {ref.hash_short[:8]}")
+        if ref.last_seen_epoch:
+            extra.append(f"epoch {ref.last_seen_epoch}")
+        if ref.promote_pending:
+            extra.append("promote pending")
+        if extra:
+            lines.append(Text("    " + " | ".join(extra), style=MUTED))
     return lines
 
 
@@ -1304,12 +1388,35 @@ def _inspector_receipts(state: CockpitState) -> list[Text]:
     if not receipts:
         derived = [f"{entry.label} {entry.detail}".strip() for entry in state.rail if entry.kind == "receipt"]
         receipts = list(reversed(derived))
-    if not receipts:
+    if receipts:
+        for receipt in receipts[:30]:
+            for index, part in enumerate(str(receipt).splitlines() or [""]):
+                lines.append(Text(f"  {part}", style=MAGENTA if index == 0 else MUTED))
+    elif not state.receipt_details:
         lines.append(Text("  (kosong)", style=MUTED))
-        return lines
-    for receipt in receipts[:30]:
-        for index, part in enumerate(str(receipt).splitlines() or [""]):
-            lines.append(Text(f"  {part}", style=MAGENTA if index == 0 else MUTED))
+    if state.receipt_details:
+        lines.append(Text(""))
+        lines.append(Text("RECEIPT DETAIL", style=f"bold {TEXT}"))
+        lines.append(Text("─" * 24, style=RULE))
+        for item in state.receipt_details[:10]:
+            lines.append(Text(f"  {item.header}", style=f"bold {MAGENTA}"))
+            pointer_lines = item.pointer.splitlines() or [""]
+            for index, part in enumerate(pointer_lines[:6]):
+                lines.append(Text(f"    {part}", style=TEXT if index == 0 else MUTED))
+            if item.command:
+                lines.append(Text(f"    cmd: {item.command}", style=MUTED))
+            meta = " · ".join(
+                part for part in (item.bytes_info, item.created_at) if part
+            )
+            if meta:
+                lines.append(Text(f"    {meta}", style=MUTED))
+            if item.top_error:
+                lines.append(Text(f"    top_err: {item.top_error}", style=RED))
+            if item.artifact_preview:
+                lines.append(Text("    preview:", style=f"bold {BLUE}"))
+                for part in item.artifact_preview.splitlines()[:10]:
+                    lines.append(Text(f"      {part}", style=TEXT))
+            lines.append(Text(""))
     return lines
 
 
@@ -1329,10 +1436,118 @@ def _inspector_usage(state: CockpitState) -> list[Text]:
             lines.append(Text(f"  {entry}", style=MUTED))
     if state.usage_text:
         lines.append(Text("Laporan terakhir:", style=f"bold {BLUE}"))
-        for entry in state.usage_text.splitlines()[:30]:
+        for entry in state.usage_text.splitlines()[:60]:
             lines.append(Text(f"  {entry}", style=TEXT))
     else:
         lines.append(Text(f"  Usage: {UNKNOWN}", style=MUTED))
+    return lines
+
+
+def _inspector_plan(state: CockpitState) -> list[Text]:
+    lines: list[Text] = [Text("PLAN ARTIFACT", style=f"bold {TEXT}")]
+    lines.append(Text("─" * 24, style=RULE))
+    lines.append(Text("Plan (read-only)", style=f"bold {TEAL}"))
+    if not state.plan_id:
+        lines.append(Text("  (belum ada rencana)", style=MUTED))
+    else:
+        lines.append(
+            Text(
+                f"  {state.plan_id} v{int(state.plan_version)} · "
+                f"{state.plan_status or UNKNOWN}",
+                style=f"bold {PURPLE}",
+            )
+        )
+        if state.plan_awaiting_approval:
+            lines.append(Text("    menunggu approval", style=YELLOW))
+        if state.plan_target_files:
+            lines.append(
+                Text(
+                    "    target: " + ", ".join(state.plan_target_files),
+                    style=MUTED,
+                )
+            )
+        if state.plan_token_estimate:
+            lines.append(
+                Text(
+                    f"    est. {format_compact_tokens(int(state.plan_token_estimate))} tok",
+                    style=MUTED,
+                )
+            )
+        for raw in state.plan_markdown.splitlines()[:80]:
+            lines.append(Text(f"    {raw}", style=TEXT))
+    lines.append(Text(""))
+    lines.append(Text("RIWAYAT PLAN", style=f"bold {TEXT}"))
+    lines.append(Text("─" * 24, style=RULE))
+    if not state.plan_history:
+        lines.append(Text("  (belum ada riwayat)", style=MUTED))
+    for row in state.plan_history[:20]:
+        lines.append(
+            Text(
+                f"  {row.plan_id} v{int(row.version)} · {row.status}",
+                style=PURPLE,
+            )
+        )
+        detail = " · ".join(part for part in (row.targets, row.updated_at) if part)
+        if detail:
+            lines.append(Text(f"    {detail}", style=MUTED))
+        if row.feedback:
+            for raw in row.feedback.splitlines()[:4]:
+                lines.append(Text(f"    feedback: {raw}", style=MUTED))
+    return lines
+
+
+def _inspector_learn(state: CockpitState) -> list[Text]:
+    lines: list[Text] = [Text("LEARNINGS", style=f"bold {TEXT}")]
+    lines.append(Text("─" * 24, style=RULE))
+    lines.append(Text("AGENT_LEARNINGS (read-only)", style=f"bold {TEAL}"))
+    if not state.learnings:
+        lines.append(Text("  (belum ada learning)", style=MUTED))
+        return lines
+    for row in state.learnings[:30]:
+        lines.append(
+            Text(
+                f"  {row.learning_id} [{row.category}] {row.status} "
+                f"hits={int(row.hits)}",
+                style=PURPLE,
+            )
+        )
+        if row.rule_line:
+            for raw in row.rule_line.splitlines()[:4]:
+                lines.append(Text(f"    {raw}", style=TEXT))
+    return lines
+
+
+def _inspector_check(state: CockpitState) -> list[Text]:
+    lines: list[Text] = [Text("CHECKPOINT", style=f"bold {TEXT}")]
+    lines.append(Text("─" * 24, style=RULE))
+    lines.append(Text("AGENTS_CHECKPOINT.md (read-only)", style=f"bold {TEAL}"))
+    if state.checkpoint_meta:
+        lines.append(Text(f"  {state.checkpoint_meta}", style=MUTED))
+    if not state.checkpoint_lines:
+        lines.append(Text("  (belum ada checkpoint)", style=MUTED))
+        return lines
+    for raw in state.checkpoint_lines[:60]:
+        lines.append(Text(f"  {raw}", style=TEXT))
+    return lines
+
+
+def _inspector_agent(state: CockpitState) -> list[Text]:
+    lines: list[Text] = [Text("SUBAGENT", style=f"bold {TEXT}")]
+    lines.append(Text("─" * 24, style=RULE))
+    lines.append(Text("agent_tasks / /explore (read-only)", style=f"bold {TEAL}"))
+    if not state.subagents:
+        lines.append(Text("  (belum ada subagent)", style=MUTED))
+        return lines
+    for row in state.subagents[:20]:
+        lines.append(
+            Text(
+                f"  {row.task_id} · {row.agent}/{row.mode} · {row.status}",
+                style=PURPLE,
+            )
+        )
+        if row.summary:
+            for raw in row.summary.splitlines()[:4]:
+                lines.append(Text(f"    {raw}", style=TEXT))
     return lines
 
 
@@ -1343,6 +1558,8 @@ def render_inspector(state: CockpitState, active_tab: str = "Kapsul") -> Text:
     out.append("\n")
     out.append_text(_render_inspector_tab_bar(active))
     out.append("\n")
+    out.append_text(_render_inspector_deep_tab_bar(active))
+    out.append("\n")
     out.append("─" * 30, style=RULE)
     out.append("\n")
     if active == "Kapsul":
@@ -1351,8 +1568,16 @@ def render_inspector(state: CockpitState, active_tab: str = "Kapsul") -> Text:
         lines = _inspector_ledger(state)
     elif active == "Receipts":
         lines = _inspector_receipts(state)
-    else:
+    elif active == "Usage":
         lines = _inspector_usage(state)
+    elif active == "Plan":
+        lines = _inspector_plan(state)
+    elif active == "Learn":
+        lines = _inspector_learn(state)
+    elif active == "Check":
+        lines = _inspector_check(state)
+    else:
+        lines = _inspector_agent(state)
     for index, line in enumerate(lines):
         if index:
             out.append("\n")

@@ -728,22 +728,73 @@ if _TEXTUAL_AVAILABLE:
                 return
             await super()._on_key(event)
 
-    class InspectorPane(Static):
-        """Read-only inspector; clicking the tab row switches tabs."""
+    class InspectorPane(VerticalScroll):
+        """Read-only scrollable inspector; clicking a tab row switches tabs."""
+
+        def __init__(
+            self,
+            content: Any = "",
+            *,
+            id: str | None = None,
+            markup: bool = False,
+        ) -> None:
+            super().__init__(id=id)
+            self._content_text: Any = "" if content is None else content
+            self._markup = bool(markup)
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(
+                self._content_text,
+                id="inspector-content",
+                markup=False,
+            )
+
+        def render(self) -> Any:
+            # Preserve the historical ``pane.render()`` text accessor while the
+            # real content lives in the scrollable child widget.
+            return self._content_text
+
+        def set_content(self, content: Any, *, reset_scroll: bool = False) -> None:
+            self._content_text = "" if content is None else content
+            try:
+                self.query_one("#inspector-content", Static).update(
+                    self._content_text
+                )
+            except Exception:
+                pass
+            if reset_scroll:
+                try:
+                    self.scroll_home(animate=False)
+                except Exception:
+                    pass
 
         def on_click(self, event: Any) -> None:
             try:
-                offset = event.get_content_offset(self)
+                region = self.content_region
+                row = (
+                    int(event.screen_y)
+                    - int(region.y)
+                    + int(getattr(self, "scroll_y", 0) or 0)
+                )
+                col = (
+                    int(event.screen_x)
+                    - int(region.x)
+                    + int(getattr(self, "scroll_x", 0) or 0)
+                )
             except Exception:
-                offset = None
-            if offset is None:
-                return
+                try:
+                    offset = event.get_content_offset(self)
+                except Exception:
+                    offset = None
+                if offset is None:
+                    return
+                row, col = offset.y, offset.x
             try:
                 app = self.app
             except Exception:
                 return
             if hasattr(app, "handle_inspector_click"):
-                app.handle_inspector_click(offset.y, offset.x)
+                app.handle_inspector_click(row, col)
             event.stop()
 
     class ConfirmationModal(ModalScreen[bool]):
@@ -1073,6 +1124,13 @@ if _TEXTUAL_AVAILABLE:
             color: #e6edf3;
             border-left: solid #2a3240;
             overflow-y: auto;
+            scrollbar-size-vertical: 1;
+        }
+        #inspector-content {
+            height: auto;
+            width: 100%;
+            background: #161b22;
+            color: #e6edf3;
         }
         #rail-strip {
             display: none;
@@ -1295,7 +1353,13 @@ if _TEXTUAL_AVAILABLE:
             Binding("ctrl+2", "tab_ledger", "Ledger", priority=True, show=False),
             Binding("ctrl+3", "tab_receipts", "Receipts", priority=True, show=False),
             Binding("ctrl+4", "tab_usage", "Usage", priority=True, show=False),
+            Binding("ctrl+5", "tab_plan", "Plan", priority=True, show=False),
+            Binding("ctrl+6", "tab_learn", "Learn", priority=True, show=False),
+            Binding("ctrl+7", "tab_check", "Check", priority=True, show=False),
+            Binding("ctrl+8", "tab_agent", "Agent", priority=True, show=False),
             Binding("ctrl+r", "refresh_inspector", "Refresh", priority=True, show=False),
+            Binding("pageup", "inspector_page_up", "Inspector atas", priority=True, show=False),
+            Binding("pagedown", "inspector_page_down", "Inspector bawah", priority=True, show=False),
         ]
 
         def __init__(
@@ -1889,7 +1953,7 @@ if _TEXTUAL_AVAILABLE:
             elif open_overlay:
                 self._inspector_overlay_open = True
             self._refresh_layout_classes()
-            self._update_inspector_widget()
+            self._update_inspector_widget(reset_scroll=True)
             self._focus_composer()
 
         def handle_inspector_click(self, row: Any, col: Any) -> None:
@@ -1903,7 +1967,45 @@ if _TEXTUAL_AVAILABLE:
                     if start <= column < end:
                         self.set_inspector_tab(label)
                         return
+            if row_index == 2:
+                for label, start, end in render.inspector_deep_tab_layout():
+                    if start <= column < end:
+                        self.set_inspector_tab(label)
+                        return
             self._focus_composer()
+
+        def scroll_inspector(self, delta: int) -> bool:
+            try:
+                pane = self.query_one("#inspector-pane", InspectorPane)
+            except NoMatches:
+                return False
+            if not pane.display:
+                return False
+            try:
+                if pane.max_scroll_y <= 0:
+                    return False
+                pane.scroll_relative(y=int(delta), animate=False)
+                return True
+            except Exception:
+                return False
+
+        def _inspector_page_step(self) -> int:
+            try:
+                pane = self.query_one("#inspector-pane", InspectorPane)
+                height = int(pane.size.height or pane.region.height or 12)
+            except Exception:
+                height = 12
+            return max(3, height - 3)
+
+        def action_inspector_page_up(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            self.scroll_inspector(-self._inspector_page_step())
+
+        def action_inspector_page_down(self) -> None:
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            self.scroll_inspector(self._inspector_page_step())
 
         def action_toggle_inspector(self) -> None:
             if self.layout_tier == "wide":
@@ -1924,6 +2026,18 @@ if _TEXTUAL_AVAILABLE:
 
         def action_tab_usage(self) -> None:
             self.set_inspector_tab("Usage", open_overlay=True)
+
+        def action_tab_plan(self) -> None:
+            self.set_inspector_tab("Plan", open_overlay=True)
+
+        def action_tab_learn(self) -> None:
+            self.set_inspector_tab("Learn", open_overlay=True)
+
+        def action_tab_check(self) -> None:
+            self.set_inspector_tab("Check", open_overlay=True)
+
+        def action_tab_agent(self) -> None:
+            self.set_inspector_tab("Agent", open_overlay=True)
 
         # --- palette ------------------------------------------------------
         def _composer_widget(self) -> Any:
@@ -2655,10 +2769,11 @@ if _TEXTUAL_AVAILABLE:
                     )
                 )
 
-        def _update_inspector_widget(self) -> None:
+        def _update_inspector_widget(self, *, reset_scroll: bool = False) -> None:
             try:
-                self.query_one("#inspector-pane", Static).update(
-                    render.render_inspector(self.state, self._inspector_tab)
+                self.query_one("#inspector-pane", InspectorPane).set_content(
+                    render.render_inspector(self.state, self._inspector_tab),
+                    reset_scroll=reset_scroll,
                 )
             except NoMatches:
                 pass
@@ -2683,7 +2798,7 @@ if _TEXTUAL_AVAILABLE:
                     state, spinner=spinner, elapsed_seconds=elapsed
                 )
             )
-            self.query_one("#inspector-pane", Static).update(
+            self.query_one("#inspector-pane", InspectorPane).set_content(
                 render.render_inspector(state, self._inspector_tab)
             )
             self.query_one("#transcript-footer", Static).update(

@@ -13,6 +13,8 @@ import json
 import queue
 import re
 from collections.abc import Mapping
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
@@ -444,54 +446,263 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
         budget_lines = ()
 
     file_rows: list[ev.FileLedgerRow] = []
+    ref_rows: list[ev.RefDetail] = []
     try:
         rows = conn.execute(
-            "SELECT fr.canonical_path, fl.visible_line_ranges, fl.zoom_level "
+            "SELECT fr.canonical_path, fl.visible_line_ranges, fl.zoom_level, "
+            "fr.file_id, fl.content_sha256, fl.rehydrate_count, "
+            "fl.in_active_context, fl.last_seen_epoch, fl.promote_pending "
             "FROM file_ledger fl JOIN file_registry fr "
             "ON fr.session_id = fl.session_id AND fr.file_id = fl.file_id "
             "WHERE fl.session_id = ? AND fl.lane = ? "
-            "ORDER BY fr.canonical_path ASC LIMIT 20",
+            "ORDER BY fr.canonical_path ASC LIMIT 50",
             (session.session_id, lane),
         ).fetchall()
         for row in rows:
+            hash_short = str(row[4] or "")[:12]
+            rehydrate_count = int(row[5] or 0)
+            in_active = bool(row[6]) if row[6] is not None else True
+            last_seen = int(row[7] or 0)
+            promote_pending = bool(row[8]) if row[8] is not None else False
             file_rows.append(
                 ev.FileLedgerRow(
                     path=_scrub(vault, row[0]),
                     visible_ranges=_scrub(vault, row[1]),
                     zoom_level=_scrub(vault, row[2]),
+                    file_id=_scrub(vault, str(row[3] or "")),
+                    hash_short=_scrub(vault, hash_short),
+                    rehydrate_count=rehydrate_count,
+                    in_active_context=in_active,
+                    last_seen_epoch=last_seen,
+                )
+            )
+            ref_rows.append(
+                ev.RefDetail(
+                    file_id=_scrub(vault, str(row[3] or "")),
+                    path=_scrub(vault, row[0]),
+                    visible_ranges=_scrub(vault, row[1]),
+                    hash_short=_scrub(vault, hash_short),
+                    rehydrate_count=rehydrate_count,
+                    promote_pending=promote_pending,
+                    last_seen_epoch=last_seen,
                 )
             )
     except Exception:
         file_rows = []
+        ref_rows = []
 
     jit_lines: list[ScrubbedText] = []
+    jit_details: list[ev.JitRuleDetail] = []
     try:
         active_ids = sorted(session._active_jit_card_ids())
     except Exception:
         active_ids = []
+    active_id_set = set(active_ids)
     try:
-        total_cards = len(getattr(session.jit_store, "cards", ()) or ())
+        cards = list(getattr(session.jit_store, "cards", ()) or ())
     except Exception:
-        total_cards = 0
+        cards = []
+    total_cards = len(cards)
     header = f"aktif {len(active_ids)} / tersedia {total_cards}"
     jit_lines.append(_scrub(vault, header))
     for card_id in active_ids[:12]:
         jit_lines.append(_scrub(vault, card_id))
     if not active_ids:
         jit_lines.append(_scrub(vault, "(belum ada rule aktif)"))
+    for card in cards[:40]:
+        try:
+            card_id = str(getattr(card, "card_id", "") or "")
+            body_lines = str(getattr(card, "body", "") or "").splitlines()
+            preview = "\n".join(body_lines[:3])
+            if len(preview) > 240:
+                preview = preview[:240] + " ..."
+            jit_details.append(
+                ev.JitRuleDetail(
+                    card_id=_scrub(vault, card_id),
+                    source=_scrub(vault, getattr(card, "source", "") or ""),
+                    title=_scrub(vault, getattr(card, "title", "") or ""),
+                    risk_level=_scrub(
+                        vault, getattr(card, "risk_level", "medium") or "medium"
+                    ),
+                    body_preview=_scrub(vault, preview),
+                    active=card_id in active_id_set,
+                )
+            )
+        except Exception:
+            continue
 
     receipts: list[ScrubbedText] = []
+    receipt_details: list[ev.ReceiptDetail] = []
     try:
         rows = conn.execute(
-            "SELECT receipt_id, summary_pointer FROM action_receipts "
-            "WHERE session_id = ? ORDER BY receipt_id DESC LIMIT 10",
+            "SELECT receipt_id, tool_name, exit_code, command_or_target, "
+            "summary_pointer, top_error, raw_bytes, compiled_bytes, "
+            "artifact_scrubbed, created_at, lane, epoch_number "
+            "FROM action_receipts WHERE session_id = ? "
+            "ORDER BY receipt_id DESC LIMIT 10",
             (session.session_id,),
         ).fetchall()
         for row in rows:
-            pointer = str(row[1] or "").splitlines()[0] if row[1] else ""
-            receipts.append(_scrub(vault, f"{row[0]} {pointer}".strip()))
+            receipt_id = str(row[0] or "")
+            pointer_full = str(row[4] or "")
+            pointer_head = (
+                pointer_full.splitlines()[0] if pointer_full else ""
+            )
+            receipts.append(
+                _scrub(vault, f"{receipt_id} {pointer_head}".strip())
+            )
+            exit_code = "n/a" if row[2] is None else str(row[2])
+            header_line = (
+                f"{receipt_id} · {row[1] or '-'} · exit {exit_code} · "
+                f"{row[10] or '-'} · epoch {int(row[11] or 0)}"
+            )
+            raw_bytes = int(row[6] or 0)
+            compiled_bytes = int(row[7] or 0)
+            artifact = str(row[8] or "")
+            artifact_lines = artifact.splitlines()
+            preview = "\n".join(artifact_lines[:8])
+            if len(artifact_lines) > 8 or len(preview) > 800:
+                preview = preview[:800] + "\n... [dipotong]"
+            receipt_details.append(
+                ev.ReceiptDetail(
+                    receipt_id=_scrub(vault, receipt_id),
+                    tool_name=_scrub(vault, str(row[1] or "")),
+                    header=_scrub(vault, header_line),
+                    pointer=_scrub(vault, pointer_full),
+                    command=_scrub(vault, str(row[3] or "")),
+                    bytes_info=_scrub(
+                        vault,
+                        f"raw {raw_bytes:,}B → tier0 {compiled_bytes:,}B",
+                    ),
+                    created_at=_scrub(vault, str(row[9] or "")),
+                    top_error=_scrub(vault, row[5])
+                    if row[5]
+                    else None,
+                    artifact_preview=_scrub(vault, preview) if preview else None,
+                )
+            )
     except Exception:
         receipts = []
+        receipt_details = []
+
+    plan_history: list[ev.PlanHistoryRow] = []
+    try:
+        rows = conn.execute(
+            "SELECT plan_id, version, status, target_files_json, "
+            "token_estimate, user_feedback_scrubbed, updated_at "
+            "FROM plan_artifacts WHERE session_id = ? "
+            "ORDER BY plan_id DESC, version DESC LIMIT 20",
+            (session.session_id,),
+        ).fetchall()
+        for row in rows:
+            raw_targets = str(row[3] or "[]")
+            try:
+                parsed_targets = json.loads(raw_targets)
+            except (TypeError, ValueError):
+                parsed_targets = []
+            if isinstance(parsed_targets, list):
+                targets_text = ", ".join(str(item) for item in parsed_targets)
+            else:
+                targets_text = ""
+            plan_history.append(
+                ev.PlanHistoryRow(
+                    plan_id=_scrub(vault, str(row[0] or "")),
+                    version=int(row[1] or 1),
+                    status=_scrub(vault, str(row[2] or "")),
+                    targets=_scrub(vault, targets_text),
+                    updated_at=_scrub(vault, str(row[6] or "")),
+                    feedback=_scrub(vault, row[5]) if row[5] else None,
+                )
+            )
+    except Exception:
+        plan_history = []
+
+    checkpoint_meta: ScrubbedText | None = None
+    checkpoint_lines: list[ScrubbedText] = []
+    try:
+        config = getattr(session, "config", {}) or {}
+        memory_cfg = config.get("memory", {}) if isinstance(config, Mapping) else {}
+        filename = str(
+            (memory_cfg or {}).get("checkpoint_file", "AGENTS_CHECKPOINT.md")
+            if isinstance(memory_cfg, Mapping)
+            else "AGENTS_CHECKPOINT.md"
+        )
+        workspace = getattr(session, "workspace", None)
+        if workspace is not None:
+            root = Path(workspace).resolve()
+            relative = Path(filename)
+            if relative.is_absolute() or ".." in relative.parts:
+                candidate = None
+            else:
+                candidate = root / relative
+            safe_name = vault.scrub(filename).text
+            if candidate is not None and candidate.is_file():
+                stat = candidate.stat()
+                updated = datetime.fromtimestamp(
+                    stat.st_mtime, tz=timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                checkpoint_meta = _scrub(
+                    vault,
+                    f"{safe_name} · {stat.st_size}B · {updated}",
+                )
+                text = candidate.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                lines = text.splitlines()[:60]
+                checkpoint_lines = [
+                    _scrub(vault, line[:400]) for line in lines
+                ]
+            else:
+                checkpoint_meta = _scrub(vault, f"{safe_name} (belum ada)")
+    except Exception:
+        checkpoint_meta = None
+        checkpoint_lines = []
+
+    learnings: list[ev.LearningRow] = []
+    try:
+        rows = conn.execute(
+            "SELECT learning_id, category, tier_status, hits, "
+            "rule_line_scrubbed FROM agent_learnings "
+            "ORDER BY hits DESC, last_hit_at DESC LIMIT 30"
+        ).fetchall()
+        for row in rows:
+            learnings.append(
+                ev.LearningRow(
+                    learning_id=_scrub(vault, str(row[0] or "")),
+                    category=_scrub(vault, str(row[1] or "")),
+                    status=_scrub(vault, str(row[2] or "")),
+                    hits=int(row[3] or 0),
+                    rule_line=_scrub(vault, str(row[4] or "")),
+                )
+            )
+    except Exception:
+        learnings = []
+
+    subagents: list[ev.SubagentRow] = []
+    try:
+        rows = conn.execute(
+            "SELECT task_id, assigned_agent, mode, status, "
+            "input_spec_json, output_payload_json, error_message, created_at "
+            "FROM agent_tasks WHERE session_id = ? "
+            "ORDER BY created_at DESC, task_id DESC LIMIT 20",
+            (session.session_id,),
+        ).fetchall()
+        for row in rows:
+            summary = str(row[5] or "") or str(row[6] or "") or str(row[4] or "")
+            summary = " ".join(summary.split())
+            if len(summary) > 180:
+                summary = summary[:180] + " ..."
+            subagents.append(
+                ev.SubagentRow(
+                    task_id=_scrub(vault, str(row[0] or "")),
+                    agent=_scrub(vault, str(row[1] or "")),
+                    mode=_scrub(vault, str(row[2] or "")),
+                    status=_scrub(vault, str(row[3] or "")),
+                    summary=_scrub(vault, summary or "-"),
+                )
+            )
+    except Exception:
+        subagents = []
 
     try:
         context_text = _scrub(vault, session.render_context())
@@ -541,4 +752,12 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
         else None,
         tool_schema_tokens=tool_schema_tokens,
         tool_schema_count=tool_schema_count,
+        receipt_details=tuple(receipt_details),
+        ref_details=tuple(ref_rows),
+        jit_details=tuple(jit_details),
+        plan_history=tuple(plan_history),
+        checkpoint_meta=checkpoint_meta,
+        checkpoint_lines=tuple(checkpoint_lines),
+        learnings=tuple(learnings),
+        subagents=tuple(subagents),
     )

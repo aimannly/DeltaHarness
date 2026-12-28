@@ -17,14 +17,20 @@ __all__ = [
     "EpochFlushEvent",
     "FileLedgerRow",
     "InspectionSnapshotEvent",
+    "JitRuleDetail",
+    "LearningRow",
     "PlanEvent",
+    "PlanHistoryRow",
+    "ReceiptDetail",
     "ReceiptEvent",
+    "RefDetail",
     "ReportEvent",
     "RouterAttemptEvent",
     "SessionInfoEvent",
     "StartupErrorEvent",
     "StreamDeltaEvent",
     "StreamResetEvent",
+    "SubagentRow",
     "ToolCallEvent",
     "ToolResultEvent",
     "TurnResultEvent",
@@ -180,6 +186,73 @@ class FileLedgerRow:
     path: ScrubbedText
     visible_ranges: ScrubbedText
     zoom_level: ScrubbedText
+    file_id: ScrubbedText | None = None
+    hash_short: ScrubbedText | None = None
+    rehydrate_count: int = 0
+    in_active_context: bool = True
+    last_seen_epoch: int = 0
+
+
+@dataclass(frozen=True)
+class ReceiptDetail:
+    receipt_id: ScrubbedText
+    tool_name: ScrubbedText
+    header: ScrubbedText
+    pointer: ScrubbedText
+    command: ScrubbedText
+    bytes_info: ScrubbedText
+    created_at: ScrubbedText
+    top_error: ScrubbedText | None = None
+    artifact_preview: ScrubbedText | None = None
+
+
+@dataclass(frozen=True)
+class RefDetail:
+    file_id: ScrubbedText
+    path: ScrubbedText
+    visible_ranges: ScrubbedText
+    hash_short: ScrubbedText
+    rehydrate_count: int = 0
+    promote_pending: bool = False
+    last_seen_epoch: int = 0
+
+
+@dataclass(frozen=True)
+class JitRuleDetail:
+    card_id: ScrubbedText
+    source: ScrubbedText
+    title: ScrubbedText
+    risk_level: ScrubbedText
+    body_preview: ScrubbedText
+    active: bool = False
+
+
+@dataclass(frozen=True)
+class PlanHistoryRow:
+    plan_id: ScrubbedText
+    version: int
+    status: ScrubbedText
+    targets: ScrubbedText
+    updated_at: ScrubbedText
+    feedback: ScrubbedText | None = None
+
+
+@dataclass(frozen=True)
+class LearningRow:
+    learning_id: ScrubbedText
+    category: ScrubbedText
+    status: ScrubbedText
+    hits: int
+    rule_line: ScrubbedText
+
+
+@dataclass(frozen=True)
+class SubagentRow:
+    task_id: ScrubbedText
+    agent: ScrubbedText
+    mode: ScrubbedText
+    status: ScrubbedText
+    summary: ScrubbedText
 
 
 @dataclass(frozen=True)
@@ -204,6 +277,14 @@ class InspectionSnapshotEvent:
     pinned_hash_full: ScrubbedText | None = None
     tool_schema_tokens: int | None = None
     tool_schema_count: int | None = None
+    receipt_details: tuple[ReceiptDetail, ...] = ()
+    ref_details: tuple[RefDetail, ...] = ()
+    jit_details: tuple[JitRuleDetail, ...] = ()
+    plan_history: tuple[PlanHistoryRow, ...] = ()
+    checkpoint_meta: ScrubbedText | None = None
+    checkpoint_lines: tuple[ScrubbedText, ...] = ()
+    learnings: tuple[LearningRow, ...] = ()
+    subagents: tuple[SubagentRow, ...] = ()
 
 
 UIEvent = Union[

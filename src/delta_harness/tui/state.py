@@ -17,7 +17,13 @@ from delta_harness.tui import events as ev
 __all__ = [
     "CockpitState",
     "FileLine",
+    "JitRuleView",
+    "LearningView",
+    "PlanHistoryView",
     "RailEntry",
+    "ReceiptDetailView",
+    "RefDetailView",
+    "SubagentView",
     "TranscriptEntry",
     "reduce_event",
     "reduce_events",
@@ -143,6 +149,73 @@ class FileLine:
     path: str
     visible_ranges: str
     zoom_level: str = ""
+    file_id: str = ""
+    hash_short: str = ""
+    rehydrate_count: int = 0
+    in_active_context: bool = True
+    last_seen_epoch: int = 0
+
+
+@dataclass(frozen=True)
+class ReceiptDetailView:
+    receipt_id: str
+    tool_name: str
+    header: str
+    pointer: str
+    command: str
+    bytes_info: str
+    created_at: str
+    top_error: str = ""
+    artifact_preview: str = ""
+
+
+@dataclass(frozen=True)
+class RefDetailView:
+    file_id: str
+    path: str
+    visible_ranges: str
+    hash_short: str
+    rehydrate_count: int = 0
+    promote_pending: bool = False
+    last_seen_epoch: int = 0
+
+
+@dataclass(frozen=True)
+class JitRuleView:
+    card_id: str
+    source: str
+    title: str
+    risk_level: str
+    body_preview: str
+    active: bool = False
+
+
+@dataclass(frozen=True)
+class PlanHistoryView:
+    plan_id: str
+    version: int
+    status: str
+    targets: str
+    updated_at: str
+    feedback: str = ""
+
+
+@dataclass(frozen=True)
+class LearningView:
+    learning_id: str
+    category: str
+    status: str
+    hits: int
+    rule_line: str
+
+
+@dataclass(frozen=True)
+class SubagentView:
+    task_id: str
+    agent: str
+    mode: str
+    status: str
+    summary: str
 
 
 @dataclass
@@ -220,6 +293,14 @@ class CockpitState:
     plan_token_estimate: int = 0
     plan_awaiting_approval: bool = False
     plan_require_plan_approval: bool = True
+    receipt_details: list[ReceiptDetailView] = field(default_factory=list)
+    ref_details: list[RefDetailView] = field(default_factory=list)
+    jit_details: list[JitRuleView] = field(default_factory=list)
+    plan_history: list[PlanHistoryView] = field(default_factory=list)
+    checkpoint_meta: str = ""
+    checkpoint_lines: list[str] = field(default_factory=list)
+    learnings: list[LearningView] = field(default_factory=list)
+    subagents: list[SubagentView] = field(default_factory=list)
 
     _seen_markers: set[str] = field(default_factory=set, repr=False)
     _tool_calls: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
@@ -737,6 +818,21 @@ class CockpitState:
                     path=_text(row.path, field_name="file_ledger.path"),
                     visible_ranges=_text(row.visible_ranges, field_name="file_ledger.visible_ranges"),
                     zoom_level=_text(row.zoom_level, field_name="file_ledger.zoom_level"),
+                    file_id=_optional_text(
+                        getattr(row, "file_id", None),
+                        field_name="file_ledger.file_id",
+                    )
+                    or "",
+                    hash_short=_optional_text(
+                        getattr(row, "hash_short", None),
+                        field_name="file_ledger.hash_short",
+                    )
+                    or "",
+                    rehydrate_count=int(getattr(row, "rehydrate_count", 0) or 0),
+                    in_active_context=bool(
+                        getattr(row, "in_active_context", True)
+                    ),
+                    last_seen_epoch=int(getattr(row, "last_seen_epoch", 0) or 0),
                 )
                 for row in event.file_ledger
             ]
@@ -746,6 +842,116 @@ class CockpitState:
             self._apply_jit_snapshot()
             self.receipts = [
                 _text(receipt, field_name="receipts") for receipt in event.receipts
+            ]
+            self.receipt_details = [
+                ReceiptDetailView(
+                    receipt_id=_text(
+                        item.receipt_id, field_name="receipt_details.receipt_id"
+                    ),
+                    tool_name=_text(
+                        item.tool_name, field_name="receipt_details.tool_name"
+                    ),
+                    header=_text(item.header, field_name="receipt_details.header"),
+                    pointer=_text(item.pointer, field_name="receipt_details.pointer"),
+                    command=_text(item.command, field_name="receipt_details.command"),
+                    bytes_info=_text(
+                        item.bytes_info, field_name="receipt_details.bytes_info"
+                    ),
+                    created_at=_text(
+                        item.created_at, field_name="receipt_details.created_at"
+                    ),
+                    top_error=_optional_text(
+                        getattr(item, "top_error", None),
+                        field_name="receipt_details.top_error",
+                    )
+                    or "",
+                    artifact_preview=_optional_text(
+                        getattr(item, "artifact_preview", None),
+                        field_name="receipt_details.artifact_preview",
+                    )
+                    or "",
+                )
+                for item in getattr(event, "receipt_details", ())
+            ]
+            self.ref_details = [
+                RefDetailView(
+                    file_id=_text(item.file_id, field_name="ref_details.file_id"),
+                    path=_text(item.path, field_name="ref_details.path"),
+                    visible_ranges=_text(
+                        item.visible_ranges, field_name="ref_details.visible_ranges"
+                    ),
+                    hash_short=_text(
+                        item.hash_short, field_name="ref_details.hash_short"
+                    ),
+                    rehydrate_count=int(getattr(item, "rehydrate_count", 0) or 0),
+                    promote_pending=bool(
+                        getattr(item, "promote_pending", False)
+                    ),
+                    last_seen_epoch=int(getattr(item, "last_seen_epoch", 0) or 0),
+                )
+                for item in getattr(event, "ref_details", ())
+            ]
+            self.jit_details = [
+                JitRuleView(
+                    card_id=_text(item.card_id, field_name="jit_details.card_id"),
+                    source=_text(item.source, field_name="jit_details.source"),
+                    title=_text(item.title, field_name="jit_details.title"),
+                    risk_level=_text(
+                        item.risk_level, field_name="jit_details.risk_level"
+                    ),
+                    body_preview=_text(
+                        item.body_preview, field_name="jit_details.body_preview"
+                    ),
+                    active=bool(getattr(item, "active", False)),
+                )
+                for item in getattr(event, "jit_details", ())
+            ]
+            self.plan_history = [
+                PlanHistoryView(
+                    plan_id=_text(item.plan_id, field_name="plan_history.plan_id"),
+                    version=int(item.version),
+                    status=_text(item.status, field_name="plan_history.status"),
+                    targets=_text(item.targets, field_name="plan_history.targets"),
+                    updated_at=_text(
+                        item.updated_at, field_name="plan_history.updated_at"
+                    ),
+                    feedback=_optional_text(
+                        getattr(item, "feedback", None),
+                        field_name="plan_history.feedback",
+                    )
+                    or "",
+                )
+                for item in getattr(event, "plan_history", ())
+            ]
+            meta = getattr(event, "checkpoint_meta", None)
+            self.checkpoint_meta = (
+                _optional_text(meta, field_name="checkpoint_meta") or ""
+            )
+            self.checkpoint_lines = [
+                _text(line, field_name="checkpoint_lines")
+                for line in getattr(event, "checkpoint_lines", ())
+            ]
+            self.learnings = [
+                LearningView(
+                    learning_id=_text(
+                        item.learning_id, field_name="learnings.learning_id"
+                    ),
+                    category=_text(item.category, field_name="learnings.category"),
+                    status=_text(item.status, field_name="learnings.status"),
+                    hits=int(item.hits),
+                    rule_line=_text(item.rule_line, field_name="learnings.rule_line"),
+                )
+                for item in getattr(event, "learnings", ())
+            ]
+            self.subagents = [
+                SubagentView(
+                    task_id=_text(item.task_id, field_name="subagents.task_id"),
+                    agent=_text(item.agent, field_name="subagents.agent"),
+                    mode=_text(item.mode, field_name="subagents.mode"),
+                    status=_text(item.status, field_name="subagents.status"),
+                    summary=_text(item.summary, field_name="subagents.summary"),
+                )
+                for item in getattr(event, "subagents", ())
             ]
             self.context_text = _text(event.context_text, field_name="context_text")
             self.usage_text = _text(event.usage_text, field_name="usage_text")
