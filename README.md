@@ -1,7 +1,9 @@
-# DeltaHarness (`v0.4.0`)
+# DeltaHarness (`v0.5` — paket `0.4.0`)
 
 Harness coding single-lane hemat token untuk Windows, dengan gateway lokal **9Router**
-(`http://localhost:20128/v1`, kompatibel OpenAI Chat Completions).
+(`http://localhost:20128/v1`, kompatibel OpenAI Chat Completions) dan dukungan
+multi-provider (`v0.5`): OpenAI, Anthropic native (`/v1/messages`), Gemini,
+OpenRouter, DeepSeek, Groq, Mistral, Ollama, serta provider `custom`.
 
 Fitur inti mencakup adapter 9Router dengan streaming/retry/fallback dan telemetri,
 ledger SQLite, Action Receipts (`RCPT-XX`), Tier 0 pre-compiler, Local Token Vault
@@ -12,7 +14,7 @@ usage `/usage` (FR-14), kesadaran token/budget (FR-16..20), dual-lane
 Planner–Executor dengan plan approval dan eskalasi (FR-28/29), subagent eksplorasi
 `/explore` (FR-13), handoff/checkpoint via `worker_free` (FR-10/26), serta
 auto-learnings dengan promotion gate (FR-27), dan Delta Cockpit TUI read-only
-opsional (FR-32 Tahap A, extra `tui`).
+opsional (FR-32 Tahap A + B + C, extra `tui`).
 
 ## Prasyarat
 
@@ -50,6 +52,174 @@ key asli dari dashboard 9Router, tanpa tanda `<` dan `>`. `status`/`info` hanya
 menampilkan `set`/`unset` beserta peringatan bila nilainya masih terlihat
 seperti placeholder, dan tidak pernah mencetak nilai key.
 
+Key provider lain dibaca dari environment yang ditunjuk `{env:NAMA}` pada
+`api_key` provider (mis. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`). Alternatif tanpa environment: `uv run delta-harness connect
+<provider> [--name <auth-name>]` menyimpan key ke `~/.delta_harness/auth.json`
+dengan input tersamar (`getpass`; di TUI memakai modal password) dan izin privat
+best-effort (`chmod 600` di POSIX, `icacls` di Windows). Key kemudian dirujuk
+sebagai `"api_key": "{auth:nama}"` dan terikat ke `base_url` saat disimpan; jika
+`base_url` provider berbeda, resolver menolak tanpa mengirim request. Key literal
+di config yang di-track git memicu peringatan tanpa mencetak nilainya, dan config
+berisi key literal atau `auth.json` tidak dapat dibaca tool (`config_contains_key`
+/ `auth_store`). Override home global untuk pengujian: `DELTA_HARNESS_HOME`.
+
+## Konfigurasi & provider (`v0.5`)
+
+### Resolusi config (satu sumber, tanpa merge)
+
+Urutan pencarian bila `--config` tidak diberikan:
+
+1. Config proyek terdekat: `harness.config.jsonc` atau `harness.config.json`
+   (menelusuri direktori induk dari workspace).
+2. Config global: `~/.delta_harness/config.jsonc` atau `~/.delta_harness/config.json`.
+3. Config default bawaan paket (`src/delta_harness/default_config.json`).
+
+Config tidak pernah digabung antar-level: field wajib yang hilang di config
+proyek adalah error, bukan warisan global/default. Dua file `.jsonc` dan `.json`
+di level yang sama dianggap ambigu. Format JSONC didukung (komentar `//`/`/* */`
+dan trailing comma). `uv run delta-harness init [--force] [--json] [--config]`
+membuat config proyek dari template; `uv run delta-harness config [--json]`
+menampilkan sumber/path/workspace aktif, dan `status` menampilkan `Config source:`.
+Konfigurasi lama `"gateway"` (tanpa `"providers"`) tetap berjalan dan memakai
+buffer gateway 2000 token.
+
+### Contoh config JSONC multi-provider
+
+```jsonc
+{
+  // Satu provider dipilih per binding lewat "provider": "<nama>".
+  "providers": {
+    "9router": {
+      "preset": "9router",
+      "type": "openai-compatible",
+      "base_url": "http://localhost:20128/v1",
+      "api_key": "{env:NINE_ROUTER_API_KEY}",
+      "gateway_prompt_buffer_tokens": 2000, // default 2000 untuk 9Router
+    },
+    "openai": {
+      "preset": "openai",
+      "type": "openai-compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "{env:OPENAI_API_KEY}",
+    },
+    "anthropic": {
+      "preset": "anthropic",
+      "type": "anthropic", // native /v1/messages, x-api-key, anthropic-version
+      "base_url": "https://api.anthropic.com",
+      "api_key": "{env:ANTHROPIC_API_KEY}",
+      "anthropic_version": "2023-06-01", // opsional, default ini
+      "prompt_caching": true, // cache_control pada system/tools
+      "gateway_prompt_buffer_tokens": 0, // default non-9Router = 0
+    },
+    "gemini": {
+      "preset": "gemini",
+      "type": "openai-compatible",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key": "{env:GEMINI_API_KEY}",
+    },
+    "openrouter": {
+      "preset": "openrouter",
+      "type": "openai-compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "{env:OPENROUTER_API_KEY}",
+    },
+    "deepseek": {
+      "preset": "deepseek",
+      "type": "openai-compatible",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "{env:DEEPSEEK_API_KEY}",
+    },
+    "groq": {
+      "preset": "groq",
+      "type": "openai-compatible",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "{env:GROQ_API_KEY}",
+    },
+    "mistral": {
+      "preset": "mistral",
+      "type": "openai-compatible",
+      "base_url": "https://api.mistral.ai/v1",
+      "api_key": "{env:MISTRAL_API_KEY}",
+    },
+    "ollama": {
+      "preset": "ollama",
+      "type": "openai-compatible",
+      "base_url": "http://localhost:11434/v1",
+      // tanpa api_key; host lokal tidak butuh persetujuan
+    },
+    "custom": {
+      "type": "openai-compatible", // base_url wajib untuk custom
+      "base_url": "https://proxy.example.com/v1",
+      "api_key": "{env:CUSTOM_PROXY_KEY}",
+      "headers": { "X-Team": "delta" }, // opsional
+      "gateway_prompt_buffer_tokens": 0, // opsional per provider
+    },
+  },
+  "models": {
+    "default_single_lane_role": "executor",
+    "planner": {
+      "provider": "openai",
+      "id": "gpt-5.2", // contoh id; sesuaikan model yang tersedia
+      "context_limit": 200000,
+      "output_limit": 16000,
+    },
+    "executor": {
+      "provider": "anthropic",
+      "id": "claude-sonnet-4-5", // contoh id
+      "context_limit": 200000,
+      "output_limit": 16000,
+      "fallback": { "provider": "openai", "id": "gpt-5.2" }, // lintas provider
+    },
+    "worker_free": [],
+  },
+  "runtime": { "global_usage_db": null },
+}
+```
+
+Preset yang tersedia (semua endpoint terverifikasi ke dokumentasi resmi):
+
+| Preset | Protokol | `base_url` default | Env key default |
+| --- | --- | --- | --- |
+| `9router` | OpenAI-compatible | `http://localhost:20128/v1` | `NINE_ROUTER_API_KEY` |
+| `openai` | OpenAI-compatible | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `anthropic` | Anthropic native (`/v1/messages`) | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
+| `gemini` | OpenAI-compatible | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` |
+| `openrouter` | OpenAI-compatible | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `deepseek` | OpenAI-compatible | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
+| `groq` | OpenAI-compatible | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
+| `mistral` | OpenAI-compatible | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` |
+| `ollama` | OpenAI-compatible | `http://localhost:11434/v1` | (tanpa key) |
+| `custom` | `openai-compatible`/`anthropic` | wajib diisi | `api_key` opsional |
+
+Perilaku penting:
+
+- **Binding & fallback**: setiap `models.planner`/`models.executor` menunjuk
+  `provider` yang harus ada di `providers`; `fallback` boleh string atau objek
+  `{provider, id}` lintas provider (fallback tidak dipakai untuk role
+  `fallback`/`worker_free` bila provider tidak dapat di-resolve).
+- **Buffer usage per provider**: 9Router memakai `gateway_prompt_buffer_tokens`
+  2000 secara default (bisa dioverride per provider); provider non-9Router
+  default 0. Normalisasi usage Anthropic menjumlahkan total input =
+  `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`, dan
+  varian cache DeepSeek/OpenRouter dinormalisasi ke `cached_tokens`/
+  `cache_write_tokens`/`t_miss`.
+- **Prompt caching Anthropic**: `prompt_caching: false` dapat mematikannya;
+  request non-stream/stream, tool use, dan normalisasi `stop_reason`/`usage`
+  ditangani adapter native.
+- **Persetujuan host**: `{env:...}`/`{auth:...}` untuk host non-resmi (bukan
+  host official preset/localhost) meminta persetujuan sekali per proyek+host dan
+  disimpan di `<workspace>/.delta_harness/trusted_hosts.json`. Mode
+  `-p`/non-interaktif gagal lebih awal dengan pesan persetujuan; key tidak
+  pernah ditulis ke file persetujuan.
+- **Scrub key**: key provider yang ter-resolve didaftarkan ke `LocalTokenVault`
+  sehingga ikut discrub di prompt, transcript, SQLite, export, pesan error, dan
+  environment shell (nama env `{env:...}` provider juga dibersihkan dari child).
+- **Legacy `gateway`**: config lama tanpa `providers` tetap dianggap provider
+  `9router` (buffer 2000) dan tidak memerlukan field `provider` di binding.
+- **Cakupan uji**: seluruh preset/adapter diuji lewat mock transport/unit test
+  offline; pengujian live dengan API key asli tiap provider belum dilakukan.
+
 ## Menjalankan tes
 
 ```powershell
@@ -57,14 +227,18 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**737 passed, 4 skipped**.
+**824 passed, 4 skipped** (5 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
 ```powershell
 uv run delta-harness
+uv run delta-harness init
+uv run delta-harness config
 uv run delta-harness status
 uv run delta-harness info
+uv run delta-harness connect openai --name openai
+uv run delta-harness model
 uv run delta-harness --session S-123
 uv run delta-harness --prompt "jelaskan struktur proyek" --non-interactive
 uv run delta-harness export --output audit.json
@@ -103,6 +277,10 @@ uv run delta-harness --help
   - `/learnings [pending|view|approve <id>|reject <id>|graduate|evict]` mengelola
     rule `agent_learnings`; menampilkan `AGENT_LEARNINGS.md` butuh persetujuan
     eksplisit.
+  - `/model [nomor|provider:id]` menampilkan binding model dari config atau
+    mengganti model lane aktif lintas-provider (flush `model_swap` hanya pada
+    lane aktif). `/connect [provider] [auth-name]` meminta API key tersamar dan
+    menyimpannya ke `~/.delta_harness/auth.json` (ditolak di mode non-interaktif).
 - Output streaming selalu discrub vault; token yang berpotensi menjadi bagian
   secret ditahan sampai aman, sehingga secret yang terpecah antar-chunk tidak
   bocor ke konsol.
@@ -244,7 +422,7 @@ uv run delta-harness usage --days 1 --today 2026-12-24 --rate 16000
   `LocalTokenVault` sebagai kandidat redaksi dengan perlindungan write-back
   origin-aware; file hilang atau regex/TOML invalid diabaikan.
 
-## Delta Cockpit TUI (FR-32, Tahap A + B)
+## Delta Cockpit TUI (FR-32, Tahap A + B + C)
 
 Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif.
 `delta-harness tui` menjalankan shell Textual read-only di `src/delta_harness/tui/`:
@@ -261,59 +439,91 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   dan ditutup di satu thread; UI menerima event lewat queue thread-safe dan
   memompa maksimal 200 event per tick agar tetap responsif saat streaming.
 - **Top Bar**: nama DeltaHarness, badge lane `EXEC`/`PLAN`, sesi, model, epoch,
-  dan status 9Router (`ok`/`retry`/`error`/`tidak diketahui`) dari state nyata.
+  dan status gateway/provider (`ok`/`retry`/`error`/`tidak diketahui`) dari
+  state nyata.
 - **TIMELINE (Delta Rail)**: per turn dan epoch menampilkan tool call/result,
   zoom (`read_zoom`), `[REF:]`, `[SEC_XX]`, receipt, patch (`patch_symbol`,
   `write_file`, `replace_text`), JIT rules (aktif/tersedia, tanpa duplikasi),
   retry/fallback, peringatan budget/cache, Loop Guard, dan pembatalan.
 - **Transcript**: blok user, tool, Token Vault, receipt, diff berwarna, jawaban
   Markdown yang di-escape aman, peringatan, ringkasan tugas (`ReportEvent`),
-  serta error `path_denied`/`confirmation_denied` yang jelas; jawaban akhir
-  tidak terduplikasi setelah ringkasan tugas.
-- **Delta Inspector read-only** bertab `Kapsul`/`Ledger`/`Receipts`/`Usage`
-  (`Ctrl+1..4`, klik tab, `Ctrl+B` toggle): kapsul 3-layer, total/fence token,
-  hash, budget/cache, File Ledger, JIT rules, receipt, Token Vault, ringkasan
-  `/context` dan `/usage`.
+  serta error `path_denied`/`confirmation_denied` yang jelas; rencana
+  (`PLAN-XX`) dirender tepat sekali dari `PlanEvent` (tanpa duplikasi), dan
+  label aksi `Approve/Revisi/Batal` hanya ada pada tombol `PlanCard`.
+- **Delta Inspector read-only & scrollable (Tahap A + 4)**:
+  - Tab utama `Kapsul`/`Ledger`/`Receipts`/`Usage` (`Ctrl+1..4`, klik tab):
+    kapsul 3-layer (baris Pinned dipecah agar tidak terlipat di panel sempit),
+    total/fence token, hash, budget/cache, File Ledger + detail `REF`/rehidrasi
+    (`file_id`, hash, rehydrate count, promote pending), detail receipt
+    (`summary_pointer`, command, exit/tool/lane/epoch, `top_err`, byte saving,
+    preview artifact), JIT rules aktif/tersedia beserta `risk_level`, ringkasan
+    `/context` dan `/usage`.
+  - Tab dalam `Plan`/`Learn`/`Check`/`Agent` (`Ctrl+5..8`, klik baris tab kedua):
+    artefak rencana aktif + riwayat `plan_artifacts` (target, feedback),
+    `agent_learnings` (kategori/status/hits/rule), `AGENTS_CHECKPOINT.md`
+    (metadata + isi dibatasi), dan `agent_tasks`/`/explore` subagent.
+  - Inspector memakai `VerticalScroll`; `PageUp`/`PageDown` (atau scroll mouse)
+    menggeser isi; pindah tab mereset posisi scroll ke atas, dan `Ctrl+R`
+    memuat ulang snapshot.
 - **Layout responsif**: ≥120 kolom menampilkan Rail + Transcript + Inspector
   berdampingan; 80–119 kolom menyembunyikan Rail/Inspector dengan strip ringkas
   dan Inspector overlay penuh saat dibuka; <80 kolom hanya Transcript/Composer
-  dengan Inspector overlay; perpindahan tier mereset overlay. Pada lebar <120
-  kolom, top bar dan status bar menjadi 2/3 baris eksplisit agar semua field
-  (termasuk nilai `tidak diketahui`) tetap terlihat tanpa terpotong; mulai 130
-  kolom Rail melebar (32) agar entri patch muat satu baris.
+  dengan Inspector overlay; perpindahan tier mereset overlay.
 - **Composer multiline** (`CockpitComposer`): `Enter` mengirim,
   `Shift+Enter`/`Ctrl+J`/`Ctrl+Enter` menambah baris baru. Palet `/` dan `Ctrl+P`
-  hanya berisi 14 perintah yang benar-benar ada (`/context`, `/usage`, `/plan`,
-  `/build`, `/planner`, `/executor`, `/swap`, `/revise`, `/cancel`, `/handoff`,
-  `/new`, `/explore`, `/learnings`, `/exit`); `Up`/`Down` memilih, `Tab`/`Enter`
+  berisi 16 perintah nyata (`/context`, `/usage`, `/plan`, `/build`, `/planner`,
+  `/executor`, `/swap`, `/revise`, `/cancel`, `/handoff`, `/new`, `/explore`,
+  `/learnings`, `/model`, `/connect`, `/exit`); `Up`/`Down` memilih, `Tab`/`Enter`
   melengkapi, `Esc` menutup palet.
 - **Status bar**: bar konteks, cache hit, estimasi biaya Rp, turn, status usage,
   plus spinner ASCII dan lama waktu saat sibuk. `Esc` membatalkan turn aktif
   tanpa menutup sesi/klien (`Turn dibatalkan oleh pengguna (Esc).`) dan prompt
   berikutnya tetap bisa dikirim.
 - **Keamanan**: semua teks dinamis di-escape (Textual `Text`, `markup=False`,
-  ASCII-safe), streaming melewati scrub/drain yang mencegah secret terpotong
-  antar-chunk, dan teks prompt konfirmasi di-scrub sebelum masuk modal.
+  glyph aman), streaming melewati scrub/drain yang mencegah secret terpotong
+  antar-chunk, teks prompt konfirmasi di-scrub sebelum masuk modal, dan input
+  API key `/connect` memakai `Input(password=True)` tanpa echo/log.
 - **Modal konfirmasi (Tahap B)**: shell memakai modal perintah penuh yang bisa
-  di-scroll, cwd, timeout, dan penanda "tanpa sandbox OS" (tanpa daftar path
-  tersentuh); penulisan path terproteksi memakai modal serupa. Fokus awal
-  selalu di **Tolak**; `Esc`, `/exit`, `Ctrl+C`, atau error UI = tolak; izin
-  hanya berlaku untuk satu panggilan tool. `confirm_fn` menunggu jawaban UI dari
-  worker thread tanpa deadlock dan selalu selesai sebagai tolak saat keluar.
+  di-scroll, cwd, timeout, dan penanda "tanpa sandbox OS"; penulisan path
+  terproteksi memakai modal serupa. Fokus awal selalu di **Tolak**; `Esc`,
+  `/exit`, `Ctrl+C`, atau error UI = tolak; izin hanya berlaku untuk satu
+  panggilan tool.
 - **Kartu rencana (Tahap B)**: `PLAN-XX` menampilkan status/approval dan tombol
   Approve (`/build`), Revisi (`/revise`, mengisi composer), serta Batal
   (`/cancel`); tombol otomatis nonaktif saat status rencana berubah.
-- **Belum ada**: detail receipt interaktif, dan fitur di luar FR-32/v0.4.
+- **Polish (Tahap 5)**:
+  - **Tema gelap/terang**: `Ctrl+T` mengganti palet Rich + kelas `theme-light`
+    pada widget, me-replay transcript dengan palet baru; preferensi `tui.theme`
+    di config aktif dipakai saat TUI start.
+  - **Keymap & bantuan**: katalog pintasan di `tui/keymap.py`, overlay bantuan
+    `F1` (termasuk `Ctrl+P`, `Ctrl+B`, `Ctrl+1..8`, `PageUp/PageDown`, `Ctrl+F`,
+    `F3`/`Shift+F3`, `Ctrl+M`, `Ctrl+S`, `Ctrl+T`, `Ctrl+,`).
+  - **Pencarian transcript**: `Ctrl+F` membuka modal pencarian live
+    (case-insensitive) atas state transcript yang sudah discrub; `Enter`
+    melompat ke baris hasil di `RichLog`, footer menampilkan `cari "..." i/n`,
+    `F3`/`Shift+F3` berpindah hasil.
+  - **Preferensi**: `Ctrl+,` membuka modal preferensi yang menampilkan sumber
+    config aktif (proyek/global/explicit/package) dan menyimpan `tui.theme` ke
+    **satu** file config aktif tanpa merge; bila sumber aktif adalah package
+    default, dibuat config global lengkap di `~/.delta_harness/config.json`.
+  - **Pemilih sesi & model**: `Ctrl+S` menampilkan sesi ledger dan berpindah
+    sesi (worker lama ditutup, sesi baru di-resume/di-mount); `Ctrl+M`
+    menampilkan binding model dari config dan mengganti model lane aktif lewat
+    `/model`.
+- **Belum ada**: fitur di luar Tahap A–C/FR-32 (mis. FR-21/22/23/25).
+  Pengujian TUI memakai Pilot/headless dengan mock transport.
 
 ## Belum diimplementasikan / batasan
 
 - **FR-25 — License Gate & BYOK Isolation**: berstatus **Ditunda** di PRD dan
   memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
-- Fitur `v0.5` (`/mode`, Workflow Runner) dan `v0.6` (multi-agent blackboard,
-  file mutex lock) belum ada; **Delta Cockpit TUI** sudah mencakup Tahap A + B
-  (lihat bagian di atas).
+- Fitur `v0.5` bagian lain (`/mode`, Workflow Runner) dan `v0.6` (multi-agent
+  blackboard, file mutex lock) belum ada; yang sudah dikerjakan di `v0.5` adalah
+  konfigurasi/provider (`A`) serta **Delta Cockpit TUI Tahap A + B + C**.
 - Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
   versi dependency belum diotomatiskan.
+- Provider/preset multi-provider diuji dengan mock transport; pengujian live
+  memakai API key asli tiap provider belum dilakukan.
 - Gate benchmark live `v0.1`–`v0.4` belum tercatat lolos; benchmark mock selalu
   `gate_valid=false`.
 
@@ -436,9 +646,15 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
   `y`/`yes` (termasuk EOF / non-interaktif) dianggap ditolak.
 - Environment subprocess dibersihkan: `NINE_ROUTER_API_KEY` dan variabel sensitif
   lain tidak diwariskan; `PYTHONUTF8=1` dipaksa.
-- `harness.config.json` dan `.delta_harness/**` tidak pernah bisa ditulis tool.
-  Path terproteksi (`AGENTS.md`, `SECURITY.md`, `.git/**`, file CI,
-  `package.json`, `pyproject.toml`, dll.) butuh konfirmasi manual.
+- `harness.config.json`/`harness.config.jsonc` dan `.delta_harness/**` tidak
+  pernah bisa ditulis tool. Bacaan tool juga menolak `auth.json` dan config yang
+  berisi API key literal (`auth_store`/`config_contains_key`), termasuk pada
+  backend `rg` maupun fallback Python. Path terproteksi (`AGENTS.md`,
+  `SECURITY.md`, `.git/**`, file CI, `package.json`, `pyproject.toml`, dll.)
+  butuh konfirmasi manual.
+- **Key provider**: `auth.json` global hanya-baca-pengguna (best-effort) dan
+  terikat `base_url`; key yang ter-resolve tidak masuk prompt/SQLite/export/log
+  dan dibersihkan dari environment subprocess shell.
 - **Local Token Vault**: secret diganti placeholder `[SEC_XX]` sebelum keluar ke
   model, konsol streaming, atau SQLite. Deteksi mencakup prefix umum, credential
   URL, keyword assignment (nilai ber-kutip/bertanda baca, prefix env/underscore,
@@ -468,7 +684,10 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 
 | Path | Isi |
 | --- | --- |
-| `src/delta_harness/router.py` | Adapter 9Router: streaming/SSE, retry/fallback, normalisasi usage, redaksi error, telemetri FR-05 |
+| `src/delta_harness/config.py` | Resolusi config JSONC satu sumber (proyek → global → package), validasi, preferensi TUI |
+| `src/delta_harness/providers.py` | Preset & resolver multi-provider, binding, `{env:}`/`{auth:}` ref, validasi |
+| `src/delta_harness/auth.py` | Auth store privat `auth.json`, binding `base_url`, persetujuan host, peringatan key literal |
+| `src/delta_harness/router.py` | Adapter 9Router + provider OpenAI-compatible/Anthropic native: streaming/SSE, retry/fallback, normalisasi usage, redaksi error, telemetri FR-05 |
 | `src/delta_harness/usage.py` | Laporan usage 1/7/14/30 hari, estimasi biaya & kurs, teks/CSV (FR-14) |
 | `src/delta_harness/awareness.py` | `/context`, PreSendEstimator, CacheBreakAlarm, budget warning, TaskTokenSummary (FR-16..20) |
 | `src/delta_harness/ledger/` | Skema + helper SQLite (`ledger.db`, `global_usage.db`), kapsul 3-layer, epoch flush, File Ledger |
@@ -476,7 +695,7 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 | `src/delta_harness/tools/` | `path_guard`, `receipts`, `files`, `shell`, `schemas`, `ast_zoom`, `read_zoom`, `patch_symbol`, `ripgrep` |
 | `src/delta_harness/guard.py` | FR-11: budget, loop guard, pagar konteks, normalisasi error |
 | `src/delta_harness/cli.py` | CLI/TUI single-lane, resume sesi, Meter Token, `/usage`, `/context`, export |
-| `src/delta_harness/tui/` | Delta Cockpit Textual opsional: events, adapter, reducer, palette, render, app (Tahap A) |
+| `src/delta_harness/tui/` | Delta Cockpit Textual opsional: events, adapter, reducer, palette, render, keymap, search, app (Tahap A + B + C) |
 | `benchmarks/bench_ab.py` | Benchmark A/B/C (mock & live) |
 | `benchmarks/bench_compare.py` | Benchmark 3-harness × 3 skenario (mock & live, Gate v0.1) |
 | `benchmarks/compare_*.py` | Fixture + pytest asli, adapter/provisioning OpenCode 2.6.4/DCP 3.2.2, agregasi & Gate |

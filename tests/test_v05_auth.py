@@ -298,3 +298,64 @@ def test_openai_compatible_provider_uses_env_key_ref(
     )
     assert result.content == "hi"
     assert seen[0].get("x-api-key") == "anthropic-env-key-123456"
+
+
+def test_pilot_connect_modal_masked_saves_private_auth_without_leaking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from textual.widgets import Button, Input, RichLog
+
+    from delta_harness.tui.app import CockpitApp, ConnectModal
+
+    monkeypatch.setenv("DELTA_HARNESS_HOME", str(tmp_path / "home"))
+    config = tmp_path / "harness.config.json"
+    config.write_text(json.dumps(_provider_config()), encoding="utf-8")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    secret = "tui-connect-secret-abcdef1234567890"
+    app = CockpitApp(
+        config_path=config,
+        workspace=ws,
+        client=_FakeClient(),
+        session_id="S-tui-connect-pilot",
+        ledger_path=tmp_path / "ledger.db",
+        usage_db_path=tmp_path / "usage.db",
+    )
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        async with app.run_test(size=(130, 30)) as pilot:
+            deadline = loop.time() + 8.0
+            while app.state.session_id != "S-tui-connect-pilot":
+                if loop.time() >= deadline:
+                    raise AssertionError("timed out waiting for cockpit session")
+                await pilot.pause(0.05)
+            composer = app.query_one("#composer")
+            composer.value = "/connect anthropic claude-tui"
+            await pilot.press("enter")
+            await pilot.pause(0.15)
+            assert isinstance(app.screen, ConnectModal)
+            key_input = app.screen.query_one("#connect-key", Input)
+            assert key_input.password is True
+            key_input.value = secret
+            await pilot.click(app.screen.query_one("#connect-save", Button))
+            deadline = loop.time() + 8.0
+            while not auth_store_path().is_file():
+                if loop.time() >= deadline:
+                    raise AssertionError("auth.json was not saved")
+                await pilot.pause(0.05)
+            await pilot.pause(0.2)
+            entry = load_auth_store()["auth"]["claude-tui"]
+            assert entry["key"] == secret
+            assert entry["base_url"] == "https://api.anthropic.com"
+            assert auth_file_mode_is_private(auth_store_path())
+            transcript = app.query_one("#transcript-pane", RichLog)
+            rendered = "\n".join(strip.text for strip in transcript.lines)
+            assert secret not in rendered
+            assert secret not in str(app.query_one("#top-bar").render())
+            assert secret not in str(app.query_one("#inspector-pane").render())
+            assert all(secret not in entry.text for entry in app.state.transcript)
+            composer.value = "/exit"
+            await pilot.press("enter")
+
+    asyncio.run(run())
