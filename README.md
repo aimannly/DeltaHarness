@@ -249,7 +249,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**848 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
+**861 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -305,12 +305,40 @@ uv run delta-harness --help
     model lane aktif/lintas-role; perubahan disimpan ke config aktif (JSONC
     komentar dipertahankan) dan lane yang berubah di-flush `model_swap`.
     `/planner <model>` dan `/executor <model>` juga menyimpan perubahan role.
-    `/connect [provider] [auth-name]` menjalankan alur provider → key tersamar →
-    pilih model (daftar fetch/manual) → terapkan ke Planner+Executor; config
-    global `~/.delta_harness/config.jsonc` dibuat bila proyek belum punya config,
-    dan config legacy `gateway` ditawarkan migrasi dengan backup `.bak`.
+    `/connect [provider] [auth-name]` menjalankan alur provider → base_url
+    (terisi, bisa diedit) → key tersamar → pilih model (daftar fetch/manual) →
+    terapkan ke Planner+Executor; config global `~/.delta_harness/config.jsonc`
+    dibuat bila proyek belum punya config, dan config legacy `gateway`
+    ditawarkan migrasi dengan backup `.bak`.
     `/connect` ditolak di mode non-interaktif. CLI `model <seleksi>` juga
     menyimpan dengan flag role/all; `model` tanpa seleksi tetap menampilkan daftar.
+- **Alur `/connect` yang sama di CLI, REPL, dan TUI** (`connect`/`/connect`):
+  1. **Provider** — `/connect` tanpa argumen menampilkan daftar provider
+     (yang sudah ada di config + semua preset + `custom`) dan **tidak pernah
+     otomatis memilih provider aktif**; input kosong/EOF membatalkan.
+  2. **base_url** — selalu ditampilkan terisi (dari config/preset) dan bisa
+     diedit; URL baru harus dikonfirmasi sebelum langkah API key. Provider
+     `custom` lebih dulu meminta **nama** dan **tipe**
+     (`openai-compatible`/`anthropic`), lalu menyimpan entri atas nama tersebut
+     tanpa penanda preset generik.
+  3. **API key** — tersamar. Mengubah URL saja (key lama terikat ke URL lama)
+     tidak memakai ulang key lama dan meminta key baru; mengganti key saja
+     mempertahankan URL. Urutan ini memastikan tidak ada request (fetch model)
+     atau penyimpanan key sebelum URL dikonfirmasi.
+  4. **Model** — daftar hasil fetch maupun id manual, lalu diterapkan ke
+     Planner+Executor.
+  Keamanan URL: `http://` non-lokal (`localhost`/`127.0.0.1`/`::1` tetap
+  diizinkan) ditolak; URL yang berbeda dari URL resmi preset (mis. URL
+  penyerang di config proyek) selalu memunculkan **PERINGATAN** berisi host
+  tujuan vs URL resmi dan butuh konfirmasi eksplisit sebelum key/request.
+- **Model belum diisi** (default paket/`init`): sesi TUI/REPL tetap terbuka tanpa
+  traceback, menampilkan arahan ke `/connect`; mengirim prompt sebelum
+  terhubung mengembalikan pesan arahan yang sama (tanpa HTTP) sampai `/connect`
+  selesai, lalu prompt bekerja normal.
+- **Top bar TUI** menampilkan `provider:host` yang sebenarnya dari binding aktif
+  (mis. `openrouter:proxy.example.test`, `9router:localhost:20128`), bukan
+  label `9router:` tetap; provider/host yang belum terhubung tampil
+  `belum terhubung`.
 - Output streaming selalu discrub vault; token yang berpotensi menjadi bagian
   secret ditahan sampai aman, sehingga secret yang terpecah antar-chunk tidak
   bocor ke konsol.
@@ -469,8 +497,8 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   dan ditutup di satu thread; UI menerima event lewat queue thread-safe dan
   memompa maksimal 200 event per tick agar tetap responsif saat streaming.
 - **Top Bar**: nama DeltaHarness, badge lane `EXEC`/`PLAN`, sesi, model, epoch,
-  dan status gateway/provider (`ok`/`retry`/`error`/`tidak diketahui`) dari
-  state nyata.
+  dan status gateway/provider nyata (`provider:host`,
+  `ok`/`retry`/`error`) dari state sesi, tanpa label `9router:` tetap.
 - **TIMELINE (Delta Rail)**: per turn dan epoch menampilkan tool call/result,
   zoom (`read_zoom`), `[REF:]`, `[SEC_XX]`, receipt, patch (`patch_symbol`,
   `write_file`, `replace_text`), JIT rules (aktif/tersedia, tanpa duplikasi),

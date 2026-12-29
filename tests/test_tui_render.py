@@ -96,33 +96,42 @@ def test_render_top_bar_badges_connection_and_unknown_labels() -> None:
     assert "sesi tidak diketahui" in text
     assert "model tidak diketahui" in text
     assert "epoch tidak diketahui" in text
-    assert "9router: tidak diketahui" in text
+    assert "belum terhubung" in text
+    assert "9router:" not in text
     _assert_supported_glyphs(text)
 
     state.session_id = "S-42"
     state.model_id = "muse-ember"
     state.epoch_number = 3
+    state.provider = "openrouter"
+    state.gateway_endpoint = "openrouter.ai"
     state.connection = "ok"
     text = str(render.render_top_bar(state))
     assert "S-42" in text
     assert "muse-ember" in text
     assert "epoch 3" in text
-    assert "9router: ok" in text
+    assert "openrouter:openrouter.ai" in text
+    assert "9router:" not in text
 
-    state.gateway_endpoint = "20128"
+    state.gateway_endpoint = ""
     text = str(render.render_top_bar(state))
-    assert "9router:20128" in text
+    assert "openrouter: ok" in text
 
     state.lane = "planner"
+    state.gateway_endpoint = "openrouter.ai"
     text = str(render.render_top_bar(state))
     assert "PLAN" in text
     state.gateway_endpoint = ""
     state.connection = "retry"
-    assert "9router: retry" in str(render.render_top_bar(state))
+    assert "openrouter: retry" in str(render.render_top_bar(state))
     state.connection = "error"
-    assert "9router: error" in str(render.render_top_bar(state))
+    assert "openrouter: error" in str(render.render_top_bar(state))
     state.connection = "unknown"
-    assert "9router: tidak diketahui" in str(render.render_top_bar(state))
+    assert "openrouter" in str(render.render_top_bar(state))
+    state.provider = ""
+    state.gateway_endpoint = ""
+    state.connection = "unknown"
+    assert "belum terhubung" in str(render.render_top_bar(state))
 
 
 def test_render_status_bar_shows_context_cache_cost_turn_usage_and_busy_clock() -> None:
@@ -227,7 +236,7 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
             "EXEC",
             "model",
             "epoch",
-            "9router: tidak diketahui",
+            "belum terhubung",
         ):
             assert token in top
         if width == 70:
@@ -238,6 +247,7 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
     state.session_id = "S-demo-cockpit"
     state.model_id = "kenari/muse-ember-1-1"
     state.epoch_number = 1
+    state.provider = "9router"
     state.connection = "ok"
     top = str(render.render_top_bar(state, width=70))
     lines = top.splitlines()

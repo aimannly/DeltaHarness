@@ -508,6 +508,7 @@ def resolve_model_binding(
     model_override: str | None = None,
     use_fallback: bool = False,
     provider_override: str | None = None,
+    allow_unconfigured: bool = False,
 ) -> ModelBinding:
     """Map a logical role to a concrete provider/model and limits (FR-01)."""
     models = config.get("models", {})
@@ -599,7 +600,22 @@ def resolve_model_binding(
 
     base_role = "executor" if normalized == "subagent" else normalized
     role_cfg = models.get(base_role)
-    if not isinstance(role_cfg, Mapping) or not role_cfg.get("id"):
+    if not isinstance(role_cfg, Mapping):
+        raise ValueError(f"models.{base_role}.id is missing in config")
+    if not str(role_cfg.get("id") or "").strip() and not model_override:
+        if allow_unconfigured:
+            return ModelBinding(
+                role=base_role,
+                agent_tier="subagent" if normalized == "subagent" else base_role,
+                model_id="",
+                provider="",
+                context_limit=int(role_cfg.get("context_limit", 120_000)),
+                output_limit=int(role_cfg.get("output_limit", 16_000)),
+                reasoning_effort=role_cfg.get("reasoning_effort"),
+                currency=role_cfg.get("currency"),
+                provider_key="",
+                base_url="",
+            )
         raise ValueError(f"models.{base_role}.id is missing in config")
     tier = "subagent" if normalized == "subagent" else normalized
     override_cfg: Mapping[str, Any] | None = None
@@ -628,22 +644,12 @@ def resolve_model_binding(
             provider_key=provider_key,
             legacy_telemetry=not has_providers,
         )
-    if override_cfg is not None:
-        chosen_model = str(override_cfg.get("id") or model_override)
-        return _role_cfg_binding(
-            config,
-            base_role,
-            override_cfg,
-            tier=tier,
-            model_id=chosen_model,
-            legacy_telemetry=not has_providers,
-        )
     if provider_override:
         override_cfg_map = dict(role_cfg)
         override_cfg_map["provider"] = provider_override
-        chosen = str(model_override or role_cfg.get("id") or "")
-        if has_providers:
-            _, chosen = _parse_model_ref(config, chosen, provider_override)
+        chosen = str(model_override or role_cfg.get("id") or "").strip()
+        if not chosen:
+            raise ValueError(f"models.{base_role}.id is missing in config")
         return _make_binding(
             config,
             role=base_role,
@@ -656,6 +662,16 @@ def resolve_model_binding(
                 if isinstance(role_cfg.get("fallback"), str)
                 else None
             ),
+            legacy_telemetry=not has_providers,
+        )
+    if override_cfg is not None:
+        chosen_model = str(override_cfg.get("id") or model_override)
+        return _role_cfg_binding(
+            config,
+            base_role,
+            override_cfg,
+            tier=tier,
+            model_id=chosen_model,
             legacy_telemetry=not has_providers,
         )
     return _role_cfg_binding(

@@ -24,8 +24,10 @@ from rich.panel import Panel
 from delta_harness import __version__, awareness, onboarding, usage as usage_mod
 from delta_harness.auth import (
     api_key_ref_kind,
+    auth_store_path,
     ensure_host_approval,
     literal_key_warnings,
+    resolve_auth_entry,
     save_auth_credential,
 )
 from delta_harness.compiler import jit_rules, memory as memory_mod, repo_map
@@ -429,6 +431,24 @@ def _prompt_yes_no(prompt: str, *, default: bool = True) -> bool:
     if not raw:
         return default
     return raw in {"y", "ya", "yes"}
+
+
+def _lanes_unconfigured(session: Any) -> bool:
+    """True when neither planner nor executor has a model id configured."""
+    getter = getattr(session, "model_unconfigured", None)
+    if callable(getter):
+        try:
+            return bool(getter())
+        except Exception:
+            pass
+    try:
+        state = getattr(session, "_lane_states", None)
+        if isinstance(state, dict) and state:
+            return all(not str(item.model_id or "").strip() for item in state.values())
+    except Exception:
+        pass
+    binding = getattr(session, "binding", None)
+    return not str(getattr(binding, "model_id", "") or "").strip()
 
 
 def _provider_protocol(config: Mapping[str, Any], provider: str) -> str:
@@ -904,10 +924,10 @@ class HarnessSession:
                 self._planner_visible_names
             )
             self._base_planner_binding = resolve_model_binding(
-                self.config, "planner"
+                self.config, "planner", allow_unconfigured=True
             )
             self._base_executor_binding = resolve_model_binding(
-                self.config, "executor"
+                self.config, "executor", allow_unconfigured=True
             )
             self._lane_states: dict[str, LaneState] = {}
             self._lane_states["planner"] = self._initial_lane_state(
@@ -1111,6 +1131,14 @@ class HarnessSession:
             self._emit_session_info_event()
             if self._active_plan is not None:
                 self._emit_plan_event(self._active_plan)
+            if self.model_unconfigured():
+                self._emit_warning_event(
+                    "Model belum diisi. Jalankan /connect (atau "
+                    "`delta-harness connect`) untuk memilih provider, "
+                    "API key, dan model.",
+                    source="session",
+                    level="warning",
+                )
         except BaseException:
             try:
                 self.conn.close()
@@ -1155,6 +1183,26 @@ class HarnessSession:
             )
         except Exception:
             pass
+
+    def model_unconfigured(self) -> bool:
+        """True when neither planner nor executor has a model id configured."""
+        return all(
+            not str(state.model_id or "").strip()
+            for state in getattr(self, "_lane_states", {}).values()
+        )
+
+    def _unconfigured_model_message(self) -> str | None:
+        if not str(getattr(self.binding, "model_id", "") or "").strip():
+            provider = str(
+                getattr(self.binding, "provider_key", "") or ""
+            ).strip()
+            target = f" untuk provider {provider}" if provider else ""
+            return (
+                f"Model{target} belum diisi. Jalankan /connect (atau "
+                "`delta-harness connect`) untuk memilih provider, base_url, "
+                "API key, dan model."
+            )
+        return None
 
     def _emit_warning_event(
         self, text: str, *, source: str = "guard", level: str = "warning"
@@ -1257,11 +1305,19 @@ class HarnessSession:
         provider_keys: set[str] = set()
         for role in ("planner", "executor", "worker_free", "subagent", "fallback"):
             try:
-                binding = resolve_model_binding(self.config, role)
-                provider_keys.add(binding.provider_key or "9router")
+                binding = resolve_model_binding(
+                    self.config, role, allow_unconfigured=True
+                )
             except Exception:
                 continue
-        provider_keys.add(self.binding.provider_key or "9router")
+            key = str(getattr(binding, "provider_key", "") or "").strip()
+            if key:
+                provider_keys.add(key)
+        active_provider = str(
+            getattr(self.binding, "provider_key", "") or ""
+        ).strip()
+        if active_provider:
+            provider_keys.add(active_provider)
         for name in sorted(provider_keys):
             try:
                 spec = resolve_provider(self.config, name)
@@ -1320,8 +1376,12 @@ class HarnessSession:
             self.config = new_data
             self.config_path = target
             try:
-                self._base_planner_binding = resolve_model_binding(new_data, "planner")
-                self._base_executor_binding = resolve_model_binding(new_data, "executor")
+                self._base_planner_binding = resolve_model_binding(
+                    new_data, "planner", allow_unconfigured=True
+                )
+                self._base_executor_binding = resolve_model_binding(
+                    new_data, "executor", allow_unconfigured=True
+                )
             except Exception:
                 pass
             self._api_key_providers_checked = False
@@ -1409,7 +1469,9 @@ class HarnessSession:
             pass
         for lane in ("planner", "executor"):
             try:
-                binding = resolve_model_binding(self.config, lane)
+                binding = resolve_model_binding(
+                    self.config, lane, allow_unconfigured=True
+                )
             except Exception:
                 continue
             if not str(binding.model_id or "").strip():
@@ -1423,10 +1485,15 @@ class HarnessSession:
             except Exception:
                 pass
         try:
-            self._base_planner_binding = resolve_model_binding(self.config, "planner")
-            self._base_executor_binding = resolve_model_binding(self.config, "executor")
+            self._base_planner_binding = resolve_model_binding(
+                self.config, "planner", allow_unconfigured=True
+            )
+            self._base_executor_binding = resolve_model_binding(
+                self.config, "executor", allow_unconfigured=True
+            )
         except Exception:
             pass
+        self._emit_session_info_event()
 
     def apply_connect(
         self,
@@ -1435,18 +1502,29 @@ class HarnessSession:
         *,
         model_id: str | None = None,
         base_url: str | None = None,
+        protocol: str | None = None,
         migration_decision: bool | None = True,
     ) -> str:
         """Apply provider/auth/model config to the active config and session."""
         target = str(provider_name or "").strip()
         if not target:
-            target = str(self.binding.provider_key or "9router")
+            target = str(self.binding.provider_key or "").strip()
+        if not target:
+            return "Connect gagal: provider wajib diisi."
         try:
-            resolved_base = onboarding.resolve_base_url_for_provider(
-                self.config, target, base_url=base_url
-            )
+            if base_url is not None and str(base_url).strip():
+                resolved_base = onboarding.validate_connect_base_url(
+                    str(base_url), "base_url"
+                )
+            else:
+                resolved_base = onboarding.resolve_base_url_for_provider(
+                    self.config, target
+                )
         except Exception as exc:
             return f"Connect gagal: {exc}"
+        resolved_protocol = str(protocol or "").strip() or (
+            onboarding.provider_protocol_for(self.config, target)
+        )
         name = onboarding.resolve_auth_name(self.config, target, auth_name)
         config_path = self.config_path
         if config_path is None:
@@ -1460,6 +1538,7 @@ class HarnessSession:
                 auth_name=name,
                 base_url=resolved_base,
                 model_id=model_id,
+                protocol=resolved_protocol,
                 migration_decision=migration_decision,
             )
         except Exception as exc:
@@ -1467,7 +1546,7 @@ class HarnessSession:
         self._apply_connected_config(result)
         model_text = f" dengan model {result.model_id}" if result.model_id else ""
         return (
-            f"Provider {target} terhubung (auth {name!r}){model_text} dan "
+            f"Provider {target} terhubung; kredensial {name!r}{model_text} dan "
             f"diterapkan ke Planner+Executor. Config: {result.config_path}."
         )
 
@@ -1485,19 +1564,73 @@ class HarnessSession:
         input_fn: Callable[[str], str] | None = None,
         output_fn: Callable[[str], None] | None = None,
     ) -> str:
+        out = output_fn or (
+            lambda text: self.console.print(
+                text, markup=False, highlight=False, soft_wrap=True
+            )
+        )
+        if not apply_config:
+            # TUI credential step: URL was already confirmed by the modal.
+            target = str(provider_name or "").strip()
+            if not target:
+                target = str(self.binding.provider_key or "").strip()
+            if not target:
+                return "Connect gagal: provider wajib diisi."
+            try:
+                if base_url is not None and str(base_url).strip():
+                    resolved_base = onboarding.validate_connect_base_url(
+                        str(base_url), "base_url"
+                    )
+                else:
+                    resolved_base = onboarding.resolve_base_url_for_provider(
+                        self.config, target
+                    )
+            except Exception as exc:
+                return f"Connect gagal: {exc}"
+            name = onboarding.resolve_auth_name(self.config, target, auth_name)
+            raw_secret = api_key
+            if raw_secret is None:
+                import getpass
+
+                try:
+                    raw_secret = getpass.getpass(
+                        f"API key untuk {target} (tersamar)> "
+                    )
+                except (EOFError, OSError, KeyboardInterrupt):
+                    raw_secret = ""
+            secret = str(raw_secret or "").strip()
+            if not secret:
+                if onboarding.existing_key_usable(
+                    self.config, target, name, resolved_base
+                ):
+                    return (
+                        f"Kredensial {name!r} dipertahankan (terikat ke base_url "
+                        f"{resolved_base})."
+                    )
+                return (
+                    f"Connect dibatalkan: API key untuk provider {target} kosong. "
+                    f"Jalankan /connect {target} atau delta-harness connect {target}."
+                )
+            try:
+                path = save_auth_credential(name, secret, str(resolved_base))
+            except Exception as exc:
+                return f"Connect gagal: {exc}"
+            try:
+                self.vault.register_secret(secret)
+            except Exception:
+                pass
+            return (
+                f"Kredensial {name!r} disimpan ke {path} (izin pengguna saja), "
+                f"terikat ke base_url {resolved_base}."
+            )
         try:
-            target = onboarding.select_provider_name(
+            plan = onboarding.prompt_connect_plan(
                 self.config,
                 provider_name,
+                auth_name=auth_name,
+                base_url=base_url,
                 input_fn=input_fn,
-                output_fn=output_fn,
-                default_provider=self.binding.provider_key or None,
-            )
-        except Exception as exc:
-            return f"Connect gagal: {exc}"
-        try:
-            resolved_base = onboarding.resolve_base_url_for_provider(
-                self.config, target, base_url=base_url
+                output_fn=out,
             )
         except Exception as exc:
             return f"Connect gagal: {exc}"
@@ -1506,80 +1639,54 @@ class HarnessSession:
             and migration_decision is None
             and onboarding.is_legacy_gateway_config(self.config)
         ):
-            decision = bool(
-                onboarding._safe_input(
-                    "Config legacy 'gateway' ditemukan. Migrasikan ke "
-                    "providers.9router dengan backup <config>.bak? [Y/n]: ",
-                    input_fn,
-                )
-                .strip()
-                .lower()
-                not in {"n", "no", "tidak"}
+            decision_raw = onboarding._safe_input(
+                "Config legacy 'gateway' ditemukan. Migrasikan ke "
+                "providers.9router dengan backup <config>.bak? [Y/n]: ",
+                input_fn,
             )
-            if not decision:
+            if decision_raw.strip().lower() in {"n", "no", "tidak"}:
                 return "Migrasi config legacy dibatalkan; config tidak diubah."
             migration_decision = True
-        if api_key is None:
-            import getpass
-
+        target = plan.provider
+        resolved_base = plan.base_url
+        name = plan.auth_name
+        secret = plan.api_key
+        if secret is None:
             try:
-                api_key = getpass.getpass(
-                    f"API key untuk {target} (tersamar)> "
-                )
-            except (EOFError, OSError, KeyboardInterrupt):
-                api_key = ""
-        secret = str(api_key or "").strip()
-        if not secret:
-            return (
-                f"Connect dibatalkan: API key untuk provider {target} kosong. "
-                f"Jalankan /connect {target} atau delta-harness connect {target}."
-            )
-        name = onboarding.resolve_auth_name(self.config, target, auth_name)
-        try:
-            path = save_auth_credential(name, secret, str(resolved_base))
-        except Exception as exc:
-            return f"Connect gagal: {exc}"
-        try:
-            self.vault.register_secret(secret)
-        except Exception:
-            pass
-        if not apply_config:
-            return (
-                f"Auth {name!r} disimpan ke {path} (izin pengguna saja), "
-                f"terikat ke base_url {resolved_base}."
-            )
+                secret = resolve_auth_entry(name, resolved_base)
+            except Exception as exc:
+                return f"Connect gagal: {exc}"
+            path = auth_store_path()
+            auth_verb = "dipertahankan"
+        else:
+            try:
+                path = save_auth_credential(name, secret, str(resolved_base))
+            except Exception as exc:
+                return f"Connect gagal: {exc}"
+            try:
+                self.vault.register_secret(secret)
+            except Exception:
+                pass
+            auth_verb = "disimpan"
         chosen = str(model_id or "").strip() or None
         if choose_model and not chosen:
-            out = output_fn or (
-                lambda text: self.console.print(
-                    text, markup=False, highlight=False, soft_wrap=True
-                )
-            )
             models = onboarding.fetch_provider_models(
                 target,
                 resolved_base,
                 secret,
-                protocol=_provider_protocol(self.config, target),
+                protocol=plan.protocol,
             )
-            existing_model = ""
-            models_cfg = self.config.get("models", {}) if isinstance(self.config, Mapping) else {}
-            if isinstance(models_cfg, Mapping):
-                for role_name in ("executor", "planner"):
-                    role_cfg = models_cfg.get(role_name)
-                    if isinstance(role_cfg, Mapping) and role_cfg.get("id"):
-                        existing_model = str(role_cfg["id"])
-                        break
             chosen = onboarding.choose_model_via_prompt(
                 target,
                 models,
                 input_fn=input_fn,
                 output_fn=out,
-                existing_model=existing_model or None,
+                existing_model=plan.existing_model or None,
             )
         config_path = self.config_path
         if config_path is None:
             return (
-                f"Auth {name!r} disimpan ke {path} (izin pengguna saja), "
+                f"Kredensial {name!r} {auth_verb} ke {path} (izin pengguna saja), "
                 f"terikat ke base_url {resolved_base}. Config tidak disimpan."
             )
         try:
@@ -1591,6 +1698,7 @@ class HarnessSession:
                 auth_name=name,
                 base_url=resolved_base,
                 model_id=chosen,
+                protocol=plan.protocol,
                 migration_decision=migration_decision,
             )
         except Exception as exc:
@@ -1598,7 +1706,7 @@ class HarnessSession:
         self._apply_connected_config(result)
         model_text = f" dengan model {result.model_id}" if result.model_id else ""
         return (
-            f"Auth {name!r} disimpan ke {path} (izin pengguna saja), "
+            f"Kredensial {name!r} {auth_verb} ke {path} (izin pengguna saja), "
             f"terikat ke base_url {resolved_base}. Provider {target} "
             f"diterapkan ke Planner+Executor{model_text}. "
             f"Config: {result.config_path}."
@@ -1615,10 +1723,15 @@ class HarnessSession:
         model_override: str | None = None,
     ) -> LaneState:
         if lane == "planner":
-            binding = resolve_model_binding(self.config, "planner")
+            binding = resolve_model_binding(
+                self.config, "planner", allow_unconfigured=True
+            )
             if default_role == "planner" and model_override:
                 binding = resolve_model_binding(
-                    self.config, "planner", model_override=model_override
+                    self.config,
+                    "planner",
+                    model_override=model_override,
+                    allow_unconfigured=True,
                 )
             return LaneState(
                 lane="planner",
@@ -1634,10 +1747,15 @@ class HarnessSession:
                     self._planner_toolset_digest,
                 ),
             )
-        binding = resolve_model_binding(self.config, "executor")
+        binding = resolve_model_binding(
+            self.config, "executor", allow_unconfigured=True
+        )
         if default_role == "executor" and model_override:
             binding = resolve_model_binding(
-                self.config, "executor", model_override=model_override
+                self.config,
+                "executor",
+                model_override=model_override,
+                allow_unconfigured=True,
             )
         return LaneState(
             lane="executor",
@@ -1683,6 +1801,7 @@ class HarnessSession:
                     lane_name,
                     model_override=model,
                     provider_override=provider_override,
+                    allow_unconfigured=True,
                 )
                 state.binding = binding
                 state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
@@ -1696,7 +1815,10 @@ class HarnessSession:
             # apply --model to the initial lane only.
             if lane_name == default_role and override:
                 state.binding = resolve_model_binding(
-                    self.config, lane_name, model_override=override
+                    self.config,
+                    lane_name,
+                    model_override=override,
+                    allow_unconfigured=True,
                 )
                 state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
                     __version__,
@@ -4120,7 +4242,15 @@ class HarnessSession:
             if handled is not None:
                 return finish(handled)
         if self.lane == "planner":
+            missing = self._unconfigured_model_message()
+            if missing:
+                self.last_turn_failed = True
+                return finish(missing)
             return finish(await self._handle_planner_user_message(stripped))
+        missing = self._unconfigured_model_message()
+        if missing:
+            self.last_turn_failed = True
+            return finish(missing)
         self._create_task(user_message)
         try:
             response = await self._task_loop()
@@ -4526,9 +4656,11 @@ def connect_command(
     ),
 ) -> None:
     """Save API key (masked), choose model, and apply provider config."""
-    import getpass
-
     console = Console()
+
+    def out(text: str) -> None:
+        console.print(text, markup=False, highlight=False, soft_wrap=True)
+
     try:
         resolved = _resolve_config(config)
     except (FileNotFoundError, ValueError) as exc:
@@ -4536,23 +4668,15 @@ def connect_command(
         raise typer.Exit(code=1)
     cfg = resolved.data
     try:
-        target = onboarding.select_provider_name(
+        plan = onboarding.prompt_connect_plan(
             cfg,
             provider,
-            default_provider=None,
-            output_fn=lambda text: console.print(
-                text, markup=False, highlight=False, soft_wrap=True
-            ),
+            auth_name=name,
+            base_url=base_url,
+            output_fn=out,
         )
     except Exception as exc:
         console.print(f"Connect gagal: {exc}", markup=False, highlight=False)
-        raise typer.Exit(code=1)
-    try:
-        resolved_base = onboarding.resolve_base_url_for_provider(
-            cfg, target, base_url=base_url
-        )
-    except Exception as exc:
-        console.print(f"Config error: {exc}", markup=False, highlight=False)
         raise typer.Exit(code=1)
     migration_decision: bool | None = None
     if onboarding.is_legacy_gateway_config(cfg):
@@ -4568,54 +4692,38 @@ def connect_command(
                 highlight=False,
             )
             raise typer.Exit(code=1)
-    auth_name = onboarding.resolve_auth_name(cfg, target, name)
-    try:
-        secret = getpass.getpass(f"API key untuk {target} (tersamar)> ")
-    except (EOFError, OSError, KeyboardInterrupt):
-        console.print(
-            f"Connect dibatalkan untuk provider {target}. "
-            f"Jalankan /connect {target} atau delta-harness connect {target}.",
-            markup=False,
-            highlight=False,
-        )
-        raise typer.Exit(code=1)
-    secret = str(secret or "").strip()
-    if not secret:
-        console.print(
-            f"Connect dibatalkan: API key untuk provider {target} kosong. "
-            f"Jalankan /connect {target} atau delta-harness connect {target}.",
-            markup=False,
-            highlight=False,
-        )
-        raise typer.Exit(code=1)
-    try:
-        path = save_auth_credential(auth_name, secret, str(resolved_base))
-    except Exception as exc:
-        console.print(f"Connect gagal: {exc}", markup=False)
-        raise typer.Exit(code=1)
+    target = plan.provider
+    auth_name = plan.auth_name
+    resolved_base = plan.base_url
+    secret = plan.api_key
+    if secret is None:
+        try:
+            secret = resolve_auth_entry(auth_name, resolved_base)
+        except Exception as exc:
+            console.print(f"Connect gagal: {exc}", markup=False)
+            raise typer.Exit(code=1)
+        path = auth_store_path()
+        auth_verb = "dipertahankan"
+    else:
+        try:
+            path = save_auth_credential(auth_name, secret, str(resolved_base))
+        except Exception as exc:
+            console.print(f"Connect gagal: {exc}", markup=False)
+            raise typer.Exit(code=1)
+        auth_verb = "disimpan"
     chosen = str(model or "").strip() or None
     if not chosen:
         models = onboarding.fetch_provider_models(
             target,
             resolved_base,
             secret,
-            protocol=_provider_protocol(cfg, target),
+            protocol=plan.protocol,
         )
-        existing_model = ""
-        models_cfg = cfg.get("models", {}) if isinstance(cfg, Mapping) else {}
-        if isinstance(models_cfg, Mapping):
-            for role_name in ("executor", "planner"):
-                role_cfg = models_cfg.get(role_name)
-                if isinstance(role_cfg, Mapping) and role_cfg.get("id"):
-                    existing_model = str(role_cfg["id"])
-                    break
         chosen = onboarding.choose_model_via_prompt(
             target,
             models,
-            output_fn=lambda text: console.print(
-                text, markup=False, highlight=False, soft_wrap=True
-            ),
-            existing_model=existing_model or None,
+            output_fn=out,
+            existing_model=plan.existing_model or None,
         )
     try:
         result = onboarding.apply_connect_config(
@@ -4626,6 +4734,7 @@ def connect_command(
             auth_name=auth_name,
             base_url=resolved_base,
             model_id=chosen,
+            protocol=plan.protocol,
             migration_decision=migration_decision,
         )
     except Exception as exc:
@@ -4636,7 +4745,7 @@ def connect_command(
         f" Backup config lama: {result.backup_path}." if result.backup_path else ""
     )
     console.print(
-        f"Auth {auth_name!r} disimpan ke {path} (izin pengguna saja), "
+        f"Kredensial {auth_name!r} {auth_verb} ke {path} (izin pengguna saja), "
         f"terikat ke base_url {resolved_base}. Provider {target} diterapkan."
         f"{model_text} Config: {result.config_path}.{backup_text}",
         markup=False,
@@ -5131,9 +5240,18 @@ def run_session(
         else:
             console.print(
                 f"[bold]DeltaHarness v{__version__}[/bold] | "
-                f"model: {session.active_model_id} | sesi: {session.session_id} | "
-                "/exit untuk keluar"
+                f"model: {session.active_model_id or 'belum diisi'} | "
+                f"sesi: {session.session_id} | /exit untuk keluar"
             )
+            if session.model_unconfigured():
+                console.print(
+                    "Model belum diisi. Jalankan /connect (atau "
+                    "`delta-harness connect`) untuk memilih provider, "
+                    "base_url, API key, dan model.",
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
+                )
             while True:
                 try:
                     user_input = input("You> ")

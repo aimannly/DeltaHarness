@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -34,27 +35,62 @@ from delta_harness.providers import (
 )
 
 __all__ = [
+    "ConnectPlan",
     "ConnectResult",
     "OnboardingError",
+    "ProviderChoice",
     "apply_connect_config",
     "choose_model_via_prompt",
+    "existing_key_usable",
     "fetch_provider_models",
     "is_legacy_gateway_config",
+    "list_provider_choices",
     "migrate_legacy_gateway_text",
+    "normalize_custom_provider",
     "parse_model_command_args",
     "parse_model_selection",
     "persist_model_bindings",
+    "prompt_connect_base_url",
+    "prompt_connect_plan",
+    "prompt_custom_provider",
+    "provider_protocol_for",
     "resolve_auth_name",
     "resolve_base_url_for_provider",
+    "resolve_connect_base_url_prefill",
     "resolve_model_choice",
+    "resolve_official_base_url",
     "select_provider_name",
+    "url_host_display",
+    "url_warning",
+    "validate_connect_base_url",
 ]
 
 _AUTH_REF_RE = re.compile(r"^\{auth:([A-Za-z0-9_.-]+)\}$")
+_CUSTOM_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class OnboardingError(RuntimeError):
     """Raised for invalid onboarding/migration input or cancelled migration."""
+
+
+@dataclass(frozen=True)
+class ProviderChoice:
+    name: str
+    kind: str  # existing | preset | custom
+    protocol: str | None = None
+    base_url: str | None = None
+    preset: str | None = None
+
+
+@dataclass(frozen=True)
+class ConnectPlan:
+    provider: str
+    protocol: str
+    base_url: str
+    auth_name: str
+    api_key: str | None
+    existing_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,17 +103,462 @@ class ConnectResult:
     auth_name: str
     base_url: str
     model_id: str | None
+    protocol: str = "openai-compatible"
 
 
 def _input_reader(input_fn: Callable[[str], str] | None) -> Callable[[str], str]:
     return input_fn or builtins.input
 
 
-def _safe_input(prompt: str, input_fn: Callable[[str], str] | None) -> str:
+def _read_input(
+    prompt: str, input_fn: Callable[[str], str] | None
+) -> str | None:
     try:
         return str(_input_reader(input_fn)(prompt) or "")
     except (EOFError, OSError, KeyboardInterrupt):
+        return None
+
+
+def _safe_input(prompt: str, input_fn: Callable[[str], str] | None) -> str:
+    value = _read_input(prompt, input_fn)
+    return "" if value is None else value
+
+
+def is_local_host(host: str) -> bool:
+    normalized = str(host or "").strip().lower().rstrip(".")
+    return normalized in _LOCAL_HOSTS or normalized.endswith(".localhost")
+
+
+def validate_connect_base_url(value: Any, label: str = "base_url") -> str:
+    """Validate a connect URL and reject non-local plain HTTP."""
+    text = validate_url(value, label)
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if parsed.scheme.lower() == "http" and not is_local_host(host):
+        raise OnboardingError(
+            f"{label} http:// non-lokal ditolak ({host or text!r}); "
+            "gunakan https:// atau host lokal (localhost/127.0.0.1)."
+        )
+    return text
+
+
+def url_host_display(value: Any) -> str:
+    """Return the real host[:port] from a URL for display in the top bar."""
+    text = str(value or "").strip()
+    if not text:
         return ""
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    scheme = (parsed.scheme or "").lower()
+    default_port = (scheme == "http" and port == 80) or (
+        scheme == "https" and port == 443
+    )
+    if port is not None and not default_port:
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{host}:{port}"
+    return host
+
+
+def _normalized_url(value: str) -> str:
+    from delta_harness.auth import normalize_base_url
+
+    try:
+        return normalize_base_url(str(value or ""))
+    except Exception:
+        return str(value or "").strip().lower().rstrip("/")
+
+
+def list_provider_choices(
+    config: Mapping[str, Any] | None,
+) -> list[ProviderChoice]:
+    """List existing providers, all presets, and custom (no implicit default)."""
+    choices: list[ProviderChoice] = []
+    seen: set[str] = set()
+    providers = (
+        config.get("providers") if isinstance(config, Mapping) else None
+    )
+    if isinstance(providers, Mapping):
+        for raw_name, entry in providers.items():
+            if not isinstance(entry, Mapping):
+                continue
+            name = str(raw_name)
+            if name.lower() in seen:
+                continue
+            raw_preset = str(entry.get("preset") or "").strip().lower()
+            preset = (
+                PROVIDER_PRESETS.get(raw_preset)
+                if raw_preset
+                else PROVIDER_PRESETS.get(name.lower())
+            )
+            protocol = str(
+                entry.get("type")
+                or (preset.protocol if preset is not None else "openai-compatible")
+            )
+            base_url = entry.get("base_url") or (
+                preset.base_url if preset is not None else None
+            )
+            choices.append(
+                ProviderChoice(
+                    name=name,
+                    kind="existing",
+                    protocol=protocol,
+                    base_url=str(base_url) if base_url else None,
+                    preset=(
+                        preset.name
+                        if preset is not None and preset.name != "custom"
+                        else None
+                    ),
+                )
+            )
+            seen.add(name.lower())
+    for preset_name, preset in PROVIDER_PRESETS.items():
+        if preset.name == "custom":
+            continue
+        if preset_name.lower() in seen:
+            continue
+        choices.append(
+            ProviderChoice(
+                name=preset.name,
+                kind="preset",
+                protocol=preset.protocol,
+                base_url=preset.base_url,
+                preset=preset.name,
+            )
+        )
+        seen.add(preset_name.lower())
+    if "custom" not in seen:
+        choices.append(
+            ProviderChoice(
+                name="custom",
+                kind="custom",
+                protocol=None,
+                base_url=None,
+                preset=None,
+            )
+        )
+    return choices
+
+
+def provider_protocol_for(
+    config: Mapping[str, Any] | None, provider: str
+) -> str:
+    clean = str(provider or "").strip()
+    preset = PROVIDER_PRESETS.get(clean.lower())
+    if preset is not None and preset.name != "custom":
+        return preset.protocol
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    if isinstance(providers, Mapping):
+        entry = providers.get(clean)
+        if isinstance(entry, Mapping):
+            raw_type = str(entry.get("type") or "").strip()
+            if raw_type in {"openai-compatible", "anthropic"}:
+                return raw_type
+            entry_preset = str(entry.get("preset") or "").strip().lower()
+            if entry_preset in PROVIDER_PRESETS and entry_preset != "custom":
+                return PROVIDER_PRESETS[entry_preset].protocol
+    return "openai-compatible"
+
+
+def normalize_custom_provider(
+    name: str | None, protocol: str | None
+) -> tuple[str, str]:
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        raise OnboardingError("Nama provider custom wajib diisi.")
+    if not _CUSTOM_NAME_RE.fullmatch(clean_name):
+        raise OnboardingError(
+            "Nama provider custom hanya boleh huruf, angka, '.', '_' atau '-'."
+        )
+    raw = str(protocol or "").strip().lower()
+    if raw in {"", "1", "openai", "openai-compatible", "openai_compatible"}:
+        resolved = "openai-compatible"
+    elif raw in {"2", "anthropic"}:
+        resolved = "anthropic"
+    else:
+        raise OnboardingError(
+            "Tipe provider harus 'openai-compatible' atau 'anthropic'."
+        )
+    return clean_name, resolved
+
+
+def prompt_custom_provider(
+    *,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    out = output_fn or print
+    out("Provider custom:")
+    name = _read_input("Nama provider (mis. proxy): ", input_fn)
+    if name is None or not name.strip():
+        raise OnboardingError(
+            "Provider custom dibatalkan: nama provider wajib diisi."
+        )
+    out("Tipe provider:")
+    out("  1. openai-compatible")
+    out("  2. anthropic")
+    type_raw = _read_input(
+        "Tipe provider [1|2] (default 1)> ", input_fn
+    )
+    if type_raw is None:
+        raise OnboardingError("Provider custom dibatalkan: input ditutup.")
+    return normalize_custom_provider(name, type_raw)
+
+
+def resolve_official_base_url(
+    config: Mapping[str, Any] | None,
+    provider: str,
+    *,
+    custom: bool = False,
+) -> str | None:
+    clean = str(provider or "").strip()
+    if custom or clean.lower() == "custom":
+        return None
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    if isinstance(providers, Mapping) and clean in providers:
+        entry = providers.get(clean)
+        if isinstance(entry, Mapping):
+            raw_preset = str(entry.get("preset") or "").strip().lower()
+            if raw_preset == "custom":
+                return None
+            preset = (
+                PROVIDER_PRESETS.get(raw_preset)
+                if raw_preset
+                else PROVIDER_PRESETS.get(clean.lower())
+            )
+            if preset is not None and preset.name != "custom" and preset.base_url:
+                return preset.base_url
+            return None
+    preset = PROVIDER_PRESETS.get(clean.lower())
+    if preset is not None and preset.name != "custom" and preset.base_url:
+        return preset.base_url
+    return None
+
+
+def resolve_connect_base_url_prefill(
+    config: Mapping[str, Any] | None,
+    provider: str,
+    *,
+    custom: bool = False,
+) -> str:
+    try:
+        return resolve_base_url_for_provider(config, provider)
+    except OnboardingError:
+        if custom or str(provider or "").strip().lower() == "custom":
+            return ""
+        raise
+
+
+def url_warning(
+    provider: str, base_url: str, official_url: str | None
+) -> str | None:
+    text = str(base_url or "").strip()
+    if not text:
+        return None
+    host = url_host_display(text)
+    if official_url:
+        if _normalized_url(text) == _normalized_url(official_url):
+            return None
+        return (
+            f"PERINGATAN: base_url {text} untuk provider {provider} berbeda "
+            f"dari URL resmi ({official_url}). API key dan data akan dikirim "
+            f"ke host {host}."
+        )
+    return (
+        f"PERINGATAN: base_url {text} untuk provider {provider} bukan URL "
+        f"preset resmi (custom). API key dan data akan dikirim ke host {host}."
+    )
+
+
+def prompt_connect_base_url(
+    provider: str,
+    base_url: str,
+    *,
+    official_url: str | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+) -> str:
+    out = output_fn or print
+    label = str(provider or "provider").strip() or "provider"
+    prefill = str(base_url or "").strip()
+    if prefill:
+        prompt = (
+            f"Base URL untuk {label} [{prefill}] "
+            "(Enter=pertahankan, bisa diedit): "
+        )
+    else:
+        prompt = f"Base URL untuk {label}: "
+    raw = _read_input(prompt, input_fn)
+    if raw is None:
+        raise OnboardingError(
+            f"Connect dibatalkan: base_url untuk {label} tidak dikonfirmasi."
+        )
+    chosen = raw.strip() or prefill
+    if not chosen:
+        raise OnboardingError("base_url wajib diisi.")
+    validated = validate_connect_base_url(chosen, "base_url")
+    warning = url_warning(label, validated, official_url)
+    if warning:
+        out(warning)
+        # A mismatched official preset URL, or accepting a non-official URL
+        # prefilled from project config, requires explicit confirmation.
+        # A URL freshly typed for a custom provider is already an explicit
+        # choice at this step.
+        accepting_config_prefill = bool(prefill) and not raw.strip()
+        if official_url is not None or accepting_config_prefill:
+            answer = _read_input("Lanjutkan dengan URL ini? [y/N]: ", input_fn)
+            if answer is None or answer.strip().lower() not in {"y", "ya", "yes"}:
+                raise OnboardingError(
+                    "URL tidak dikonfirmasi; connect dibatalkan."
+                )
+    return validated
+
+
+def existing_key_usable(
+    config: Mapping[str, Any] | None,
+    provider: str,
+    auth_name: str,
+    base_url: str,
+) -> bool:
+    """True only when an auth key exists and is bound to the same URL."""
+    clean_auth = str(auth_name or "").strip()
+    if not clean_auth:
+        return False
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    entry = (
+        providers.get(provider)
+        if isinstance(providers, Mapping) and provider in providers
+        else None
+    )
+    if not isinstance(entry, Mapping):
+        return False
+    ref = entry.get("api_key")
+    if not isinstance(ref, str) or ref.strip() != f"{{auth:{clean_auth}}}":
+        return False
+    try:
+        from delta_harness.auth import resolve_auth_entry
+
+        resolve_auth_entry(clean_auth, base_url)
+    except Exception:
+        return False
+    return True
+
+
+def prompt_connect_plan(
+    config: Mapping[str, Any] | None,
+    provider_name: str | None = None,
+    *,
+    auth_name: str | None = None,
+    base_url: str | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    output_fn: Callable[[str], None] | None = None,
+    getpass_fn: Callable[[str], str] | None = None,
+) -> ConnectPlan:
+    """Run provider -> URL -> custom -> API key prompts without network I/O."""
+    out = output_fn or print
+    try:
+        selected = select_provider_name(
+            config,
+            provider_name,
+            input_fn=input_fn,
+            output_fn=out,
+        )
+    except OnboardingError:
+        raise
+    is_custom = selected.strip().lower() == "custom"
+    protocol = ""
+    provider = selected
+    if is_custom:
+        provider, protocol = prompt_custom_provider(
+            input_fn=input_fn, output_fn=out
+        )
+    else:
+        provider = selected
+        protocol = provider_protocol_for(config, provider)
+    prefill = resolve_connect_base_url_prefill(
+        config, provider, custom=is_custom
+    )
+    official = resolve_official_base_url(
+        config, provider, custom=is_custom
+    )
+    if base_url is not None and str(base_url).strip():
+        confirmed_url = validate_connect_base_url(
+            str(base_url).strip(), "base_url"
+        )
+        warning = url_warning(provider, confirmed_url, official)
+        if warning:
+            out(warning)
+    else:
+        confirmed_url = prompt_connect_base_url(
+            provider,
+            prefill,
+            official_url=official,
+            input_fn=input_fn,
+            output_fn=out,
+        )
+    if is_custom:
+        # Custom type was already chosen; keep it even if base_url prefill
+        # came from an existing entry with another type.
+        pass
+    resolved_auth = resolve_auth_name(config, provider, auth_name)
+    usable = existing_key_usable(
+        config, provider, resolved_auth, confirmed_url
+    )
+    key_prompt = (
+        f"API key untuk {provider} (tersamar; kosong=pertahankan key lama)> "
+        if usable
+        else f"API key untuk {provider} (tersamar)> "
+    )
+    getpass_reader = getpass_fn
+    if getpass_reader is None:
+        import getpass as getpass_mod
+
+        getpass_reader = getpass_mod.getpass
+    try:
+        raw_key = getpass_reader(key_prompt)
+    except (EOFError, OSError, KeyboardInterrupt):
+        raise OnboardingError(
+            f"Connect dibatalkan untuk provider {provider}. "
+            f"Jalankan /connect {provider} atau delta-harness connect {provider}."
+        ) from None
+    secret = str(raw_key or "").strip()
+    api_key: str | None
+    if not secret:
+        if usable:
+            api_key = None
+        else:
+            raise OnboardingError(
+                f"Connect dibatalkan: API key untuk provider {provider} kosong. "
+                f"Jalankan /connect {provider} atau delta-harness connect {provider}."
+            )
+    else:
+        api_key = secret
+    existing_model = ""
+    models_cfg = config.get("models") if isinstance(config, Mapping) else None
+    if isinstance(models_cfg, Mapping):
+        for role_name in ("executor", "planner"):
+            role_cfg = models_cfg.get(role_name)
+            if (
+                isinstance(role_cfg, Mapping)
+                and role_cfg.get("id")
+                and str(role_cfg.get("provider") or "") == provider
+            ):
+                existing_model = str(role_cfg["id"])
+                break
+    return ConnectPlan(
+        provider=provider,
+        protocol=protocol,
+        base_url=confirmed_url,
+        auth_name=resolved_auth,
+        api_key=api_key,
+        existing_model=existing_model,
+    )
 
 
 def is_legacy_gateway_config(data: Mapping[str, Any]) -> bool:
@@ -190,41 +671,38 @@ def select_provider_name(
     output_fn: Callable[[str], None] | None = None,
     default_provider: str | None = None,
 ) -> str:
+    """Return an explicitly chosen provider; never auto-pick the active one."""
     clean = str(raw or "").strip()
     if clean:
         return clean
     out = output_fn or print
-    providers = (
-        list(config.get("providers", {}).keys())
-        if isinstance(config, Mapping)
-        and isinstance(config.get("providers"), Mapping)
-        and config.get("providers")
-        else []
-    )
-    choices: list[str] = []
-    for name in providers:
-        choices.append(str(name))
-    for name in PROVIDER_PRESETS:
-        if name != "custom" and name not in choices:
-            choices.append(name)
-    if not choices:
-        choices = ["openai"]
+    choices = list_provider_choices(config)
     out("Provider tersedia:")
-    for index, name in enumerate(choices, start=1):
-        out(f"  {index}. {name}")
-    answer = _safe_input(
-        "Pilih provider [nomor|nama] (kosong=default)> ", input_fn
-    ).strip()
-    if not answer:
-        if default_provider and default_provider in choices:
-            return default_provider
-        return choices[0]
-    if answer.isdigit():
-        index = int(answer)
+    for index, choice in enumerate(choices, start=1):
+        detail = choice.kind
+        if choice.base_url:
+            detail = f"{detail}, {choice.base_url}"
+        out(f"  {index}. {choice.name} ({detail})")
+    answer = _read_input(
+        "Pilih provider [nomor|nama] (wajib dipilih)> ", input_fn
+    )
+    text = "" if answer is None else answer.strip()
+    if not text:
+        raise OnboardingError(
+            "Provider belum dipilih; jalankan /connect lalu pilih provider "
+            "dari daftar (atau /connect <provider>)."
+        )
+    if text.isdigit():
+        index = int(text)
         if 1 <= index <= len(choices):
-            return choices[index - 1]
+            return choices[index - 1].name
         raise OnboardingError(f"Nomor provider {index} tidak tersedia.")
-    return answer
+    for choice in choices:
+        if choice.name.lower() == text.lower():
+            return choice.name
+    raise OnboardingError(
+        f"Provider {text!r} tidak dikenal; pilih nomor dari daftar atau 'custom'."
+    )
 
 
 def fetch_provider_models(
@@ -370,6 +848,7 @@ def apply_connect_config(
     auth_name: str,
     base_url: str,
     model_id: str | None = None,
+    protocol: str | None = None,
     confirm_migration: Callable[[str], bool] | None = None,
     migration_decision: bool | None = None,
     backup: bool = True,
@@ -381,7 +860,9 @@ def apply_connect_config(
         raise OnboardingError("provider wajib diisi")
     if not clean_auth:
         raise OnboardingError("nama auth wajib diisi")
-    resolved_base = validate_url(str(base_url or "").strip(), "base_url")
+    resolved_base = validate_connect_base_url(
+        str(base_url or "").strip(), "base_url"
+    )
     clean_model = str(model_id or "").strip() or None
     target, base_text = _target_for_config(Path(config_path), source)
     initial_data = parse_jsonc(base_text, source=str(target))
@@ -407,7 +888,6 @@ def apply_connect_config(
     else:
         text = base_text
     data_after_migration = parse_jsonc(text, source=str(target))
-    preset = PROVIDER_PRESETS.get(clean_provider.lower())
     providers_after = data_after_migration.get("providers")
     existing_entry = (
         providers_after.get(clean_provider)
@@ -415,17 +895,47 @@ def apply_connect_config(
         and isinstance(providers_after.get(clean_provider), Mapping)
         else {}
     )
-    protocol = (
-        preset.protocol
-        if preset is not None
-        else str(existing_entry.get("type") or "openai-compatible")
-    )
-    if preset is not None:
+    preset = PROVIDER_PRESETS.get(clean_provider.lower())
+    if preset is None:
+        existing_preset = str(existing_entry.get("preset") or "").strip().lower()
+        if existing_preset:
+            preset = PROVIDER_PRESETS.get(existing_preset)
+    is_custom_entry = preset is None or preset.name == "custom"
+    chosen_protocol = str(protocol or "").strip()
+    if chosen_protocol and chosen_protocol not in {
+        "openai-compatible",
+        "anthropic",
+    }:
+        raise OnboardingError(
+            "Tipe provider harus 'openai-compatible' atau 'anthropic'."
+        )
+    if is_custom_entry:
+        if not chosen_protocol:
+            chosen_protocol = str(
+                existing_entry.get("type") or "openai-compatible"
+            )
+        if preset is not None and preset.name == "custom":
+            # Custom providers are stored under their chosen name without a
+            # generic preset marker.
+            text = delete_jsonc_path(
+                text,
+                ["providers", clean_provider, "preset"],
+                source=str(target),
+            )
+    else:
+        if not chosen_protocol:
+            chosen_protocol = preset.protocol
         text = set_jsonc_path(
-            text, ["providers", clean_provider, "preset"], preset.name, source=str(target)
+            text,
+            ["providers", clean_provider, "preset"],
+            preset.name,
+            source=str(target),
         )
     text = set_jsonc_path(
-        text, ["providers", clean_provider, "type"], protocol, source=str(target)
+        text,
+        ["providers", clean_provider, "type"],
+        chosen_protocol,
+        source=str(target),
     )
     text = set_jsonc_path(
         text,
@@ -481,6 +991,7 @@ def apply_connect_config(
         auth_name=clean_auth,
         base_url=resolved_base,
         model_id=clean_model,
+        protocol=chosen_protocol,
     )
 
 

@@ -153,6 +153,7 @@ def test_cli_connect_command_masked_input_saves_private_auth_without_printing_ke
         return secret
 
     monkeypatch.setattr("getpass.getpass", fake_getpass)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
     runner = CliRunner()
     result = runner.invoke(
         app,
@@ -178,6 +179,7 @@ def test_session_slash_connect_masked_and_key_registered_in_vault(
     ws.mkdir()
     secret = "plain-looking-secret-token-without-pattern"
     monkeypatch.setattr("getpass.getpass", lambda prompt="": secret)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
     monkeypatch.setattr(
         "delta_harness.onboarding.fetch_provider_models", lambda *a, **k: []
     )
@@ -311,7 +313,7 @@ def test_pilot_connect_modal_masked_saves_private_auth_without_leaking(
 ) -> None:
     from textual.widgets import Button, Input, RichLog
 
-    from delta_harness.tui.app import CockpitApp, ConnectModal
+    from delta_harness.tui.app import CockpitApp, ConnectModal, ConnectUrlModal
 
     monkeypatch.setenv("DELTA_HARNESS_HOME", str(tmp_path / "home"))
     config = tmp_path / "harness.config.json"
@@ -342,8 +344,17 @@ def test_pilot_connect_modal_masked_saves_private_auth_without_leaking(
             composer = app.query_one("#composer")
             composer.value = "/connect anthropic claude-tui"
             await pilot.press("enter")
-            await pilot.pause(0.15)
-            assert isinstance(app.screen, ConnectModal)
+            deadline = loop.time() + 5.0
+            while not isinstance(app.screen, ConnectUrlModal):
+                if loop.time() >= deadline:
+                    raise AssertionError("ConnectUrlModal did not open")
+                await pilot.pause(0.05)
+            await pilot.click(app.screen.query_one("#connect-url-save", Button))
+            deadline = loop.time() + 5.0
+            while not isinstance(app.screen, ConnectModal):
+                if loop.time() >= deadline:
+                    raise AssertionError("ConnectModal did not open")
+                await pilot.pause(0.05)
             key_input = app.screen.query_one("#connect-key", Input)
             assert key_input.password is True
             key_input.value = secret

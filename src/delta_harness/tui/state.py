@@ -235,6 +235,7 @@ class CockpitState:
     task_id: str | None = None
     usage_status: str = "unknown"
     connection: str = "unknown"
+    provider: str = ""
     input_tokens: int | None = None
     cached_tokens: int | None = None
     output_tokens: int | None = None
@@ -481,6 +482,13 @@ class CockpitState:
             endpoint = getattr(event, "gateway_endpoint", None)
             if endpoint is not None:
                 self.gateway_endpoint = _text(endpoint, field_name="gateway_endpoint")
+            else:
+                self.gateway_endpoint = ""
+            provider = getattr(event, "provider", None)
+            if provider is not None:
+                self.provider = _text(provider, field_name="provider")
+            else:
+                self.provider = ""
             return self
 
         if isinstance(event, ev.UserMessageEvent):

@@ -607,7 +607,8 @@ def test_adapter_session_info_extracts_gateway_endpoint_and_scrubs() -> None:
     )
     event = tui_adapter.make_session_info_event(session)
     assert event.gateway_endpoint is not None
-    assert event.gateway_endpoint.text == "20128"
+    assert event.gateway_endpoint.text == "localhost:20128"
+    assert event.provider is not None and event.provider.text == "9router"
     session.config = {"gateway": {"base_url": "https://router.example.com/v1"}}
     assert tui_adapter.make_session_info_event(session).gateway_endpoint.text == "router.example.com"
     session.config = {"gateway": {"base_url": "http://localhost:20128/v1?key=secret"}}
@@ -627,6 +628,7 @@ def test_reducer_snapshot_layer_tokens_and_gateway_endpoint() -> None:
             context_limit=120_000,
             output_limit=8_000,
             gateway_endpoint=vault.scrub("20128"),
+            provider=vault.scrub("9router"),
         ),
     )
     assert state.gateway_endpoint == "20128"

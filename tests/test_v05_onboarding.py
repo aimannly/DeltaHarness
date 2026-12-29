@@ -232,6 +232,7 @@ def test_connect_creates_global_config_and_replaces_key_on_rerun(
 
     secrets = iter(["first-openrouter-secret-123", "second-openrouter-secret-456"])
     monkeypatch.setattr("getpass.getpass", lambda prompt="": next(secrets))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
     runner = CliRunner()
 
     first = runner.invoke(
@@ -323,7 +324,8 @@ def test_connect_cli_flow_fetches_models_and_preserves_jsonc_comments(
         return ["openrouter/model-one", "openrouter/model-two"]
 
     monkeypatch.setattr(onboarding, "fetch_provider_models", fake_fetch)
-    monkeypatch.setattr("builtins.input", lambda prompt="": "2")
+    url_model_answers = iter(["", "2"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(url_model_answers))
     runner = CliRunner()
     result = runner.invoke(
         app,
@@ -368,7 +370,8 @@ def test_connect_repl_flow_fetches_models_and_applies_to_both_lanes(
         "fetch_provider_models",
         lambda *a, **k: ["gpt-new-a", "gpt-new-b"],
     )
-    monkeypatch.setattr("builtins.input", lambda prompt="": "1")
+    repl_answers = iter(["", "1"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(repl_answers))
     session = HarnessSession(
         config=load_config(config_path),
         config_path=config_path,
@@ -856,6 +859,7 @@ def test_connect_empty_key_error_names_provider_and_remediation(
     config_path = tmp_path / "harness.config.json"
     config_path.write_text(json.dumps(_provider_config()), encoding="utf-8")
     monkeypatch.setattr("getpass.getpass", lambda prompt="": "   ")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
     runner = CliRunner()
     result = runner.invoke(
         app, ["connect", "openai", "--config", str(config_path)]
@@ -879,6 +883,7 @@ def test_tui_connect_flow_model_modal_applies_provider_config(
         CockpitApp,
         ConnectModal,
         ConnectModelModal,
+        ConnectUrlModal,
     )
 
     home = tmp_path / "home"
@@ -913,6 +918,15 @@ def test_tui_connect_flow_model_modal_applies_provider_config(
             composer = app.query_one("#composer")
             composer.value = "/connect anthropic claude-tui-model"
             await pilot.press("enter")
+            deadline = loop.time() + 5.0
+            while not isinstance(app.screen, ConnectUrlModal):
+                if loop.time() >= deadline:
+                    raise AssertionError("ConnectUrlModal did not open")
+                await pilot.pause(0.05)
+            assert app.screen.query_one("#connect-url-input", Input).value == (
+                "https://api.anthropic.com"
+            )
+            await pilot.click(app.screen.query_one("#connect-url-save", Button))
             deadline = loop.time() + 5.0
             while not isinstance(app.screen, ConnectModal):
                 if loop.time() >= deadline:
@@ -1010,6 +1024,7 @@ def test_new_project_connect_provider_then_prompt_has_zero_9router_requests(
     monkeypatch.delenv("NINE_ROUTER_API_KEY", raising=False)
     secret = f"{provider}-secret-1234567890"
     monkeypatch.setattr("getpass.getpass", lambda prompt="": secret)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
     runner = CliRunner()
     connect_result = runner.invoke(
         app, ["connect", provider, "--model", model_id]

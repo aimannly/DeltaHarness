@@ -2084,7 +2084,7 @@ def test_pilot_design_layout_geometry_composer_and_footer(tmp_path: Path) -> Non
             top_text = str(top_bar.render())
             assert "Δ DeltaHarness" in top_text
             assert "EXEC" in top_text
-            assert "9router:20128" in top_text
+            assert "9router:localhost:20128" in top_text
 
             assert rail.region.width == 18
             assert rail.size.width == 15

@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from delta_harness import onboarding
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.ledger import epoch as ledger_epoch
 from delta_harness.tui import events as ev
@@ -83,19 +84,49 @@ class EventAdapter:
 
 def make_session_info_event(session: Any) -> ev.SessionInfoEvent:
     vault = session.vault
+    provider_label: str = ""
     gateway_endpoint: str | None = None
     try:
+        binding = getattr(session, "binding", None)
+        provider_key = str(
+            getattr(binding, "provider_key", "") or ""
+        ).strip()
+        base_url = str(getattr(binding, "base_url", "") or "").strip()
         config = getattr(session, "config", None)
-        gateway = config.get("gateway", {}) if isinstance(config, Mapping) else {}
-        base_url = str(gateway.get("base_url") or "").strip() if isinstance(gateway, Mapping) else ""
+        if not provider_key and isinstance(config, Mapping):
+            gateway = config.get("gateway", {})
+            if isinstance(gateway, Mapping) and gateway.get("base_url"):
+                provider_label = "9router"
+                base_url = str(gateway.get("base_url") or "").strip()
+            elif isinstance(config.get("providers"), Mapping) and config.get(
+                "providers"
+            ):
+                models = config.get("models")
+                if isinstance(models, Mapping):
+                    for role_name in ("executor", "planner"):
+                        role_cfg = models.get(role_name)
+                        if isinstance(role_cfg, Mapping):
+                            candidate = str(
+                                role_cfg.get("provider") or ""
+                            ).strip()
+                            if candidate:
+                                provider_label = candidate
+                                break
+                if provider_label:
+                    try:
+                        from delta_harness.providers import resolve_provider
+
+                        base_url = resolve_provider(
+                            config, provider_label
+                        ).base_url
+                    except Exception:
+                        base_url = ""
+        else:
+            provider_label = provider_key
         if base_url:
-            without_scheme = base_url.split("://", 1)[-1].rstrip("/")
-            host, _, tail = without_scheme.partition("/")
-            if host.startswith(("localhost:", "127.0.0.1:")):
-                gateway_endpoint = host.rsplit(":", 1)[1]
-            else:
-                gateway_endpoint = host or None
+            gateway_endpoint = onboarding.url_host_display(base_url) or None
     except Exception:
+        provider_label = ""
         gateway_endpoint = None
     return ev.SessionInfoEvent(
         session_id=_scrub(vault, session.session_id),
@@ -107,6 +138,7 @@ def make_session_info_event(session: Any) -> ev.SessionInfoEvent:
         gateway_endpoint=_scrub(vault, gateway_endpoint)
         if gateway_endpoint
         else None,
+        provider=_scrub(vault, provider_label) if provider_label else None,
     )
 
 

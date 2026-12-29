@@ -50,6 +50,7 @@ class SessionInfoEvent:
     context_limit: int
     output_limit: int
     gateway_endpoint: ScrubbedText | None = None
+    provider: ScrubbedText | None = None
 
 
 @dataclass(frozen=True)

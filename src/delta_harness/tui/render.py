@@ -539,23 +539,36 @@ def _model_segment(state: CockpitState) -> str:
 
 def _router_segment(state: CockpitState) -> tuple[str, str]:
     connection = str(state.connection or "").strip().lower()
+    provider = str(getattr(state, "provider", "") or "").strip()
     endpoint = str(getattr(state, "gateway_endpoint", "") or "").strip()
-    target = endpoint or UNKNOWN
+    if provider and endpoint:
+        target = f"{provider}:{endpoint}"
+    elif provider:
+        target = provider
+    elif endpoint:
+        target = endpoint
+    else:
+        target = "belum terhubung"
+    style = _router_style(state)
     if connection == "ok":
-        return (f"9router:{target}" if endpoint else "9router: ok"), f"bold {GREEN}"
+        if provider and not endpoint:
+            return f"{provider}: ok", style
+        if not provider and not endpoint:
+            return target, style
+        return target, style
     if connection == "retry":
-        return (
-            f"9router:{target} retry" if endpoint else "9router: retry",
-            f"bold {YELLOW}",
-        )
+        if provider and not endpoint:
+            return f"{provider}: retry", style
+        if target == "belum terhubung":
+            return "belum terhubung retry", style
+        return f"{target} retry", style
     if connection == "error":
-        return (
-            f"9router:{target} error" if endpoint else "9router: error",
-            f"bold {RED}",
-        )
-    if endpoint:
-        return f"9router:{endpoint}", MUTED
-    return f"9router: {UNKNOWN}", MUTED
+        if provider and not endpoint:
+            return f"{provider}: error", style
+        return f"{target} error", style
+    if provider or endpoint:
+        return target, style
+    return "belum terhubung", style
 
 
 def _router_style(state: CockpitState) -> str:
