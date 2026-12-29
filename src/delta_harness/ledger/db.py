@@ -478,6 +478,76 @@ def insert_epoch_snapshot(
     )
 
 
+_WORKFLOW_STEP_STATUSES = frozenset(
+    {"pending", "running", "passed", "schema_failed", "aborted"}
+)
+
+
+def insert_workflow_step(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    workflow_name: str,
+    step_id: str,
+    status: str = "pending",
+    attempt: int = 1,
+    output_json: ScrubbedText | None = None,
+    validation_errors: ScrubbedText | None = None,
+) -> int:
+    """Insert one workflow step attempt and return its ``step_run_id``."""
+    if status not in _WORKFLOW_STEP_STATUSES:
+        raise ValueError(f"invalid workflow step status: {status!r}")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise ValueError("workflow step attempt must be an integer >= 1")
+    cursor = conn.execute(
+        "INSERT INTO workflow_steps "
+        "(session_id, workflow_name, step_id, attempt, status, "
+        "output_json, validation_errors) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            session_id,
+            workflow_name,
+            step_id,
+            attempt,
+            status,
+            _scrubbed_optional(output_json, "output_json"),
+            _scrubbed_optional(validation_errors, "validation_errors"),
+        ),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def update_workflow_step(
+    conn: sqlite3.Connection,
+    step_run_id: int,
+    *,
+    status: str | None = None,
+    output_json: ScrubbedText | None = None,
+    validation_errors: ScrubbedText | None = None,
+) -> int:
+    """Update a workflow step row; free-text fields require ScrubbedText."""
+    parts: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        if status not in _WORKFLOW_STEP_STATUSES:
+            raise ValueError(f"invalid workflow step status: {status!r}")
+        parts.append("status = ?")
+        params.append(status)
+    if output_json is not None:
+        parts.append("output_json = ?")
+        params.append(_scrubbed(output_json, "output_json"))
+    if validation_errors is not None:
+        parts.append("validation_errors = ?")
+        params.append(_scrubbed(validation_errors, "validation_errors"))
+    if not parts:
+        return 0
+    params.append(int(step_run_id))
+    cursor = conn.execute(
+        f"UPDATE workflow_steps SET {', '.join(parts)} WHERE step_run_id = ?",
+        params,
+    )
+    return int(cursor.rowcount or 0)
+
+
 def insert_execution_transcript(
     conn: sqlite3.Connection,
     *,

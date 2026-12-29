@@ -99,6 +99,11 @@ COMMANDS: tuple[PaletteCommand, ...] = (
         "Tampilkan atau pilih model untuk lane aktif",
     ),
     PaletteCommand(
+        "/mode",
+        "/mode [coding|workflow|multi-agent]",
+        "Tampilkan atau ganti mode eksekusi (mode_switch)",
+    ),
+    PaletteCommand(
         "/connect",
         "/connect [provider] [auth-name]",
         "Simpan API key tersamar ke auth.json",

@@ -249,7 +249,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**861 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
+**870 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -262,6 +262,7 @@ uv run delta-harness info
 uv run delta-harness connect openai --name openai
 uv run delta-harness model
 uv run delta-harness --session S-123
+uv run delta-harness --mode multi-agent --session S-123
 uv run delta-harness --prompt "jelaskan struktur proyek" --non-interactive
 uv run delta-harness export --output audit.json
 uv run delta-harness tui --session S-123
@@ -284,6 +285,11 @@ uv run delta-harness --help
   shell dan path terproteksi tetap ditolak bila tidak ada konfirmasi manual.
 - Slash command interaktif:
   - `/context` dan `/usage [1|7|14|30]` lokal tanpa memanggil LLM.
+  - `/mode [coding|workflow|multi-agent]` menampilkan mode aktif/daftar mode
+    atau mengganti mode eksekusi. Pergantian mode memperbarui
+    `sessions.active_mode`, mereset prompt/skema tool/pinned prefix kedua lane,
+    dan memicu epoch flush `mode_switch`; `/mode workflow` tetap ditolak
+    (nonaktif) selama sandbox OS/allowlist jaringan belum tersedia.
   - `/planner [model_id]`, `/executor [model_id]`, `/swap` mengganti model per lane;
     perubahan model memicu epoch flush `model_swap` hanya pada lane yang berubah.
   - `/plan [goal]` mengaktifkan lane Planner (read-only, tool eksplorasi saja),
@@ -348,6 +354,42 @@ uv run delta-harness --help
 - `export` mengekspor turn yang sudah discrub per lane, hash file, dan output
   receipt dalam JSON; `status`/`info` menampilkan path config/DB, model aktif,
   gateway, dan status `NINE_ROUTER_API_KEY` tanpa pernah mencetak nilainya.
+
+## Mode eksekusi & Workflow (`v0.5`)
+
+- **FR-21 — Unified 3-in-1 Mode Switcher (`/mode`)**: mode `coding`
+  (default, toolset terkunci dengan `runtime.denied_tools` dan filter Planner
+  read-only), `workflow`, dan `multi-agent` memakai katalog tool terisolasi
+  (`modes.py`). `/mode` tanpa argumen menampilkan semua mode; `/mode
+  multi-agent` mengganti mode aktif, menyimpan `sessions.active_mode`,
+  mereset system prompt/skema tool/pinned prefix kedua lane, lalu melakukan
+  **Atomic Epoch Flush** `mode_switch` untuk lane `planner` dan `executor`
+  (snapshot baru membawa `mode_at_epoch` dan `pinned_prefix_hash` mode baru).
+  `/mode coding` memulihkan toolset terkunci; tool di luar mode aktif ditolak
+  `mode_forbidden`, sedangkan tool mode non-coding yang belum punya executor
+  (mis. `spawn_subagent`, `http_request`, `transform_json`, `blackboard_*`,
+  `merge_artifacts`) gagal tertutup dengan `not_implemented`. Mode aktif
+  dipulihkan saat resume dan dipakai sebagai `execution_mode` telemetri.
+- **FR-22 — Workflow Runner & Strict Schema Validator**: `workflow.py`
+  menyediakan `parse_strict_json` (menolak NaN/Infinity, duplicate key, code
+  fence, dan trailing comma), validator JSON Schema ketat
+  (`strict_validate_json`, `strict_validate_or_raise`,
+  `validate_json_output`: `additionalProperties` default ketat, bool bukan
+  integer/number, non-finite ditolak, `required`/`enum`/`pattern`/`items`/
+  `uniqueItems`/`min`/`max`), serta `WorkflowRunner` yang menjalankan langkah
+  dengan retry `max_attempts`, mencatat setiap percobaan ke `workflow_steps`
+  (`running` -> `passed`/`schema_failed`/`aborted`), dan men-diskrub output
+  serta error sebagai `ScrubbedText` sebelum masuk SQLite.
+  **Mode workflow berstatus nonaktif/fail-closed** karena prasyarat sandbox OS
+  dan allowlist jaringan ditunda: `/mode workflow`, `--mode workflow`, dan
+  `HarnessSession(mode="workflow")` ditolak dengan pesan yang menyebut sandbox
+  serta allowlist tanpa menjalankan tool/request apa pun. `WorkflowRunner` juga
+  menolak berjalan dengan status runtime default; hanya status runtime yang
+  eksplisit menyatakan sandbox + allowlist siap yang dapat menjalankannya.
+- **CLI/REPL/TUI**: `uv run delta-harness --mode <coding|workflow|multi-agent>`;
+  mode disimpan di `sessions.active_mode` dan dipulihkan saat resume. Slash
+  `/mode` tersedia di REPL, CLI, dan palet TUI. CLI `--mode workflow` keluar
+  dengan kode 1 dan pesan nonaktif yang jelas.
 
 ## Baca/tulis hemat & JIT (`v0.3`)
 
@@ -529,9 +571,9 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   dengan Inspector overlay; perpindahan tier mereset overlay.
 - **Composer multiline** (`CockpitComposer`): `Enter` mengirim,
   `Shift+Enter`/`Ctrl+J`/`Ctrl+Enter` menambah baris baru. Palet `/` dan `Ctrl+P`
-  berisi 16 perintah nyata (`/context`, `/usage`, `/plan`, `/build`, `/planner`,
+  berisi 17 perintah nyata (`/context`, `/usage`, `/plan`, `/build`, `/planner`,
   `/executor`, `/swap`, `/revise`, `/cancel`, `/handoff`, `/new`, `/explore`,
-  `/learnings`, `/model`, `/connect`, `/exit`); `Up`/`Down` memilih, `Tab`/`Enter`
+  `/learnings`, `/model`, `/mode`, `/connect`, `/exit`); `Up`/`Down` memilih, `Tab`/`Enter`
   melengkapi, `Esc` menutup palet.
 - **Status bar**: bar konteks, cache hit, estimasi biaya Rp, turn, status usage,
   plus spinner ASCII dan lama waktu saat sibuk. `Esc` membatalkan turn aktif
@@ -572,19 +614,28 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
     sesi (worker lama ditutup, sesi baru di-resume/di-mount); `Ctrl+M`
     menampilkan binding model dari config dan mengganti model lane aktif lewat
     `/model`.
-- **Belum ada**: fitur di luar Tahap A–C/FR-32 (mis. FR-21/22/23/25).
-  Pengujian TUI memakai Pilot/headless dengan mock transport.
+- **Belum ada**: fitur di luar Tahap A–C/FR-32 (mis. FR-23/FR-25) dan
+  eksekusi sandbox OS/allowlist jaringan untuk mode workflow. Pengujian TUI
+  memakai Pilot/headless dengan mock transport.
 
 ## Belum diimplementasikan / batasan
 
 - **FR-25 — License Gate & BYOK Isolation**: berstatus **Ditunda** di PRD dan
   memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
-- Fitur `v0.5` bagian lain (`/mode`, Workflow Runner) dan `v0.6` (multi-agent
-  blackboard, file mutex lock) belum ada; yang sudah dikerjakan di `v0.5` adalah
-  konfigurasi/provider/onboarding (`A`: `/connect`, model fetch + pemilihan,
-  persistensi `/model`/`/planner`/`/executor`, migrasi legacy `.bak`, config
-  global, error terminal/401, keamanan host/HTTP/biaya kecil) serta **Delta
-  Cockpit TUI Tahap A + B + C** (termasuk modal model `/connect`).
+- **Sandbox OS, allowlist jaringan, dan eksekusi `workflow`**: ditunda pada
+  fase ini. FR-21 (`/mode`) dan FR-22 (Workflow Runner + strict validator)
+  sudah tersedia, tetapi mode `workflow` tetap nonaktif/fail-closed sampai
+  sandbox OS dan allowlist jaringan tersedia; `http_request` dan tool mode
+  non-coding lain belum dieksekusi (`not_implemented`).
+- **FR-23 (v0.6) — Multi-Agent Blackboard & File Mutex Lock** belum ada; mode
+  `multi-agent` sudah dapat dipilih dengan toolset terisolasi, tetapi
+  `spawn_subagent`/`blackboard_*`/`merge_artifacts` masih `not_implemented`.
+  Fitur `v0.5` yang sudah dikerjakan: konfigurasi/provider/onboarding (`A`:
+  `/connect`, model fetch + pemilihan, persistensi `/model`/`/planner`/
+  `/executor`, migrasi legacy `.bak`, config global, error terminal/401,
+  keamanan host/HTTP/biaya kecil), **FR-21/FR-22** (`/mode`, mode switch
+  `mode_switch`, Workflow Runner + strict validator fail-closed), serta
+  **Delta Cockpit TUI Tahap A + B + C** (termasuk modal model `/connect`).
 - Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
   versi dependency belum diotomatiskan.
 - Provider/preset multi-provider diuji dengan mock transport; pengujian live
@@ -708,7 +759,8 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 
 - **Sandbox OS belum ada.** Setiap perintah `shell` wajib menampilkan perintah
   utuh dan meminta **konfirmasi manual** pengguna sebelum dijalankan; selain
-  `y`/`yes` (termasuk EOF / non-interaktif) dianggap ditolak.
+  `y`/`yes` (termasuk EOF / non-interaktif) dianggap ditolak. Mode `workflow`
+  tetap nonaktif sampai sandbox OS dan allowlist jaringan tersedia.
 - Environment subprocess dibersihkan: `NINE_ROUTER_API_KEY` dan variabel sensitif
   lain tidak diwariskan; `PYTHONUTF8=1` dipaksa.
 - `harness.config.json`/`harness.config.jsonc` dan `.delta_harness/**` tidak
@@ -754,6 +806,8 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 | `src/delta_harness/auth.py` | Auth store privat `auth.json`, binding `base_url`, persetujuan host, peringatan key literal |
 | `src/delta_harness/router.py` | Adapter 9Router + provider OpenAI-compatible/Anthropic native: streaming/SSE, retry/fallback, normalisasi usage, redaksi error, telemetri FR-05 |
 | `src/delta_harness/usage.py` | Laporan usage 1/7/14/30 hari, estimasi biaya & kurs, teks/CSV (FR-14) |
+| `src/delta_harness/modes.py` | FR-21: katalog mode eksekusi, toolset terisolasi per mode, prompt mode |
+| `src/delta_harness/workflow.py` | FR-22: status runtime fail-closed, strict JSON parser/schema validator, WorkflowRunner |
 | `src/delta_harness/awareness.py` | `/context`, PreSendEstimator, CacheBreakAlarm, budget warning, TaskTokenSummary (FR-16..20) |
 | `src/delta_harness/ledger/` | Skema + helper SQLite (`ledger.db`, `global_usage.db`), kapsul 3-layer, epoch flush, File Ledger |
 | `src/delta_harness/compiler/` | Local Token Vault, Tier 0 pre-compiler, `repo_map` L0, `jit_rules`, helper ignore/glob |

@@ -21,7 +21,14 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 
-from delta_harness import __version__, awareness, onboarding, usage as usage_mod
+from delta_harness import (
+    __version__,
+    awareness,
+    modes,
+    onboarding,
+    usage as usage_mod,
+    workflow,
+)
 from delta_harness.auth import (
     api_key_ref_kind,
     auth_store_path,
@@ -548,8 +555,24 @@ def execute_tool_call(
     confirm_fn: Callable[[str], bool] | None,
     epoch_number: int = 1,
     lane: str = "executor",
+    mode: str = "coding",
 ) -> str:
-    """Dispatch one locked tool call; raises ToolError on failure."""
+    """Dispatch one mode-scoped tool call; raises ToolError on failure."""
+    try:
+        normalized_mode = modes.normalize_mode(mode)
+    except modes.ModeError as exc:
+        raise ToolError(str(exc), code="invalid_mode") from exc
+    if normalized_mode != "coding":
+        allowed = modes.mode_tool_names(normalized_mode)
+        if name not in allowed:
+            raise ToolError(
+                f"tool {name!r} is not available in {normalized_mode} mode",
+                code="mode_forbidden",
+            )
+        raise ToolError(
+            f"tool {name!r} is not implemented in {normalized_mode} mode",
+            code="not_implemented",
+        )
     if name not in LOCKED_TOOL_NAMES:
         raise ToolError(f"unknown or unlocked tool: {name}", code="unknown_tool")
     if name in denied_tool_names(config):
@@ -784,6 +807,7 @@ class HarnessSession:
         project_hash: str = "project",
         stream: bool = True,
         event_hook: Callable[[Any], None] | None = None,
+        mode: str | None = None,
     ) -> None:
         self._event_hook = event_hook
         self._turn_result_seq = 0
@@ -797,6 +821,28 @@ class HarnessSession:
             self.workspace = Path.cwd()
         self.model_override = model_override
         self.interactive = interactive
+        runtime_cfg_for_mode = self.config.get("runtime", {}) or {}
+        explicit_mode: str | None = None
+        if mode is not None:
+            try:
+                explicit_mode = modes.normalize_mode(mode)
+            except modes.ModeError as exc:
+                raise ValueError(str(exc)) from exc
+        raw_default_mode: Any = (
+            runtime_cfg_for_mode.get("default_mode", "coding")
+            if isinstance(runtime_cfg_for_mode, Mapping)
+            else "coding"
+        )
+        try:
+            default_mode = modes.normalize_mode(raw_default_mode or "coding")
+        except modes.ModeError as exc:
+            raise ValueError(str(exc)) from exc
+        requested_mode = explicit_mode if explicit_mode is not None else default_mode
+        if requested_mode == "workflow" and not workflow.workflow_runtime_ready():
+            raise workflow.WorkflowUnavailableError(
+                workflow.workflow_unavailable_message()
+            )
+        self.active_mode = requested_mode
         self._api_key_providers_checked = False
         self.stream = bool(stream)
         self.stream_prefix = ""
@@ -879,6 +925,23 @@ class HarnessSession:
             if self.usage_db_path is not None:
                 db.init_global_usage_db(self.usage_db_path)
 
+            resumed = db.resume_session(self.conn, self.session_id)
+            if resumed is not None:
+                stored_mode_raw = str(
+                    resumed.session.get("active_mode") or "coding"
+                )
+                try:
+                    stored_mode = modes.normalize_mode(stored_mode_raw)
+                except modes.ModeError:
+                    stored_mode = "coding"
+                if stored_mode == "workflow" and not workflow.workflow_runtime_ready():
+                    raise workflow.WorkflowUnavailableError(
+                        workflow.workflow_unavailable_message()
+                    )
+                self.active_mode = stored_mode
+            else:
+                self.active_mode = requested_mode
+
             all_schemas = tool_schemas()
             locked = set(LOCKED_TOOL_NAMES)
             locked_schemas = [
@@ -937,7 +1000,6 @@ class HarnessSession:
                 "executor", role, model_override=model_override
             )
             active_role = role
-            resumed = db.resume_session(self.conn, self.session_id)
             resumed_bindings: dict[str, dict[str, Any]] = {}
             if resumed is not None:
                 resumed_bindings = {
@@ -983,7 +1045,7 @@ class HarnessSession:
                     self.conn,
                     session_id=self.session_id,
                     pinned_prefix_hash=self.pinned_prefix_hash,
-                    active_mode="coding",
+                    active_mode=self.active_mode,
                     status="active",
                 )
                 self.conn.commit()
@@ -1038,7 +1100,7 @@ class HarnessSession:
                     session_id=self.session_id,
                     lane=self.lane,
                     epoch_number=1,
-                    mode_at_epoch="coding",
+                    mode_at_epoch=self.active_mode,
                     pinned_prefix_hash=self.pinned_prefix_hash,
                     repo_map_l0=(
                         self.vault.scrub(self.repo_map_l0)
@@ -1128,6 +1190,8 @@ class HarnessSession:
             self.task_summary = awareness.TaskTokenSummary()
             self._pending_tier0_saved_tokens_est = 0
             self._pending_rehydration_count = 0
+            if explicit_mode is not None and explicit_mode != self.active_mode:
+                self._switch_mode(explicit_mode)
             self._emit_session_info_event()
             if self._active_plan is not None:
                 self._emit_plan_event(self._active_plan)
@@ -1715,6 +1779,40 @@ class HarnessSession:
     def _digest_for_names(self, names: Sequence[str]) -> str:
         return self.vault.internal_hash(json.dumps(list(names), sort_keys=True))
 
+    def _mode_lane_prompt_and_tools(
+        self, lane: str
+    ) -> tuple[str, list[dict[str, Any]], str, str]:
+        """Return ``(system_prompt, tool_schemas, visible_names, digest)``.
+
+        The coding mode keeps the locked toolset (with ``denied_tools`` and
+        planner read-only filtering).  Non-coding modes expose only their own
+        isolated toolset and pinned prompt.
+        """
+        mode_name = str(getattr(self, "active_mode", "coding") or "coding")
+        denied = denied_tool_names(self.config)
+        if mode_name == "coding":
+            if lane == "planner":
+                return (
+                    self._planner_system_prompt,
+                    list(self._planner_tool_schemas),
+                    self._planner_visible_names,
+                    self._planner_toolset_digest,
+                )
+            return (
+                self._executor_system_prompt,
+                list(self._all_tool_schemas),
+                self._all_visible_names,
+                self._executor_toolset_digest,
+            )
+        schemas = modes.mode_tool_schemas(mode_name, denied=denied)
+        names = tuple(
+            str(schema.get("function", {}).get("name") or "")
+            for schema in schemas
+        )
+        prompt = modes.mode_system_prompt(mode_name, names, lane=lane)
+        digest = self._digest_for_names(names)
+        return prompt, schemas, names, digest
+
     def _initial_lane_state(
         self,
         lane: str,
@@ -1722,6 +1820,7 @@ class HarnessSession:
         *,
         model_override: str | None = None,
     ) -> LaneState:
+        prompt, schemas, _names, digest = self._mode_lane_prompt_and_tools(lane)
         if lane == "planner":
             binding = resolve_model_binding(
                 self.config, "planner", allow_unconfigured=True
@@ -1737,14 +1836,14 @@ class HarnessSession:
                 lane="planner",
                 role="planner",
                 binding=binding,
-                system_prompt=self._planner_system_prompt,
-                tool_schemas=list(self._planner_tool_schemas),
-                toolset_digest=self._planner_toolset_digest,
+                system_prompt=prompt,
+                tool_schemas=list(schemas),
+                toolset_digest=digest,
                 pinned_prefix_hash=capsule.Capsule.compute_pinned_prefix_hash(
                     __version__,
                     binding.model_id,
-                    self._planner_system_prompt,
-                    self._planner_toolset_digest,
+                    prompt,
+                    digest,
                 ),
             )
         binding = resolve_model_binding(
@@ -1761,14 +1860,14 @@ class HarnessSession:
             lane="executor",
             role="executor",
             binding=binding,
-            system_prompt=self._executor_system_prompt,
-            tool_schemas=list(self._all_tool_schemas),
-            toolset_digest=self._executor_toolset_digest,
+            system_prompt=prompt,
+            tool_schemas=list(schemas),
+            toolset_digest=digest,
             pinned_prefix_hash=capsule.Capsule.compute_pinned_prefix_hash(
                 __version__,
                 binding.model_id,
-                self._executor_system_prompt,
-                self._executor_toolset_digest,
+                prompt,
+                digest,
             ),
         )
 
@@ -1937,6 +2036,159 @@ class HarnessSession:
         self.meter.active_model_id = self.active_model_id
         self.meter.context_limit = int(self.binding.context_limit)
         self.meter.output_limit = int(self.binding.output_limit)
+
+    def mode_help_text(self) -> str:
+        """Return the mode list with availability details for ``/mode``."""
+        current = self.active_mode
+        status = workflow.workflow_runtime_status()
+        lines = [
+            f"Mode aktif: {current}",
+            "Mode tersedia:",
+        ]
+        for name in modes.MODE_NAMES:
+            marker = "*" if name == current else " "
+            detail = modes.MODE_DESCRIPTIONS.get(name, "")
+            suffix = ""
+            if (
+                name == "workflow"
+                and not workflow.workflow_runtime_ready(status)
+            ):
+                suffix = (
+                    " [nonaktif: sandbox OS/allowlist jaringan belum tersedia]"
+                )
+            if name == "multi-agent":
+                suffix = (
+                    " [toolset tersedia; subagent executor belum diimplementasikan]"
+                )
+            lines.append(f"  {marker} {name} - {detail}{suffix}")
+        lines.append("Pakai /mode <coding|workflow|multi-agent> untuk berganti.")
+        return "\n".join(lines)
+
+    def _refresh_lane_mode_state(self) -> None:
+        """Recompute per-lane prompts/tool schemas for the active mode."""
+        for lane_name in ("planner", "executor"):
+            state = self._lane_states[lane_name]
+            prompt, schemas, _names, digest = self._mode_lane_prompt_and_tools(
+                lane_name
+            )
+            state.system_prompt = prompt
+            state.tool_schemas = list(schemas)
+            state.toolset_digest = digest
+            state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
+                __version__,
+                state.model_id,
+                state.system_prompt,
+                state.toolset_digest,
+            )
+            state.messages = [
+                {
+                    "role": "system",
+                    "content": self.vault.scrub(state.system_prompt).text,
+                }
+            ]
+            state.turn_counter = 0
+        self._active_lane = "executor"
+        self._turn_counter = 0
+        self._sync_active_lane_properties()
+        self.meter.active_model_id = self.active_model_id
+        self.meter.context_limit = int(self.binding.context_limit)
+        self.meter.output_limit = int(self.binding.output_limit)
+
+    def _flush_lanes_on_mode_switch(self) -> None:
+        for lane_name in ("planner", "executor"):
+            state = self._lane_states[lane_name]
+            current_epoch = epoch.get_current_epoch(
+                self.conn, self.session_id, lane_name
+            )
+            result = epoch.flush_epoch(
+                self.conn,
+                self.session_id,
+                lane_name,
+                current_epoch,
+                self.vault,
+                state.system_prompt,
+                state.model_id,
+                state.toolset_digest,
+                state.binding.context_limit,
+                state.binding.output_limit,
+                safety_margin=self.safety_margin_tokens,
+                flush_reason="mode_switch",
+            )
+            if result.status not in {"ok", "no_flush_needed"}:
+                raise GuardViolation(
+                    f"mode switch epoch flush failed: {result.message}",
+                    reason="epoch_flush_error",
+                )
+            if result.status == "ok":
+                self._emit_ui_event(
+                    tui_adapter.make_epoch_flush_event(
+                        self.vault,
+                        lane=lane_name,
+                        from_epoch=current_epoch,
+                        to_epoch=int(result.epoch_number or current_epoch + 1),
+                        reason="mode_switch",
+                        saved_tokens_est=result.esgl_saved_tokens_est,
+                    )
+                )
+
+    def _switch_mode(self, target_mode: str) -> str:
+        normalized = modes.normalize_mode(target_mode)
+        if normalized == "workflow" and not workflow.workflow_runtime_ready():
+            return workflow.workflow_unavailable_message()
+        if normalized == self.active_mode:
+            return f"Mode sudah aktif: {normalized}."
+        previous = self.active_mode
+        self.active_mode = normalized
+        self.conn.execute(
+            "UPDATE sessions SET active_mode = ?, "
+            "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+            "WHERE session_id = ?",
+            (normalized, self.session_id),
+        )
+        self.conn.commit()
+        self._refresh_lane_mode_state()
+        self._flush_lanes_on_mode_switch()
+        self._persist_lane_bindings()
+        self.conn.execute(
+            "UPDATE sessions SET pinned_prefix_hash = ?, "
+            "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+            "WHERE session_id = ?",
+            (self.pinned_prefix_hash, self.session_id),
+        )
+        self.conn.commit()
+        display = normalized
+        if normalized == "multi-agent":
+            display = "multi-agent"
+        message = (
+            f"Mode diganti dari {previous} ke {display} "
+            "(mode_switch): system prompt, skema tool, dan pinned prefix "
+            "direset; izin toolset mode sebelumnya dicabut."
+        )
+        if normalized == "multi-agent":
+            message += (
+                " Catatan: toolset multi-agent terisolasi dan belum "
+                "mengeksekusi subagent (menunggu FR-23)."
+            )
+        return message
+
+    def handle_mode_command(self, args: str) -> str:
+        raw = str(args or "").strip()
+        if not raw:
+            return self.mode_help_text()
+        token = raw.split()[0].strip()
+        if token.lower() in {"list", "daftar", "?"}:
+            return self.mode_help_text()
+        try:
+            normalized = modes.normalize_mode(token)
+        except modes.ModeError:
+            return (
+                f"Mode tidak dikenal: {token!r}. "
+                f"Pilihan: {', '.join(modes.MODE_NAMES)}."
+            )
+        try:
+            return self._switch_mode(normalized)
+        except GuardViolation as exc:
+            return f"Mode gagal diganti: {exc}"
 
     def set_lane_model(
         self,
@@ -2574,7 +2826,7 @@ class HarnessSession:
                 session_id=self.session_id,
                 lane="executor",
                 epoch_number=1,
-                mode_at_epoch="coding",
+                mode_at_epoch=self.active_mode,
                 pinned_prefix_hash=self._lane_states["executor"].pinned_prefix_hash,
                 repo_map_l0=(
                     self.vault.scrub(self.repo_map_l0)
@@ -3081,7 +3333,7 @@ class HarnessSession:
             self.conn,
             session_id=new_session_id,
             pinned_prefix_hash=self._lane_states[self._active_lane].pinned_prefix_hash,
-            active_mode="coding",
+            active_mode=self.active_mode,
             status="active",
         )
         self.conn.commit()
@@ -3136,6 +3388,8 @@ class HarnessSession:
             return None
         self.last_response_streamed = False
         name, args = parsed
+        if name == "/mode":
+            return self.handle_mode_command(args)
         if name == "/plan":
             self.activate_planner()
             if not args:
@@ -3875,6 +4129,7 @@ class HarnessSession:
                             confirm_fn=self.confirm_fn,
                             epoch_number=current_epoch,
                             lane=self.lane,
+                            mode=self.active_mode,
                         )
                         text = self.vault.scrub(str(result)).text
                         tool_succeeded = True
@@ -4078,6 +4333,7 @@ class HarnessSession:
                 "tier0_saved_tokens_est": self._pending_tier0_saved_tokens_est,
                 "esgl_saved_tokens_est": esgl_saved_tokens_est,
                 "rehydration_count": self._pending_rehydration_count,
+                "execution_mode": self.active_mode,
             }
             base_binding = (
                 self._base_planner_binding
@@ -5152,6 +5408,7 @@ def run_session(
     session_id: str | None = None,
     ledger_path: Path | None = None,
     usage_db_path: Path | None = None,
+    mode: str | None = None,
 ) -> tuple[int, str]:
     """Run a CLI session; separated from Typer so tests can inject a client."""
     console = console or Console()
@@ -5183,6 +5440,7 @@ def run_session(
             session_id=session_id,
             ledger_path=ledger_path,
             usage_db_path=usage_db_path,
+            mode=mode,
         )
         if not interactive:
             session._validate_provider_key_hosts()
@@ -5333,8 +5591,13 @@ def _root(
     session: Optional[str] = typer.Option(
         None, "--session", "-s", help="Resume or set the session id."
     ),
+    mode: Optional[str] = typer.Option(
+        None,
+        "--mode",
+        help="Execution mode: coding, workflow, or multi-agent.",
+    ),
 ) -> None:
-    """Start the single-lane DeltaHarness session."""
+    """Start the DeltaHarness session."""
     if ctx.invoked_subcommand is not None:
         return
     code, _ = run_session(
@@ -5343,6 +5606,7 @@ def _root(
         model_override=model,
         non_interactive=non_interactive,
         session_id=session,
+        mode=mode,
     )
     if code != 0:
         raise typer.Exit(code=code)

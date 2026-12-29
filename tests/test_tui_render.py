@@ -65,10 +65,11 @@ def test_palette_catalog_contains_only_real_commands_and_filters_queries() -> No
         "/explore",
         "/learnings",
         "/model",
+        "/mode",
         "/connect",
         "/exit",
     )
-    assert len(palette.COMMANDS) == len(set(palette.command_names())) == 16
+    assert len(palette.COMMANDS) == len(set(palette.command_names())) == 17
     assert palette.palette_query_for_text("/") == ""
     assert palette.palette_query_for_text("/con") == "con"
     assert palette.palette_query_for_text("/etc/hosts") is None
@@ -801,7 +802,7 @@ def test_render_palette_windows_items_and_marks_selection() -> None:
     assert "/context" in full
     assert "/planner" in full
     assert "/learnings" not in full
-    assert "11 perintah berikutnya" in full
+    assert "12 perintah berikutnya" in full
     assert "› /context" in full
     _assert_supported_glyphs(full)
 
