@@ -54,9 +54,12 @@ _FILE_TOOLS = frozenset(
         "write_file",
         "replace_text",
         "rehydrate_ref",
+        "glob",
+        "list_dir",
+        "delete_file",
     }
 )
-_LOG_TOOLS = frozenset({"shell", "inspect_receipt"})
+_LOG_TOOLS = frozenset({"shell", "inspect_receipt", "websearch", "webfetch"})
 
 
 def classify_tool(name: str) -> str:

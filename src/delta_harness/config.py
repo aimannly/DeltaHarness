@@ -940,7 +940,7 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
                 raise ConfigError(
                     f"{source}: models.worker_free[{index}] must be a string or object"
                 )
-    for section in ("ledger", "runtime", "guard", "memory", "planner_executor", "tool_output", "vault", "tui"):
+    for section in ("ledger", "runtime", "guard", "memory", "planner_executor", "tool_output", "vault", "tui", "tools"):
         value = data.get(section)
         if value is not None and not isinstance(value, dict):
             raise ConfigError(f"{source}: {section} must be an object")

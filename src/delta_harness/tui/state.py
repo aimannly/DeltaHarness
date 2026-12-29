@@ -43,6 +43,11 @@ _TOOL_DETAIL_KEYS: dict[str, tuple[str, ...]] = {
     "ripgrep": ("pattern", "path"),
     "inspect_receipt": ("receipt_id",),
     "rehydrate_ref": ("file_id", "line_range"),
+    "websearch": ("query",),
+    "webfetch": ("url",),
+    "glob": ("pattern", "path"),
+    "list_dir": ("path",),
+    "delete_file": ("path",),
 }
 
 

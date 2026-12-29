@@ -11,7 +11,8 @@ Fitur inti mencakup adapter 9Router dengan streaming/retry/fallback dan telemetr
 ledger SQLite, Action Receipts (`RCPT-XX`), Tier 0 pre-compiler, Local Token Vault
 (termasuk pola TOML kustom), Path Guard, Guard anggaran/loop/konteks, kapsul konteks
 3-layer dengan resume sesi, CLI/TUI dengan Meter Token, AST Zoom Lens (`read_zoom`)
-multi-simbol, `patch_symbol`, `ripgrep`, repo map L0, JIT Rule Injector, laporan
+multi-simbol, `patch_symbol`, `ripgrep`, `glob`/`list_dir`/`delete_file`, serta
+`websearch`/`webfetch` (konfirmasi manual), repo map L0, JIT Rule Injector, laporan
 usage `/usage` (FR-14), kesadaran token/budget (FR-16..20), dual-lane
 Planner–Executor dengan plan approval dan eskalasi (FR-28/29), subagent eksplorasi
 `/explore` (FR-13), handoff/checkpoint via `worker_free` (FR-10/26), serta
@@ -275,7 +276,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**885 passed, 4 skipped** (~7 menit; 4 skip = symlink tidak diizinkan Windows).
+**895 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -303,7 +304,10 @@ uv run delta-harness --help
   mismatch menghasilkan error yang jelas, bukan crash. Riwayat pesan dan pasangan
   tool-call direkonstruksi dari ledger tanpa `insert_session` ganda.
 - Toolset terkunci per sesi: `read_file`, `write_file`, `replace_text`, `shell`,
-  `inspect_receipt`, `rehydrate_ref`, `read_zoom`, `patch_symbol`, `ripgrep`.
+  `inspect_receipt`, `rehydrate_ref`, `read_zoom`, `patch_symbol`, `ripgrep`,
+  `websearch`, `webfetch`, `glob`, `list_dir`, `delete_file`. Alias input yang
+  diterima: `web_search`, `fetch`/`web_fetch`, `list`/`ls`/`list_directory`,
+  `delete`/`delete_path`.
 - Setiap pesan pengguna membuat `task_id` di `.delta_harness/ledger.db`
   (`execution_transcript` + `tasks`). Status task mencakup `active`, `completed`,
   `paused`, dan `cancelled` (termasuk saat `KeyboardInterrupt`/`CancelledError`).
@@ -442,6 +446,25 @@ uv run delta-harness --help
   (fallback regex Python per baris bila tidak ada), menghormati `watcher_ignore`,
   `guard.deny_paths`, `glob`, `case_sensitive`, dan `max_results`, serta menyimpan
   output besar sebagai receipt `RCPT-XX` setelah discrub vault.
+- **`glob` / `list_dir`**: navigasi workspace read-only (`glob` menerima pola relatif
+  seperti `**/*.py`; `list_dir` menandai direktori dengan `/` dan mendukung
+  `recursive`). Keduanya memakai Path Guard, menghormati `watcher_ignore` dan
+  `guard.deny_paths`, memangkas symlink/junction, serta membatasi hasil
+  (`max_results` <= 5000) dengan receipt untuk output besar.
+- **`delete_file`**: menghapus file workspace tanpa konfirmasi hanya untuk path
+  normal; direktori (selalu) dan path terproteksi meminta konfirmasi manual.
+  Path deny/never-write/`../`/absolut di luar workspace ditolak, workspace root
+  ditolak, symlink/junction tidak pernah dihapus atau ditelusuri, dan tree yang
+  memuat link ditolak. Registry File Ledger dibersihkan lewat `forget_path`.
+- **`websearch` / `webfetch`**: pencarian web (default endpoint HTML DuckDuckGo,
+  bisa diatur lewat `tools.websearch.endpoint`) dan pengambilan konten publik
+  `http(s)`. Karena belum ada sandbox jaringan/allowlist, keduanya **selalu**
+  meminta konfirmasi manual. Query/URL/respons discrub vault; URL lokal/privat/
+  link-local dan hasil DNS privat ditolak (SSRF guard), redirect divalidasi ulang
+  (maks 3), ukuran/waktu dibatasi, HTML dikonversi ke teks, dan output besar
+  menjadi receipt `RCPT-XX`. Catatan: resolusi DNS validasi dan koneksi HTTP
+  masih terpisah sehingga perlindungan DNS rebinding belum sempurna; jangan
+  gunakan untuk URL yang tidak dipercaya tanpa allowlist jaringan.
 - **Repo Map L0**: ringkasan deterministik isi workspace (export/class/signature,
   heading Markdown, key JSON) yang discrub vault, mengecualikan pola
   `watcher_ignore` dan `guard.deny_paths`, disimpan di `epoch_snapshots.repo_map_l0`, dan tampil
@@ -656,7 +679,9 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   fase ini. FR-21 (`/mode`) dan FR-22 (Workflow Runner + strict validator)
   sudah tersedia, tetapi mode `workflow` tetap nonaktif/fail-closed sampai
   sandbox OS dan allowlist jaringan tersedia; `http_request` dan tool mode
-  non-coding lain belum dieksekusi (`not_implemented`).
+  non-coding lain belum dieksekusi (`not_implemented`). Tool coding
+  `websearch`/`webfetch` sudah dapat dipakai dengan konfirmasi manual, tetapi
+  belum memakai allowlist jaringan maupun pinning DNS-ke-IP.
 - **FR-23 (v0.6) — Multi-Agent Blackboard & File Mutex Lock** belum ada; mode
   `multi-agent` sudah dapat dipilih dengan toolset terisolasi, tetapi
   `spawn_subagent`/`blackboard_*`/`merge_artifacts` masih `not_implemented`.
@@ -842,7 +867,7 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 | `src/delta_harness/awareness.py` | `/context`, PreSendEstimator, CacheBreakAlarm, budget warning, TaskTokenSummary (FR-16..20) |
 | `src/delta_harness/ledger/` | Skema + helper SQLite (`ledger.db`, `global_usage.db`), kapsul 3-layer, epoch flush, File Ledger |
 | `src/delta_harness/compiler/` | Local Token Vault, Tier 0 pre-compiler, `repo_map` L0, `jit_rules`, helper ignore/glob |
-| `src/delta_harness/tools/` | `path_guard`, `receipts`, `files`, `shell`, `schemas`, `ast_zoom`, `read_zoom`, `patch_symbol`, `ripgrep` |
+| `src/delta_harness/tools/` | `path_guard`, `receipts`, `files`, `shell`, `schemas`, `ast_zoom`, `read_zoom`, `patch_symbol`, `ripgrep`, `workspace`, `web` |
 | `src/delta_harness/guard.py` | FR-11: budget, loop guard, pagar konteks, normalisasi error |
 | `src/delta_harness/cli.py` | CLI/TUI single-lane, resume sesi, Meter Token, `/usage`, `/context`, export |
 | `src/delta_harness/tui/` | Delta Cockpit Textual opsional: events, adapter, reducer, palette, render, keymap, search, app (Tahap A + B + C) |

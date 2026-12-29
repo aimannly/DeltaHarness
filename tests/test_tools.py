@@ -974,6 +974,11 @@ def test_tool_schemas_cover_locked_toolset() -> None:
         "read_zoom",
         "patch_symbol",
         "ripgrep",
+        "websearch",
+        "webfetch",
+        "glob",
+        "list_dir",
+        "delete_file",
     )
     for schema in schemas:
         assert schema["type"] == "function"

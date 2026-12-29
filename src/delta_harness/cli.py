@@ -76,7 +76,10 @@ from delta_harness.tools import (
     PLANNER_TOOL_NAMES,
     FileRefNotFound,
     ToolError,
+    delete_path,
+    glob_files,
     inspect_receipt,
+    list_dir,
     patch_symbol,
     planner_tool_schemas,
     read_file,
@@ -86,6 +89,8 @@ from delta_harness.tools import (
     ripgrep,
     shell,
     tool_schemas,
+    webfetch,
+    websearch,
     write_file,
 )
 from delta_harness.tools.base import default_confirm
@@ -146,6 +151,15 @@ def build_system_prompt(
         guidance.append("Prefer read_zoom (L0/L1/L2) to inspect large source files")
     if "ripgrep" in visible:
         guidance.append("use ripgrep for broad read-only search")
+    if "glob" in visible or "list_dir" in visible:
+        guidance.append(
+            "use glob/list_dir to discover workspace files and directories"
+        )
+    if "websearch" in visible or "webfetch" in visible:
+        guidance.append(
+            "websearch/webfetch are available for public web lookups and need "
+            "manual confirmation"
+        )
     if "patch_symbol" in visible:
         guidance.append("use patch_symbol for symbol-scoped edits")
     if guidance:
@@ -165,6 +179,11 @@ def build_system_prompt(
         )
     else:
         parts.append("Protected files require manual user confirmation.")
+    if "delete_file" in visible:
+        parts.append(
+            "delete_file requires manual confirmation for non-empty directories "
+            "and protected paths."
+        )
     parts.append("Never repeat the same failing action three times.")
     return " ".join(parts)
 
@@ -590,6 +609,18 @@ def _planner_guard(config: Mapping[str, Any], lane: str, name: str) -> None:
             )
 
 
+TOOL_NAME_ALIASES: dict[str, str] = {
+    "fetch": "webfetch",
+    "web_fetch": "webfetch",
+    "web_search": "websearch",
+    "list": "list_dir",
+    "ls": "list_dir",
+    "list_directory": "list_dir",
+    "delete": "delete_file",
+    "delete_path": "delete_file",
+}
+
+
 def execute_tool_call(
     name: str,
     arguments: Mapping[str, Any],
@@ -606,6 +637,10 @@ def execute_tool_call(
     mode: str = "coding",
 ) -> str:
     """Dispatch one mode-scoped tool call; raises ToolError on failure."""
+    raw_name = str(name)
+    alias = TOOL_NAME_ALIASES.get(raw_name.strip().lower())
+    if alias is not None:
+        name = alias
     try:
         normalized_mode = modes.normalize_mode(mode)
     except modes.ModeError as exc:
@@ -623,7 +658,7 @@ def execute_tool_call(
         )
     if name not in LOCKED_TOOL_NAMES:
         raise ToolError(f"unknown or unlocked tool: {name}", code="unknown_tool")
-    if name in denied_tool_names(config):
+    if name in denied_tool_names(config) or raw_name in denied_tool_names(config):
         raise ToolError(
             f"tool {name!r} is denied by configuration", code="tool_denied"
         )
@@ -828,6 +863,137 @@ def execute_tool_call(
             session_id=session_id,
             config=config,
             workspace=workspace,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "websearch":
+        query = _arg_str(arguments, "query")
+        assert query is not None
+        max_results = _arg_int(arguments, "max_results", default=5) or 5
+        if max_results > 10:
+            raise ToolError(
+                "argument 'max_results' must be <= 10",
+                code="invalid_arguments",
+            )
+        timeout_sec = _arg_int(arguments, "timeout_sec", default=15) or 15
+        if timeout_sec > 60:
+            raise ToolError(
+                "argument 'timeout_sec' must be <= 60",
+                code="invalid_arguments",
+            )
+        return websearch(
+            query,
+            max_results=max_results,
+            timeout_sec=timeout_sec,
+            guard=path_guard,
+            vault=vault,
+            conn=conn,
+            session_id=session_id,
+            config=config,
+            workspace=workspace,
+            confirm_fn=confirm_fn,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "webfetch":
+        url = _arg_str(arguments, "url")
+        assert url is not None
+        timeout_sec = _arg_int(arguments, "timeout_sec", default=15) or 15
+        if timeout_sec > 60:
+            raise ToolError(
+                "argument 'timeout_sec' must be <= 60",
+                code="invalid_arguments",
+            )
+        max_bytes = _arg_int(arguments, "max_bytes", default=200_000) or 200_000
+        if max_bytes > 1_000_000:
+            raise ToolError(
+                "argument 'max_bytes' must be <= 1000000",
+                code="invalid_arguments",
+            )
+        return webfetch(
+            url,
+            timeout_sec=timeout_sec,
+            max_bytes=max_bytes,
+            guard=path_guard,
+            vault=vault,
+            conn=conn,
+            session_id=session_id,
+            config=config,
+            workspace=workspace,
+            confirm_fn=confirm_fn,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "glob":
+        pattern = _arg_str(arguments, "pattern")
+        assert pattern is not None
+        path = _arg_str(arguments, "path", required=False) or "."
+        max_results = _arg_int(arguments, "max_results", default=500) or 500
+        if max_results > 5000:
+            raise ToolError(
+                "argument 'max_results' must be <= 5000",
+                code="invalid_arguments",
+            )
+        return glob_files(
+            pattern,
+            path,
+            max_results=max_results,
+            guard=path_guard,
+            vault=vault,
+            conn=conn,
+            session_id=session_id,
+            config=config,
+            workspace=workspace,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "list_dir":
+        path = _arg_str(arguments, "path")
+        assert path is not None
+        raw_recursive = arguments.get("recursive", False)
+        if not isinstance(raw_recursive, bool):
+            raise ToolError(
+                "argument 'recursive' must be a boolean",
+                code="invalid_arguments",
+            )
+        max_results = _arg_int(arguments, "max_results", default=500) or 500
+        if max_results > 5000:
+            raise ToolError(
+                "argument 'max_results' must be <= 5000",
+                code="invalid_arguments",
+            )
+        return list_dir(
+            path,
+            recursive=raw_recursive,
+            max_results=max_results,
+            guard=path_guard,
+            vault=vault,
+            conn=conn,
+            session_id=session_id,
+            config=config,
+            workspace=workspace,
+            epoch_number=epoch_number,
+            lane=lane,
+        )
+    if name == "delete_file":
+        path = _arg_str(arguments, "path")
+        assert path is not None
+        raw_recursive = arguments.get("recursive", False)
+        if not isinstance(raw_recursive, bool):
+            raise ToolError(
+                "argument 'recursive' must be a boolean",
+                code="invalid_arguments",
+            )
+        return delete_path(
+            path,
+            recursive=raw_recursive,
+            guard=path_guard,
+            vault=vault,
+            config=config,
+            workspace=workspace,
+            confirm_fn=confirm_fn,
+            conn=conn,
+            session_id=session_id,
             epoch_number=epoch_number,
             lane=lane,
         )

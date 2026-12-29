@@ -29,14 +29,21 @@ from delta_harness.tools.schemas import (
     LOCKED_TOOL_NAMES,
     PLANNER_ALLOWED_LEVELS,
     PLANNER_TOOL_NAMES,
+    delete_file_schema,
+    glob_schema,
+    list_dir_schema,
     patch_symbol_schema,
     planner_tool_schemas,
     read_zoom_schema,
     rehydrate_ref_schema,
     ripgrep_schema,
     tool_schemas,
+    webfetch_schema,
+    websearch_schema,
 )
 from delta_harness.tools.shell import shell
+from delta_harness.tools.web import webfetch, websearch
+from delta_harness.tools.workspace import delete_path, glob_files, list_dir
 
 __all__ = [
     "ConfirmFn",
@@ -54,7 +61,13 @@ __all__ = [
     "ToolDenied",
     "ToolError",
     "create_receipt",
+    "delete_file_schema",
+    "delete_path",
+    "glob_files",
+    "glob_schema",
     "inspect_receipt",
+    "list_dir",
+    "list_dir_schema",
     "open_verified",
     "patch_symbol",
     "patch_symbol_schema",
@@ -69,5 +82,9 @@ __all__ = [
     "ripgrep_schema",
     "shell",
     "tool_schemas",
+    "webfetch",
+    "webfetch_schema",
+    "websearch",
+    "websearch_schema",
     "write_file",
 ]

@@ -1562,7 +1562,7 @@ def test_unknown_tool_invalid_args_and_missing_receipt_are_structured(
 ) -> None:
     fake = FakeClient(
         [
-            make_result(tool_calls=[make_tool_call("c1", "delete_file", {"path": "x"})]),
+            make_result(tool_calls=[make_tool_call("c1", "not_a_tool", {"path": "x"})]),
             make_result(tool_calls=[make_tool_call("c2", "read_file", {})]),
             make_result(
                 tool_calls=[
@@ -1587,7 +1587,7 @@ def test_unknown_tool_invalid_args_and_missing_receipt_are_structured(
     ]
     assert all(p["ok"] is False for p in payloads)
     assert [p["tool"] for p in payloads] == [
-        "delete_file",
+        "not_a_tool",
         "read_file",
         "inspect_receipt",
     ]

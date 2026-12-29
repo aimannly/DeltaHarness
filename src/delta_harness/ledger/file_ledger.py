@@ -37,6 +37,7 @@ __all__ = [
     "estimate_tokens",
     "hash_text",
     "invalidate_active_context",
+    "forget_path",
     "record_rehydrate",
     "register_or_check",
     "register_zoom_or_check",
@@ -936,6 +937,26 @@ def record_rehydrate(
     )
     conn.commit()
     return result
+
+
+def forget_path(
+    conn: sqlite3.Connection,
+    session_id: str,
+    path: str | os.PathLike[str],
+    *,
+    vault: LocalTokenVault | None = None,
+    commit: bool = True,
+) -> int:
+    """Remove a deleted path from the session registry (cascades ledger rows)."""
+    canonical = _canonical_path(path)
+    stored = vault.scrub(canonical).text if vault is not None else canonical
+    cursor = conn.execute(
+        "DELETE FROM file_registry WHERE session_id = ? AND canonical_path = ?",
+        (session_id, stored),
+    )
+    if commit:
+        conn.commit()
+    return int(cursor.rowcount or 0)
 
 
 def invalidate_active_context(

@@ -86,3 +86,51 @@ def ephemeral_ledger(session_id: str = "ephemeral") -> sqlite3.Connection:
     db.insert_session(conn, session_id=session_id, pinned_prefix_hash="ephemeral")
     conn.commit()
     return conn
+
+
+def bounded_tool_output(
+    raw_output: str,
+    *,
+    config: Mapping[str, Any] | None,
+    vault: Any,
+    conn: sqlite3.Connection | None,
+    session_id: str,
+    tool_name: str,
+    command_or_target: str | Any,
+    epoch_number: int = 1,
+    lane: str = "executor",
+    turn_id: int | None = None,
+    exit_code: int = 0,
+) -> str:
+    """Scrub output and convert oversized text into an RCPT-XX pointer."""
+    if not raw_output:
+        return ""
+    max_lines, max_bytes = tool_limits(config)
+    line_count = len(raw_output.splitlines())
+    byte_count = len(raw_output.encode("utf-8"))
+    if line_count <= max_lines and byte_count <= max_bytes:
+        return vault.scrub(raw_output).text
+    from delta_harness.tools import receipts
+
+    owned = False
+    receipt_conn = conn
+    if receipt_conn is None:
+        receipt_conn = ephemeral_ledger(session_id)
+        owned = True
+    try:
+        receipt = receipts.create_receipt(
+            receipt_conn,
+            vault,
+            session_id=session_id,
+            tool_name=tool_name,
+            command_or_target=command_or_target,
+            raw_output=raw_output,
+            exit_code=exit_code,
+            epoch_number=epoch_number,
+            lane=lane,
+            turn_id=turn_id,
+        )
+    finally:
+        if owned:
+            receipt_conn.close()
+    return receipt.pointer

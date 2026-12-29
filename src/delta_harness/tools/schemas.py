@@ -14,6 +14,11 @@ LOCKED_TOOL_NAMES: tuple[str, ...] = (
     "read_zoom",
     "patch_symbol",
     "ripgrep",
+    "websearch",
+    "webfetch",
+    "glob",
+    "list_dir",
+    "delete_file",
 )
 
 # Strictly read-only exploration toolset exposed to the Planner lane.  The
@@ -211,6 +216,166 @@ def patch_symbol_schema() -> dict[str, Any]:
     }
 
 
+def websearch_schema() -> dict[str, Any]:
+    """Schema for the confirmed read-only web search tool."""
+    return {
+        "name": "websearch",
+        "description": (
+            "Search the public web for current information (requires manual "
+            "confirmation; output is bounded and scrubbed)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "description": "Maximum search results (default 5).",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 60,
+                    "description": "Request timeout in seconds (default 15).",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def webfetch_schema() -> dict[str, Any]:
+    """Schema for the confirmed read-only public URL fetch tool."""
+    return {
+        "name": "webfetch",
+        "description": (
+            "Fetch public http(s) text content (requires manual confirmation; "
+            "blocks local/private hosts, revalidates redirects, strips HTML, "
+            "bounds response size and scrubs secrets)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Public http(s) URL to fetch.",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 60,
+                    "description": "Request timeout in seconds (default 15).",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1024,
+                    "maximum": 1000000,
+                    "description": "Maximum response bytes to read (default 200000).",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def glob_schema() -> dict[str, Any]:
+    """Schema for the read-only workspace glob tool."""
+    return {
+        "name": "glob",
+        "description": (
+            "Find workspace files matching a relative glob pattern (e.g. "
+            "**/*.py). Skips ignored/denied paths and symlinks/junctions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Workspace-relative glob pattern.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Optional directory relative to workspace (default .).",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5000,
+                    "description": "Maximum paths to return (default 500).",
+                },
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def list_dir_schema() -> dict[str, Any]:
+    """Schema for the read-only workspace directory listing tool."""
+    return {
+        "name": "list_dir",
+        "description": (
+            "List files and directories under a workspace path (directories "
+            "end with /). Skips ignored/denied paths and symlinks/junctions."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Directory relative to workspace (use . for root).",
+                },
+                "recursive": {
+                    "type": "boolean",
+                    "description": "List descendants recursively (default false).",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5000,
+                    "description": "Maximum entries to return (default 500).",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def delete_file_schema() -> dict[str, Any]:
+    """Schema for the destructive workspace delete tool."""
+    return {
+        "name": "delete_file",
+        "description": (
+            "Delete a workspace file (or directory with recursive=true). "
+            "Requires manual confirmation for directories and protected paths; "
+            "refuses workspace root, symlinks/junctions, and denied paths."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File or directory path relative to workspace.",
+                },
+                "recursive": {
+                    "type": "boolean",
+                    "description": "Allow deleting a non-empty directory tree (default false).",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    }
+
+
 def tool_schemas() -> list[dict[str, Any]]:
     """Return the locked toolset in OpenAI function-calling format."""
     tools: list[dict[str, Any]] = [
@@ -302,6 +467,26 @@ def tool_schemas() -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": ripgrep_schema(),
+        },
+        {
+            "type": "function",
+            "function": websearch_schema(),
+        },
+        {
+            "type": "function",
+            "function": webfetch_schema(),
+        },
+        {
+            "type": "function",
+            "function": glob_schema(),
+        },
+        {
+            "type": "function",
+            "function": list_dir_schema(),
+        },
+        {
+            "type": "function",
+            "function": delete_file_schema(),
         },
     ]
     return tools
