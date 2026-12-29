@@ -127,6 +127,11 @@ class UsageEvent:
     cost_unknown: bool
     currency: ScrubbedText
     meter_lines: tuple[ScrubbedText, ...] = ()
+    cache_status: ScrubbedText | None = None
+    cache_ttl_seconds: int | None = None
+    cache_ttl_label: ScrubbedText | None = None
+    cache_ttl_api: ScrubbedText | None = None
+    cache_expires_at: float | None = None
 
 
 @dataclass(frozen=True)

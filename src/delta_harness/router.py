@@ -27,6 +27,7 @@ from typing import Any
 
 import httpx
 
+from delta_harness import cache_ttl
 from delta_harness.auth import api_key_ref_kind, ensure_host_approval
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import load_config
@@ -164,6 +165,10 @@ class ModelBinding:
     gateway_version: str | None = None
     anthropic_version: str | None = None
     prompt_caching: bool = True
+    cache_ttl_seconds: int = 300
+    cache_ttl_label: str = "5m"
+    cache_ttl_api: str = "client_assumed"
+    cache_ttl_value: str | None = None
     official_hosts: tuple[str, ...] = ()
     fallback_provider_key: str | None = None
 
@@ -182,6 +187,11 @@ class UsageMetrics:
     cost_usd_est: float | None = None
     buffer_clamped: bool = False
     t_miss: int | None = None
+    cache_ttl_seconds: int | None = None
+    cache_ttl_label: str | None = None
+    cache_ttl_api: str | None = None
+    cache_expires_at: float | None = None
+    cache_status: str = "unknown"
 
 
 @dataclass
@@ -238,6 +248,26 @@ class ChatResult:
     @property
     def cost_usd_est(self) -> float | None:
         return self.usage.cost_usd_est
+
+    @property
+    def cache_status(self) -> str:
+        return self.usage.cache_status
+
+    @property
+    def cache_ttl_seconds(self) -> int | None:
+        return self.usage.cache_ttl_seconds
+
+    @property
+    def cache_ttl_label(self) -> str | None:
+        return self.usage.cache_ttl_label
+
+    @property
+    def cache_ttl_api(self) -> str | None:
+        return self.usage.cache_ttl_api
+
+    @property
+    def cache_expires_at(self) -> float | None:
+        return self.usage.cache_expires_at
 
 
 def _provider_for(model_id: str) -> str:
@@ -352,6 +382,10 @@ def _make_binding(
         gateway_version=spec.gateway_version,
         anthropic_version=spec.anthropic_version,
         prompt_caching=spec.prompt_caching,
+        cache_ttl_seconds=spec.cache_ttl_seconds,
+        cache_ttl_label=spec.cache_ttl_label,
+        cache_ttl_api=spec.cache_ttl_api,
+        cache_ttl_value=spec.cache_ttl_value,
         official_hosts=spec.official_hosts,
         fallback_provider_key=fallback_provider_key,
     )
@@ -1022,6 +1056,10 @@ class NineRouterClient:
                 gateway_version=binding.gateway_version,
                 anthropic_version=binding.anthropic_version,
                 prompt_caching=binding.prompt_caching,
+                cache_ttl_seconds=binding.cache_ttl_seconds,
+                cache_ttl_label=binding.cache_ttl_label,
+                cache_ttl_api=binding.cache_ttl_api,
+                cache_ttl_value=binding.cache_ttl_value,
                 official_hosts=binding.official_hosts,
                 legacy_gateway=not _has_providers(self.config),
             )
@@ -1332,6 +1370,7 @@ class NineRouterClient:
     def _anthropic_tools(
         tools: list[dict[str, Any]] | None,
         prompt_caching: bool,
+        cache_ttl_value: str | None = None,
     ) -> list[dict[str, Any]] | None:
         if tools is None:
             return None
@@ -1355,7 +1394,10 @@ class NineRouterClient:
             )
         if converted and prompt_caching:
             last = dict(converted[-1])
-            last["cache_control"] = {"type": "ephemeral"}
+            cache_control: dict[str, str] = {"type": "ephemeral"}
+            if cache_ttl_value:
+                cache_control["ttl"] = str(cache_ttl_value)
+            last["cache_control"] = cache_control
             converted[-1] = last
         return converted or None
 
@@ -1408,16 +1450,29 @@ class NineRouterClient:
         body["max_tokens"] = int(effective_max_tokens)
         if temperature is not None:
             body["temperature"] = temperature
+        caching_enabled = bool(
+            binding.prompt_caching if prompt_caching is None else prompt_caching
+        )
+        anthropic_ttl = (
+            binding.cache_ttl_value
+            if binding.cache_ttl_api == "anthropic_ttl"
+            else None
+        )
         anthropic_tools = self._anthropic_tools(
-            tools, bool(binding.prompt_caching if prompt_caching is None else prompt_caching)
+            tools,
+            caching_enabled,
+            cache_ttl_value=anthropic_ttl,
         )
         if anthropic_tools is not None:
             body["tools"] = _scrub_value(anthropic_tools, self.vault)
         choice = self._anthropic_tool_choice(tool_choice)
         if choice is not None:
             body["tool_choice"] = choice
-        if bool(binding.prompt_caching if prompt_caching is None else prompt_caching):
-            body["cache_control"] = {"type": "ephemeral"}
+        if caching_enabled:
+            cache_control: dict[str, str] = {"type": "ephemeral"}
+            if anthropic_ttl:
+                cache_control["ttl"] = str(anthropic_ttl)
+            body["cache_control"] = cache_control
         if extra_body:
             for key, value in extra_body.items():
                 body[key] = _scrub_value(value, self.vault)
@@ -1466,6 +1521,13 @@ class NineRouterClient:
             body["tools"] = _scrub_value(tools, self.vault)
         if tool_choice is not None:
             body["tool_choice"] = _scrub_value(tool_choice, self.vault)
+        if binding.prompt_caching:
+            if binding.cache_ttl_api == "openai_retention" and binding.cache_ttl_value:
+                body["prompt_cache_retention"] = str(binding.cache_ttl_value)
+            elif binding.cache_ttl_api == "openai_options" and binding.cache_ttl_value:
+                body["prompt_cache_options"] = {
+                    "ttl": str(binding.cache_ttl_value)
+                }
         effective_reasoning = (
             binding.reasoning_effort
             if reasoning_effort is None
@@ -2453,6 +2515,7 @@ class NineRouterClient:
             extra_body=extra_body,
             reasoning_effort=reasoning_effort,
         )
+        request_started_at = time.time()
         if stream:
             (
                 content,
@@ -2525,6 +2588,15 @@ class NineRouterClient:
             buffer_tokens=self._buffer_for_binding(binding),
             gateway_version=self._gateway_version_for_binding(binding),
             protocol=spec.protocol,
+        )
+        usage = cache_ttl.apply_usage_cache_ttl(
+            usage,
+            protocol=spec.protocol,
+            prompt_caching=binding.prompt_caching,
+            ttl_seconds=binding.cache_ttl_seconds,
+            ttl_label=binding.cache_ttl_label,
+            ttl_api=binding.cache_ttl_api,
+            request_started_at=request_started_at,
         )
         provider_name = (
             _provider_for(str(model_name or binding.model_id))

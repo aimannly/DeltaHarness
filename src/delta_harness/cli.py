@@ -24,6 +24,7 @@ from rich.panel import Panel
 from delta_harness import (
     __version__,
     awareness,
+    cache_ttl,
     modes,
     onboarding,
     usage as usage_mod,
@@ -263,6 +264,11 @@ class MeterState:
     total_cached: int = 0
     total_output: int = 0
     last_usage_status: str = "unknown"
+    cache_status: str = "unknown"
+    cache_ttl_seconds: int | None = None
+    cache_ttl_label: str | None = None
+    cache_ttl_api: str | None = None
+    cache_expires_at: float | None = None
     _last_usage: Any = field(default=None, repr=False)
 
     def pricing_for(self) -> Mapping[str, Any] | None:
@@ -334,6 +340,7 @@ class MeterState:
         self._last_usage = usage
         status = str(getattr(usage, "usage_status", "unknown"))
         self.last_usage_status = status
+        self._sync_cache_ttl_state(usage)
         if status in ("unknown", "failed"):
             self.cost_unknown = True
         else:
@@ -348,7 +355,47 @@ class MeterState:
             self.total_output += int(usage.output_tokens or 0)
         self.guard.add_usage(usage, estimate_tokens=estimate_tokens)
 
-    def lines(self, usage: Any | None = None) -> list[str]:
+    def _sync_cache_ttl_state(self, usage: Any | None) -> None:
+        if usage is None:
+            return
+        self.cache_status = str(
+            getattr(usage, "cache_status", self.cache_status) or "unknown"
+        )
+        self.cache_ttl_seconds = getattr(usage, "cache_ttl_seconds", None)
+        self.cache_ttl_label = getattr(usage, "cache_ttl_label", None)
+        self.cache_ttl_api = getattr(usage, "cache_ttl_api", None)
+        self.cache_expires_at = getattr(usage, "cache_expires_at", None)
+
+    def cache_ttl_line(
+        self, usage: Any | None = None, *, now: float | None = None
+    ) -> str:
+        source = usage if usage is not None else self._last_usage
+        if source is not None:
+            status = str(
+                getattr(source, "cache_status", self.cache_status) or "unknown"
+            )
+            ttl_seconds = getattr(source, "cache_ttl_seconds", self.cache_ttl_seconds)
+            label = getattr(source, "cache_ttl_label", self.cache_ttl_label)
+            api = getattr(source, "cache_ttl_api", self.cache_ttl_api)
+            expires_at = getattr(source, "cache_expires_at", self.cache_expires_at)
+        else:
+            status = self.cache_status
+            ttl_seconds = self.cache_ttl_seconds
+            label = self.cache_ttl_label
+            api = self.cache_ttl_api
+            expires_at = self.cache_expires_at
+        return cache_ttl.format_cache_ttl_detail(
+            status=status,
+            ttl_seconds=ttl_seconds,
+            label=label,
+            api=api,
+            expires_at=expires_at,
+            now=now,
+        )
+
+    def lines(
+        self, usage: Any | None = None, *, now: float | None = None
+    ) -> list[str]:
         if usage is None:
             usage = self._last_usage
         input_tokens = getattr(usage, "input_tokens", None) if usage is not None else None
@@ -371,6 +418,7 @@ class MeterState:
         lines = [
             context_line,
             f"Cache hit: {ratio}",
+            self.cache_ttl_line(usage, now=now),
             f"Turn: {self.guard.turns_used} / {self.guard.max_turns_per_task}",
             f"Budget tugas: {budget_text} / {self.guard.max_tokens_per_task} token",
         ]

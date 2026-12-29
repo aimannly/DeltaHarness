@@ -113,6 +113,8 @@ mempertahankan komentar JSONC.
       "type": "openai-compatible",
       "base_url": "https://api.openai.com/v1",
       "api_key": "{env:OPENAI_API_KEY}",
+      // opsional: "in_memory"/"24h" (prompt_cache_retention) atau "30m"/"12h" (prompt_cache_options.ttl)
+      // "prompt_cache_ttl": "24h",
     },
     "anthropic": {
       "preset": "anthropic",
@@ -121,6 +123,7 @@ mempertahankan komentar JSONC.
       "api_key": "{env:ANTHROPIC_API_KEY}",
       "anthropic_version": "2023-06-01", // opsional, default ini
       "prompt_caching": true, // cache_control pada system/tools
+      "prompt_cache_ttl": "5m", // "5m" (default) atau "1h"; dikirim sebagai cache_control.ttl
       "gateway_prompt_buffer_tokens": 0, // default non-9Router = 0
     },
     "gemini": {
@@ -217,7 +220,30 @@ Perilaku penting:
   `cache_write_tokens`/`t_miss`.
 - **Prompt caching Anthropic**: `prompt_caching: false` dapat mematikannya;
   request non-stream/stream, tool use, dan normalisasi `stop_reason`/`usage`
-  ditangani adapter native.
+  ditangani adapter native. `prompt_cache_ttl` (`"5m"` default atau `"1h"`)
+  dikirim sebagai `cache_control: {"type": "ephemeral", "ttl": ...}` pada
+  request dan tool terakhir yang memakai cache.
+- **Prompt cache TTL & hitung mundur**:
+  - **Anthropic SDK**: `prompt_cache_ttl` menerima `"5m"` (300 dtk) atau
+    `"1h"` (3600 dtk); TTL eksplisit dikirim di `cache_control.ttl`.
+  - **OpenAI SDK / OpenAI-compatible**: `prompt_cache_ttl: "in_memory"` atau
+    `"24h"` dikirim sebagai `prompt_cache_retention`; `"30m"`/`"12h"` dikirim
+    sebagai `prompt_cache_options: {"ttl": ...}`. Tanpa konfigurasi, field
+    OpenAI tidak dikirim (kompatibilitas 9Router/DeepSeek/custom tetap terjaga)
+    dan countdown memakai default lokal yang ditandai `estimasi` (DeepSeek 65
+    dtk, OpenAI-compatible lain 5 menit). Durasi generik seperti `"2m"`/`"65s"`
+    hanya dipakai untuk countdown lokal. Config legacy `gateway` dapat memakai
+    `gateway.prompt_cache_ttl` atau `runtime.prompt_cache_ttl`.
+  - **Hitung mundur**: setiap response menghitung `cache_expires_at` dari waktu
+    mulai request yang menulis atau membaca cache (hit/write me-refresh TTL;
+    cache read/write = 0 berarti `cache miss`). Meter CLI menampilkan
+    `Cache TTL: MM:SS tersisa (...)`, lalu `Cache TTL: 00:00 (habis -> cache
+    miss)` saat kedaluwarsa; status bar TUI menampilkan countdown live di
+    samping persentase cache (mis. `cache 71% 04:32`) dan berubah menjadi
+    `cache 71% miss` saat habis. Untuk provider tanpa jaminan TTL eksplisit,
+    countdown bersifat estimasi lokal dan bisa lebih cepat/lebih lambat dari
+    eviction provider sebenarnya. `prompt_caching: false` menampilkan
+    `nonaktif`/`off` dan tidak mengirim cache control.
 - **Persetujuan host**: `{env:...}`/`{auth:...}` untuk host non-resmi (bukan
   host official preset/localhost) meminta persetujuan sekali per proyek dan
   disimpan di file global `~/.delta_harness/trusted_hosts.json` yang terikat ke
@@ -249,7 +275,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**870 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
+**885 passed, 4 skipped** (~7 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -345,6 +371,10 @@ uv run delta-harness --help
   (mis. `openrouter:proxy.example.test`, `9router:localhost:20128`), bukan
   label `9router:` tetap; provider/host yang belum terhubung tampil
   `belum terhubung`.
+- **Cache TTL live**: status bar TUI menampilkan sisa umur cache
+  (`cache 71% 04:32`) dan menghitung mundur saat idle; ketika habis teks
+  berubah menjadi `cache 71% miss` (detail lengkap di Inspector Usage dan Meter
+  Token CLI).
 - Output streaming selalu discrub vault; token yang berpotensi menjadi bagian
   secret ditahan sampai aman, sehingga secret yang terpecah antar-chunk tidak
   bocor ke konsol.
@@ -807,6 +837,7 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 | `src/delta_harness/router.py` | Adapter 9Router + provider OpenAI-compatible/Anthropic native: streaming/SSE, retry/fallback, normalisasi usage, redaksi error, telemetri FR-05 |
 | `src/delta_harness/usage.py` | Laporan usage 1/7/14/30 hari, estimasi biaya & kurs, teks/CSV (FR-14) |
 | `src/delta_harness/modes.py` | FR-21: katalog mode eksekusi, toolset terisolasi per mode, prompt mode |
+| `src/delta_harness/cache_ttl.py` | Kebijakan cache TTL Anthropic/OpenAI-compatible + hitung mundur sampai cache miss |
 | `src/delta_harness/workflow.py` | FR-22: status runtime fail-closed, strict JSON parser/schema validator, WorkflowRunner |
 | `src/delta_harness/awareness.py` | `/context`, PreSendEstimator, CacheBreakAlarm, budget warning, TaskTokenSummary (FR-16..20) |
 | `src/delta_harness/ledger/` | Skema + helper SQLite (`ledger.db`, `global_usage.db`), kapsul 3-layer, epoch flush, File Ledger |

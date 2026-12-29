@@ -248,6 +248,11 @@ class CockpitState:
     currency: str = "IDR"
     context_tokens: int | None = None
     cache_ratio: float | None = None
+    cache_status: str = "unknown"
+    cache_ttl_seconds: int | None = None
+    cache_ttl_label: str = ""
+    cache_ttl_api: str = ""
+    cache_expires_at: float | None = None
     last_failed: bool = False
     last_turn_ok: bool | None = None
     turn_counter: int = 0
@@ -670,6 +675,29 @@ class CockpitState:
             self.budget_lines = [
                 _text(line, field_name="meter_lines") for line in event.meter_lines
             ]
+            self.cache_status = (
+                _text(event.cache_status, field_name="cache_status")
+                if event.cache_status is not None
+                else "unknown"
+            )
+            self.cache_ttl_seconds = (
+                int(event.cache_ttl_seconds)
+                if event.cache_ttl_seconds is not None
+                else None
+            )
+            self.cache_ttl_label = (
+                _optional_text(event.cache_ttl_label, field_name="cache_ttl_label")
+                or ""
+            )
+            self.cache_ttl_api = (
+                _optional_text(event.cache_ttl_api, field_name="cache_ttl_api")
+                or ""
+            )
+            self.cache_expires_at = (
+                float(event.cache_expires_at)
+                if event.cache_expires_at is not None
+                else None
+            )
             return self
 
         if isinstance(event, ev.EpochFlushEvent):

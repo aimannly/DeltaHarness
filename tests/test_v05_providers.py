@@ -262,7 +262,11 @@ def test_anthropic_non_stream_request_headers_body_and_cache_usage(
     assert request["messages"] == [{"role": "user", "content": "hello"}]
     assert request["tools"][0]["name"] == "read_file"
     assert request["tools"][0]["input_schema"]["type"] == "object"
-    assert request["cache_control"] == {"type": "ephemeral"}
+    assert request["cache_control"] == {"type": "ephemeral", "ttl": "5m"}
+    assert request["tools"][0]["cache_control"] == {
+        "type": "ephemeral",
+        "ttl": "5m",
+    }
     headers = headers_seen[0]
     assert headers.get("x-api-key") == "anthropic-test-key-1234567890"
     assert "auth" not in headers.get("authorization", "").lower()

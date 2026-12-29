@@ -441,11 +441,23 @@ def _format_cost(state: CockpitState) -> str:
     )
 
 
-def _format_cache(state: CockpitState) -> str:
+def _format_cache(state: CockpitState, *, now: float | None = None) -> str:
+    from delta_harness import cache_ttl
+
+    ttl_short = cache_ttl.format_cache_ttl_short(
+        status=str(getattr(state, "cache_status", "unknown") or "unknown"),
+        expires_at=getattr(state, "cache_expires_at", None),
+        now=now,
+    )
+    if ttl_short == "off":
+        return "cache off"
     if state.cache_ratio is None:
+        if ttl_short == "miss":
+            return "cache miss"
         return f"cache {UNKNOWN}"
     pct = f"{state.cache_ratio * 100:.1f}".rstrip("0").rstrip(".")
-    return f"cache {pct}%"
+    suffix = f" {ttl_short}" if ttl_short else ""
+    return f"cache {pct}%{suffix}"
 
 
 def _format_usage_status(state: CockpitState) -> str:
@@ -778,9 +790,14 @@ def render_status_bar(
     spinner: str = "|",
     elapsed_seconds: float | None = None,
     width: int | None = None,
+    now: float | None = None,
 ) -> Text:
-    cache_text = _format_cache(state)
+    cache_text = _format_cache(state, now=now)
     cache_style = GREEN if state.cache_ratio is not None else MUTED
+    if cache_text.endswith(" miss"):
+        cache_style = YELLOW
+    elif cache_text.endswith(" off"):
+        cache_style = MUTED
     cost_text, cost_style = _status_cost(state)
     turns = int(state.turns_used or 0)
     max_turns = int(state.max_turns_per_task or 0)
@@ -1564,6 +1581,17 @@ def _inspector_usage(state: CockpitState) -> list[Text]:
             style=TEXT,
         )
     )
+    from delta_harness import cache_ttl
+
+    ttl_detail = cache_ttl.format_cache_ttl_detail(
+        status=str(getattr(state, "cache_status", "unknown") or "unknown"),
+        ttl_seconds=getattr(state, "cache_ttl_seconds", None),
+        expires_at=getattr(state, "cache_expires_at", None),
+        label=getattr(state, "cache_ttl_label", None) or None,
+        api=getattr(state, "cache_ttl_api", None) or None,
+    )
+    if ttl_detail and not ttl_detail.endswith("tidak diketahui"):
+        lines.append(Text(ttl_detail, style=MUTED))
     if state.budget_lines:
         for entry in state.budget_lines[:10]:
             lines.append(Text(f"  {entry}", style=MUTED))

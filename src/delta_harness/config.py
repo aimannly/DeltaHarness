@@ -840,6 +840,36 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
         if not isinstance(gateway, dict):
             raise ConfigError(f"{source}: gateway must be an object")
         validate_url(gateway.get("base_url"), "gateway.base_url")
+        runtime_raw = data.get("runtime")
+        runtime_map = runtime_raw if isinstance(runtime_raw, dict) else {}
+        legacy_raw_ttl = gateway.get(
+            "prompt_cache_ttl",
+            gateway.get(
+                "cache_ttl",
+                gateway.get(
+                    "prompt_cache_retention",
+                    runtime_map.get(
+                        "prompt_cache_ttl",
+                        runtime_map.get(
+                            "cache_ttl", runtime_map.get("prompt_cache_retention")
+                        ),
+                    ),
+                ),
+            ),
+        )
+        if legacy_raw_ttl is not None:
+            from delta_harness import cache_ttl
+
+            try:
+                cache_ttl.resolve_cache_ttl_policy(
+                    "openai-compatible",
+                    preset="9router",
+                    configured=legacy_raw_ttl,
+                )
+            except ValueError as exc:
+                raise ConfigError(
+                    f"{source}: gateway.prompt_cache_ttl: {exc}"
+                ) from exc
     if providers is not None:
         if not isinstance(providers, dict) or not providers:
             raise ConfigError(f"{source}: providers must be a non-empty object")

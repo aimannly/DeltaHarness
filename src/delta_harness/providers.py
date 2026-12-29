@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+from delta_harness import cache_ttl
 from delta_harness.config import ConfigError, validate_url
 
 __all__ = [
@@ -163,6 +164,10 @@ class ProviderSpec:
     gateway_version: str | None = None
     anthropic_version: str | None = None
     prompt_caching: bool = True
+    cache_ttl_seconds: int = 300
+    cache_ttl_label: str = "5m"
+    cache_ttl_api: str = "client_assumed"
+    cache_ttl_value: str | None = None
     official_hosts: tuple[str, ...] = ()
     legacy_gateway: bool = False
 
@@ -268,6 +273,23 @@ def resolve_provider(
             raise ConfigError(
                 "runtime.gateway_prompt_buffer_tokens must be a non-negative integer"
             ) from exc
+        raw_ttl = gateway_cfg.get("prompt_cache_ttl")
+        if raw_ttl is None:
+            raw_ttl = gateway_cfg.get("cache_ttl")
+        if raw_ttl is None:
+            raw_ttl = gateway_cfg.get("prompt_cache_retention")
+        if raw_ttl is None:
+            raw_ttl = runtime.get("prompt_cache_ttl")
+        if raw_ttl is None:
+            raw_ttl = runtime.get("cache_ttl")
+        if raw_ttl is None:
+            raw_ttl = runtime.get("prompt_cache_retention")
+        try:
+            default_policy = cache_ttl.resolve_cache_ttl_policy(
+                "openai-compatible", preset="9router", configured=raw_ttl
+            )
+        except ValueError as exc:
+            raise ConfigError(f"gateway.prompt_cache_ttl: {exc}") from exc
         return ProviderSpec(
             key="9router",
             preset="9router",
@@ -276,6 +298,10 @@ def resolve_provider(
             api_key_ref="{env:NINE_ROUTER_API_KEY}",
             gateway_prompt_buffer_tokens=buffer_tokens,
             gateway_version=str(gateway_cfg.get("version", "0.6.3") or "0.6.3"),
+            cache_ttl_seconds=default_policy.seconds,
+            cache_ttl_label=default_policy.label,
+            cache_ttl_api=default_policy.api,
+            cache_ttl_value=default_policy.wire_value,
             official_hosts=("localhost", "127.0.0.1", "::1"),
             legacy_gateway=True,
         )
@@ -368,6 +394,41 @@ def resolve_provider(
     prompt_caching = entry.get("prompt_caching", True)
     if not isinstance(prompt_caching, bool):
         raise ConfigError(f"providers.{key}.prompt_caching must be a boolean")
+    raw_ttl = entry.get("prompt_cache_ttl")
+    if raw_ttl is None:
+        raw_ttl = entry.get("cache_ttl")
+    raw_retention = entry.get("prompt_cache_retention")
+    if raw_ttl is None and raw_retention is not None:
+        raw_ttl = raw_retention
+    elif (
+        raw_ttl is not None
+        and raw_retention is not None
+        and str(raw_ttl).strip().lower() != str(raw_retention).strip().lower()
+    ):
+        raise ConfigError(
+            f"providers.{key}.prompt_cache_ttl conflicts with "
+            "prompt_cache_retention"
+        )
+    try:
+        ttl_policy = cache_ttl.resolve_cache_ttl_policy(
+            protocol,
+            preset=preset_name,
+            configured=raw_ttl,
+        )
+    except ValueError as exc:
+        raise ConfigError(
+            f"providers.{key}.prompt_cache_ttl: {exc}"
+        ) from exc
+    if not prompt_caching:
+        cache_seconds = 0
+        cache_label = ""
+        cache_api = "disabled"
+        cache_wire_value = None
+    else:
+        cache_seconds = ttl_policy.seconds
+        cache_label = ttl_policy.label
+        cache_api = ttl_policy.api
+        cache_wire_value = ttl_policy.wire_value
     return ProviderSpec(
         key=str(key),
         preset=preset_name,
@@ -379,6 +440,10 @@ def resolve_provider(
         gateway_version=str(gateway_version) if gateway_version is not None else None,
         anthropic_version=anthropic_version if protocol == "anthropic" else None,
         prompt_caching=prompt_caching,
+        cache_ttl_seconds=cache_seconds,
+        cache_ttl_label=cache_label,
+        cache_ttl_api=cache_api,
+        cache_ttl_value=cache_wire_value,
         official_hosts=preset.official_hosts if preset else (),
     )
 

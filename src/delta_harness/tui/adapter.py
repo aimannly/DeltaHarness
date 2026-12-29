@@ -294,6 +294,31 @@ def make_usage_event(
     meter_lines = tuple(
         _scrub(vault, line) for line in meter.lines(usage) if str(line).strip() or line == ""
     )
+    cache_status = getattr(
+        usage,
+        "cache_status",
+        getattr(meter, "cache_status", "unknown"),
+    ) if usage is not None else getattr(meter, "cache_status", "unknown")
+    cache_ttl_seconds = (
+        getattr(usage, "cache_ttl_seconds", getattr(meter, "cache_ttl_seconds", None))
+        if usage is not None
+        else getattr(meter, "cache_ttl_seconds", None)
+    )
+    cache_ttl_label = (
+        getattr(usage, "cache_ttl_label", getattr(meter, "cache_ttl_label", None))
+        if usage is not None
+        else getattr(meter, "cache_ttl_label", None)
+    )
+    cache_ttl_api = (
+        getattr(usage, "cache_ttl_api", getattr(meter, "cache_ttl_api", None))
+        if usage is not None
+        else getattr(meter, "cache_ttl_api", None)
+    )
+    cache_expires_at = (
+        getattr(usage, "cache_expires_at", getattr(meter, "cache_expires_at", None))
+        if usage is not None
+        else getattr(meter, "cache_expires_at", None)
+    )
     return ev.UsageEvent(
         model_id=_scrub(vault, session.active_model_id),
         lane=_scrub(vault, session.lane),
@@ -311,6 +336,17 @@ def make_usage_event(
         cost_unknown=cost_unknown,
         currency=_scrub(vault, currency),
         meter_lines=meter_lines,
+        cache_status=_scrub(vault, cache_status or "unknown"),
+        cache_ttl_seconds=cache_ttl_seconds,
+        cache_ttl_label=(
+            _scrub(vault, cache_ttl_label) if cache_ttl_label is not None else None
+        ),
+        cache_ttl_api=(
+            _scrub(vault, cache_ttl_api) if cache_ttl_api is not None else None
+        ),
+        cache_expires_at=(
+            float(cache_expires_at) if cache_expires_at is not None else None
+        ),
     )
 
 

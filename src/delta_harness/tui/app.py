@@ -4109,11 +4109,24 @@ if _TEXTUAL_AVAILABLE:
         def _tick(self) -> None:
             if self._unmounting:
                 return
-            if not self.state.busy:
-                return
-            self._spinner_index = (self._spinner_index + 1) % len(
-                self.SPINNER_FRAMES
+            expired_now = False
+            if (
+                self.state.cache_expires_at is not None
+                and str(self.state.cache_status or "") in {"hit", "written"}
+                and time.time() >= float(self.state.cache_expires_at)
+            ):
+                self.state.cache_status = "expired"
+                expired_now = True
+            cache_ticking = (
+                self.state.cache_expires_at is not None
+                and str(self.state.cache_status or "") in {"hit", "written"}
             )
+            if not self.state.busy and not cache_ticking and not expired_now:
+                return
+            if self.state.busy:
+                self._spinner_index = (self._spinner_index + 1) % len(
+                    self.SPINNER_FRAMES
+                )
             try:
                 self._update_activity_widgets()
             except NoMatches:
