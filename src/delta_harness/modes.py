@@ -19,9 +19,12 @@ __all__ = [
     "MULTI_AGENT_TOOL_NAMES",
     "WORKFLOW_TOOL_NAMES",
     "ModeError",
+    "ModeUnavailableError",
+    "mode_system_prompt",
     "mode_tool_names",
     "mode_tool_schemas",
-    "mode_system_prompt",
+    "multi_agent_runtime_ready",
+    "multi_agent_unavailable_message",
     "normalize_mode",
 ]
 
@@ -64,6 +67,25 @@ _MODE_ALIASES = {
 
 class ModeError(ValueError):
     """Raised when an execution mode name is unknown or invalid."""
+
+
+class ModeUnavailableError(RuntimeError):
+    """Raised when a known mode cannot run yet (fail closed)."""
+
+
+def multi_agent_runtime_ready() -> bool:
+    """Return whether multi-agent tools have real executors (FR-23)."""
+    # spawn_subagent/blackboard_*/merge_artifacts have no execution backend
+    # yet; fail closed until FR-23 lands.
+    return False
+
+
+def multi_agent_unavailable_message() -> str:
+    return (
+        "Mode multi-agent nonaktif: tool multi-agent "
+        "(spawn_subagent/blackboard_read/blackboard_write/merge_artifacts) "
+        "belum memiliki executor (menunggu FR-23)."
+    )
 
 
 def normalize_mode(value: str | None) -> str:

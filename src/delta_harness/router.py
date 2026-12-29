@@ -938,6 +938,43 @@ class NineRouterClient:
         auth_store_path_override: str | Path | None = None,
         allow_insecure_host_keys: bool = False,
     ) -> None:
+        self._base_url_override = base_url
+        self._timeout_sec_override = timeout_sec
+        self._request_timeout_sec_override = (
+            request_timeout_sec
+            if request_timeout_sec is not None
+            else total_timeout_sec
+        )
+        self._gateway_version_override = gateway_version
+        self._buffer_tokens_override = buffer_tokens
+        self._apply_config(config)
+        self.usage_db_path = Path(usage_db_path) if usage_db_path is not None else None
+        self.vault = vault or LocalTokenVault()
+        self._client = client
+        self._transport = transport
+        self.session_id = session_id
+        self.project_hash = project_hash
+        self.execution_mode = execution_mode
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+        self.on_attempt_event = on_attempt_event
+        workspace_value = workspace
+        runtime = self.config.get("runtime", {}) or {}
+        if workspace_value is None:
+            raw_runtime_workspace = runtime.get("workspace") if isinstance(runtime, Mapping) else None
+            if raw_runtime_workspace:
+                workspace_value = Path(str(raw_runtime_workspace))
+        self.workspace = Path(workspace_value).resolve() if workspace_value is not None else Path.cwd()
+        self.interactive = bool(interactive)
+        self.confirm_fn = confirm_fn
+        self._auth_store_override = auth_store_path_override
+        self._allow_insecure_host_keys = bool(allow_insecure_host_keys)
+        self._usage_db_initialized = False
+        self._known_keys: set[str] = set()
+        self._binding_buffer_overrides: dict[str, int] = {}
+
+    def _apply_config(self, config: Mapping[str, Any] | str | Path | None) -> None:
+        """Refresh every config-derived field without touching live transports."""
         self.config = _load_config(config)
         gateway = self.config.get("gateway", {}) or {}
         runtime = self.config.get("runtime", {}) or {}
@@ -955,16 +992,23 @@ class NineRouterClient:
                 official_hosts=("localhost", "127.0.0.1", "::1"),
                 legacy_gateway=True,
             )
-        self.base_url = str(
-            base_url or default_provider.base_url or gateway.get("base_url") or DEFAULT_BASE_URL
-        ).rstrip("/")
+        base_url_value = self._base_url_override
+        if not base_url_value:
+            base_url_value = (
+                default_provider.base_url
+                or gateway.get("base_url")
+                or DEFAULT_BASE_URL
+            )
+        self.base_url = str(base_url_value).rstrip("/")
         self.timeout_sec = float(
-            timeout_sec if timeout_sec is not None else gateway.get("timeout_sec", 120)
+            self._timeout_sec_override
+            if self._timeout_sec_override is not None
+            else gateway.get("timeout_sec", 120)
         )
-        if request_timeout_sec is None and total_timeout_sec is not None:
-            request_timeout_sec = total_timeout_sec
-        if request_timeout_sec is None:
-            raw_total_timeout: Any = gateway.get("request_timeout_sec")
+        if self._request_timeout_sec_override is not None:
+            raw_total_timeout: Any = self._request_timeout_sec_override
+        else:
+            raw_total_timeout = gateway.get("request_timeout_sec")
             if raw_total_timeout is None:
                 raw_total_timeout = gateway.get("total_timeout_sec")
             if raw_total_timeout is None:
@@ -976,8 +1020,6 @@ class NineRouterClient:
                 raw_total_timeout = gateway.get(
                     "total_request_timeout_sec", DEFAULT_REQUEST_TIMEOUT_SEC
                 )
-        else:
-            raw_total_timeout = request_timeout_sec
         parsed_total_timeout: float | None
         if raw_total_timeout is None:
             parsed_total_timeout = None
@@ -987,16 +1029,14 @@ class NineRouterClient:
                 parsed_total_timeout = None
         self.request_timeout_sec = parsed_total_timeout
         self.total_timeout_sec = parsed_total_timeout
-        self._gateway_version_override = gateway_version
         self.gateway_version = str(
-            gateway_version
-            if gateway_version is not None
+            self._gateway_version_override
+            if self._gateway_version_override is not None
             else default_provider.gateway_version
             or gateway.get("version", DEFAULT_GATEWAY_VERSION)
         )
-        self._buffer_tokens_override = buffer_tokens
-        if buffer_tokens is not None:
-            resolved_buffer = int(buffer_tokens)
+        if self._buffer_tokens_override is not None:
+            resolved_buffer = int(self._buffer_tokens_override)
         elif isinstance(self.config.get("providers"), Mapping) and self.config.get("providers"):
             resolved_buffer = int(default_provider.gateway_prompt_buffer_tokens)
         else:
@@ -1004,29 +1044,10 @@ class NineRouterClient:
                 runtime.get("gateway_prompt_buffer_tokens", DEFAULT_BUFFER_TOKENS)
             )
         self.buffer_tokens = resolved_buffer
-        self.usage_db_path = Path(usage_db_path) if usage_db_path is not None else None
-        self.vault = vault or LocalTokenVault()
-        self._client = client
-        self._transport = transport
-        self.session_id = session_id
-        self.project_hash = project_hash
-        self.execution_mode = execution_mode
-        self.max_retries = max(0, int(max_retries))
-        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
-        self.on_attempt_event = on_attempt_event
-        workspace_value = workspace
-        if workspace_value is None:
-            raw_runtime_workspace = runtime.get("workspace") if isinstance(runtime, Mapping) else None
-            if raw_runtime_workspace:
-                workspace_value = Path(str(raw_runtime_workspace))
-        self.workspace = Path(workspace_value).resolve() if workspace_value is not None else Path.cwd()
-        self.interactive = bool(interactive)
-        self.confirm_fn = confirm_fn
-        self._auth_store_override = auth_store_path_override
-        self._allow_insecure_host_keys = bool(allow_insecure_host_keys)
-        self._usage_db_initialized = False
-        self._known_keys: set[str] = set()
-        self._binding_buffer_overrides: dict[str, int] = {}
+
+    def reload_config(self, config: Mapping[str, Any] | str | Path | None) -> None:
+        """Reload config/bindings while preserving transports and callbacks."""
+        self._apply_config(config)
 
     # --- Public helpers ---------------------------------------------------
 

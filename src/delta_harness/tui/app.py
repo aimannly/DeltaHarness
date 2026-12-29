@@ -761,6 +761,8 @@ class _SessionWorker:
                     protocol=protocol,
                     migration_decision=True,
                 )
+                if session.config_path is not None:
+                    self.config_path = Path(session.config_path).resolve()
             except Exception as exc:
                 text = f"Connect gagal: {exc}"
             try:

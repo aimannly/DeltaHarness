@@ -276,7 +276,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**895 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
+**902 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -289,7 +289,7 @@ uv run delta-harness info
 uv run delta-harness connect openai --name openai
 uv run delta-harness model
 uv run delta-harness --session S-123
-uv run delta-harness --mode multi-agent --session S-123
+uv run delta-harness --mode coding --session S-123
 uv run delta-harness --prompt "jelaskan struktur proyek" --non-interactive
 uv run delta-harness export --output audit.json
 uv run delta-harness tui --session S-123
@@ -318,8 +318,9 @@ uv run delta-harness --help
   - `/mode [coding|workflow|multi-agent]` menampilkan mode aktif/daftar mode
     atau mengganti mode eksekusi. Pergantian mode memperbarui
     `sessions.active_mode`, mereset prompt/skema tool/pinned prefix kedua lane,
-    dan memicu epoch flush `mode_switch`; `/mode workflow` tetap ditolak
-    (nonaktif) selama sandbox OS/allowlist jaringan belum tersedia.
+    dan memicu epoch flush `mode_switch`; `/mode workflow` dan `/mode
+    multi-agent` tetap ditolak (nonaktif) selama sandbox OS/allowlist jaringan
+    atau executor tool multi-agent (FR-23) belum tersedia.
   - `/planner [model_id]`, `/executor [model_id]`, `/swap` mengganti model per lane;
     perubahan model memicu epoch flush `model_swap` hanya pada lane yang berubah.
   - `/plan [goal]` mengaktifkan lane Planner (read-only, tool eksplorasi saja),
@@ -348,6 +349,13 @@ uv run delta-harness --help
     ditawarkan migrasi dengan backup `.bak`.
     `/connect` ditolak di mode non-interaktif. CLI `model <seleksi>` juga
     menyimpan dengan flag role/all; `model` tanpa seleksi tetap menampilkan daftar.
+  - **Live reload**: setelah `/connect` atau `/model` di sesi REPL/TUI yang
+    sedang berjalan, config, binding Planner/Executor, client router (tanpa
+    mengganti transport/callback), API key (langsung didaftarkan ke vault),
+    guard/meter, dan state host yang disetujui dimuat ulang tanpa restart;
+    request HTTP berikutnya langsung memakai `base_url` dan key baru. Config
+    global `~/.delta_harness/config.jsonc` menjadi `config_path` aktif bila
+    proyek belum punya config.
 - **Alur `/connect` yang sama di CLI, REPL, dan TUI** (`connect`/`/connect`):
   1. **Provider** — `/connect` tanpa argumen menampilkan daftar provider
      (yang sudah ada di config + semua preset + `custom`) dan **tidak pernah
@@ -394,16 +402,20 @@ uv run delta-harness --help
 - **FR-21 — Unified 3-in-1 Mode Switcher (`/mode`)**: mode `coding`
   (default, toolset terkunci dengan `runtime.denied_tools` dan filter Planner
   read-only), `workflow`, dan `multi-agent` memakai katalog tool terisolasi
-  (`modes.py`). `/mode` tanpa argumen menampilkan semua mode; `/mode
-  multi-agent` mengganti mode aktif, menyimpan `sessions.active_mode`,
-  mereset system prompt/skema tool/pinned prefix kedua lane, lalu melakukan
-  **Atomic Epoch Flush** `mode_switch` untuk lane `planner` dan `executor`
-  (snapshot baru membawa `mode_at_epoch` dan `pinned_prefix_hash` mode baru).
-  `/mode coding` memulihkan toolset terkunci; tool di luar mode aktif ditolak
+  (`modes.py`). `/mode` tanpa argumen menampilkan semua mode; `/mode coding`
+  mengganti mode aktif, menyimpan `sessions.active_mode`, mereset system
+  prompt/skema tool/pinned prefix kedua lane, lalu melakukan **Atomic Epoch
+  Flush** `mode_switch` untuk lane `planner` dan `executor` (snapshot baru
+  membawa `mode_at_epoch` dan `pinned_prefix_hash` mode baru). `/mode coding`
+  memulihkan toolset terkunci; tool di luar mode aktif ditolak
   `mode_forbidden`, sedangkan tool mode non-coding yang belum punya executor
   (mis. `spawn_subagent`, `http_request`, `transform_json`, `blackboard_*`,
-  `merge_artifacts`) gagal tertutup dengan `not_implemented`. Mode aktif
-  dipulihkan saat resume dan dipakai sebagai `execution_mode` telemetri.
+  `merge_artifacts`) gagal tertutup dengan `not_implemented`.
+  **Mode `workflow` dan `multi-agent` fail-closed**: `/mode`, `--mode`,
+  `HarnessSession(mode=...)`, dan resume sesi tersimpan ditolak dengan pesan
+  nonaktif yang menyebut sandbox/allowlist (workflow) atau executor tool yang
+  belum ada sampai FR-23 (multi-agent); tidak ada epoch flush/persistensi.
+  Mode aktif `coding` dipakai sebagai `execution_mode` telemetri.
 - **FR-22 — Workflow Runner & Strict Schema Validator**: `workflow.py`
   menyediakan `parse_strict_json` (menolak NaN/Infinity, duplicate key, code
   fence, dan trailing comma), validator JSON Schema ketat
@@ -420,10 +432,10 @@ uv run delta-harness --help
   serta allowlist tanpa menjalankan tool/request apa pun. `WorkflowRunner` juga
   menolak berjalan dengan status runtime default; hanya status runtime yang
   eksplisit menyatakan sandbox + allowlist siap yang dapat menjalankannya.
-- **CLI/REPL/TUI**: `uv run delta-harness --mode <coding|workflow|multi-agent>`;
-  mode disimpan di `sessions.active_mode` dan dipulihkan saat resume. Slash
-  `/mode` tersedia di REPL, CLI, dan palet TUI. CLI `--mode workflow` keluar
-  dengan kode 1 dan pesan nonaktif yang jelas.
+- **CLI/REPL/TUI**: `uv run delta-harness --mode <coding|workflow>`; mode
+  `coding` disimpan di `sessions.active_mode` dan dipulihkan saat resume. Slash
+  `/mode` tersedia di REPL, CLI, dan palet TUI. CLI `--mode workflow` dan
+  `--mode multi-agent` keluar dengan kode 1 dan pesan nonaktif yang jelas.
 
 ## Baca/tulis hemat & JIT (`v0.3`)
 
@@ -683,13 +695,15 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   `websearch`/`webfetch` sudah dapat dipakai dengan konfirmasi manual, tetapi
   belum memakai allowlist jaringan maupun pinning DNS-ke-IP.
 - **FR-23 (v0.6) — Multi-Agent Blackboard & File Mutex Lock** belum ada; mode
-  `multi-agent` sudah dapat dipilih dengan toolset terisolasi, tetapi
-  `spawn_subagent`/`blackboard_*`/`merge_artifacts` masih `not_implemented`.
+  `multi-agent` belum dapat dipilih (`/mode multi-agent`, `--mode multi-agent`,
+  constructor, dan resume ditolak fail-closed) karena tool
+  `spawn_subagent`/`blackboard_*`/`merge_artifacts` belum memiliki executor
+  (katalog schema tetap ada untuk persiapan FR-23).
   Fitur `v0.5` yang sudah dikerjakan: konfigurasi/provider/onboarding (`A`:
   `/connect`, model fetch + pemilihan, persistensi `/model`/`/planner`/
-  `/executor`, migrasi legacy `.bak`, config global, error terminal/401,
-  keamanan host/HTTP/biaya kecil), **FR-21/FR-22** (`/mode`, mode switch
-  `mode_switch`, Workflow Runner + strict validator fail-closed), serta
+  `/executor`, live reload sesi berjalan, migrasi legacy `.bak`, config global,
+  error terminal/401, keamanan host/HTTP/biaya kecil), **FR-21/FR-22** (`/mode`,
+  mode switch `mode_switch`, Workflow Runner + strict validator fail-closed), serta
   **Delta Cockpit TUI Tahap A + B + C** (termasuk modal model `/connect`).
 - Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
   versi dependency belum diotomatiskan.

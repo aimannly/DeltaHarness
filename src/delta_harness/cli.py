@@ -1056,6 +1056,13 @@ class HarnessSession:
             raise workflow.WorkflowUnavailableError(
                 workflow.workflow_unavailable_message()
             )
+        if (
+            requested_mode == "multi-agent"
+            and not modes.multi_agent_runtime_ready()
+        ):
+            raise modes.ModeUnavailableError(
+                modes.multi_agent_unavailable_message()
+            )
         self.active_mode = requested_mode
         self._api_key_providers_checked = False
         self.stream = bool(stream)
@@ -1151,6 +1158,13 @@ class HarnessSession:
                 if stored_mode == "workflow" and not workflow.workflow_runtime_ready():
                     raise workflow.WorkflowUnavailableError(
                         workflow.workflow_unavailable_message()
+                    )
+                if (
+                    stored_mode == "multi-agent"
+                    and not modes.multi_agent_runtime_ready()
+                ):
+                    raise modes.ModeUnavailableError(
+                        modes.multi_agent_unavailable_message()
                     )
                 self.active_mode = stored_mode
             else:
@@ -1544,9 +1558,13 @@ class HarnessSession:
             path = self.workspace / path
         return str(path)
 
-    def _register_provider_secrets(self) -> None:
+    def _register_provider_secrets(
+        self, vault: LocalTokenVault | None = None
+    ) -> None:
         """Register resolved provider API keys in the vault (never logged)."""
         from delta_harness.auth import resolve_api_key_ref
+
+        target_vault = vault if vault is not None else self.vault
 
         def register(ref: Any, base_url: str) -> None:
             try:
@@ -1555,7 +1573,7 @@ class HarnessSession:
                 return
             if value:
                 try:
-                    self.vault.register_secret(value)
+                    target_vault.register_secret(value)
                 except Exception:
                     pass
 
@@ -1571,9 +1589,121 @@ class HarnessSession:
             legacy = os.environ.get(API_KEY_ENV)
             if legacy and legacy.strip():
                 try:
-                    self.vault.register_secret(legacy.strip())
+                    target_vault.register_secret(legacy.strip())
                 except Exception:
                     pass
+
+    def _register_provider_secrets_everywhere(self) -> None:
+        self._register_provider_secrets()
+        client_vault = getattr(getattr(self, "client", None), "vault", None)
+        if client_vault is not None and client_vault is not self.vault:
+            self._register_provider_secrets(client_vault)
+
+    def _refresh_lane_bindings_from_config(self) -> None:
+        """Refresh planner/executor bindings from the current config."""
+        has_providers = isinstance(self.config.get("providers"), Mapping) and bool(
+            self.config.get("providers")
+        )
+        for lane_name in ("planner", "executor"):
+            state = getattr(self, "_lane_states", {}).get(lane_name)
+            if state is None:
+                continue
+            try:
+                if has_providers:
+                    fresh = resolve_model_binding(
+                        self.config, lane_name, allow_unconfigured=True
+                    )
+                elif str(state.model_id or "").strip():
+                    fresh = resolve_model_binding(
+                        self.config,
+                        lane_name,
+                        model_override=state.model_id,
+                        provider_override=getattr(state.binding, "provider_key", None)
+                        or None,
+                        allow_unconfigured=True,
+                    )
+                else:
+                    continue
+            except Exception:
+                continue
+            if has_providers:
+                if not str(fresh.model_id or "").strip():
+                    if not str(state.model_id or "").strip():
+                        state.binding = fresh
+                    continue
+                if (
+                    state.model_id != str(fresh.model_id)
+                    or state.binding.provider_key != fresh.provider_key
+                ):
+                    # Do not silently swap a lane model here; set_lane_model
+                    # owns model_swap epochs and lane persistence.
+                    continue
+            if state.binding != fresh:
+                state.binding = fresh
+                state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
+                    __version__,
+                    state.model_id,
+                    state.system_prompt,
+                    state.toolset_digest,
+                )
+
+    def _reload_runtime_config(self) -> None:
+        """Reload config-derived runtime state after /connect or /model.
+
+        The live client keeps its transport/callbacks; only config, bindings,
+        vault secrets, guard limits and host-approval inputs are refreshed.
+        """
+        self._api_key_providers_checked = False
+        try:
+            self._base_planner_binding = resolve_model_binding(
+                self.config, "planner", allow_unconfigured=True
+            )
+            self._base_executor_binding = resolve_model_binding(
+                self.config, "executor", allow_unconfigured=True
+            )
+        except Exception:
+            pass
+        self._refresh_lane_bindings_from_config()
+        client = getattr(self, "client", None)
+        reload_config = getattr(client, "reload_config", None)
+        if callable(reload_config):
+            reload_config(self.config)
+        if client is not None:
+            if hasattr(client, "workspace"):
+                try:
+                    client.workspace = self.workspace
+                except Exception:
+                    pass
+            if hasattr(client, "interactive"):
+                try:
+                    client.interactive = bool(self.interactive)
+                except Exception:
+                    pass
+            if hasattr(client, "confirm_fn"):
+                try:
+                    client.confirm_fn = self.confirm_fn
+                except Exception:
+                    pass
+        self._register_provider_secrets_everywhere()
+        guard = getattr(self, "guard", None)
+        guard_reload = getattr(guard, "reload_config", None)
+        if callable(guard_reload):
+            try:
+                guard_reload(self.config)
+            except Exception:
+                pass
+        meter = getattr(self, "meter", None)
+        if meter is not None:
+            meter.config = self.config
+        if hasattr(self, "_lane_states"):
+            try:
+                self._sync_active_lane_properties()
+                if meter is not None:
+                    meter.active_model_id = self.active_model_id
+                    meter.context_limit = int(self.binding.context_limit)
+                    meter.output_limit = int(self.binding.output_limit)
+            except Exception:
+                pass
 
     def _validate_provider_key_hosts(self) -> None:
         """Fail early in -p/non-interactive mode when host approval is needed."""
@@ -1653,16 +1783,7 @@ class HarnessSession:
         if target is not None and new_data is not None:
             self.config = new_data
             self.config_path = target
-            try:
-                self._base_planner_binding = resolve_model_binding(
-                    new_data, "planner", allow_unconfigured=True
-                )
-                self._base_executor_binding = resolve_model_binding(
-                    new_data, "executor", allow_unconfigured=True
-                )
-            except Exception:
-                pass
-            self._api_key_providers_checked = False
+        self._reload_runtime_config()
         return target
 
     def _switch_model_roles(
@@ -1762,15 +1883,7 @@ class HarnessSession:
                 )
             except Exception:
                 pass
-        try:
-            self._base_planner_binding = resolve_model_binding(
-                self.config, "planner", allow_unconfigured=True
-            )
-            self._base_executor_binding = resolve_model_binding(
-                self.config, "executor", allow_unconfigured=True
-            )
-        except Exception:
-            pass
+        self._reload_runtime_config()
         self._emit_session_info_event()
 
     def apply_connect(
@@ -1895,6 +2008,9 @@ class HarnessSession:
                 return f"Connect gagal: {exc}"
             try:
                 self.vault.register_secret(secret)
+                client_vault = getattr(getattr(self, "client", None), "vault", None)
+                if client_vault is not None and client_vault is not self.vault:
+                    client_vault.register_secret(secret)
             except Exception:
                 pass
             return (
@@ -2271,9 +2387,15 @@ class HarnessSession:
                     " [nonaktif: sandbox OS/allowlist jaringan belum tersedia]"
                 )
             if name == "multi-agent":
-                suffix = (
-                    " [toolset tersedia; subagent executor belum diimplementasikan]"
-                )
+                if not modes.multi_agent_runtime_ready():
+                    suffix = (
+                        " [nonaktif: executor tool multi-agent belum tersedia "
+                        "(menunggu FR-23)]"
+                    )
+                else:
+                    suffix = (
+                        " [toolset tersedia; subagent executor belum diimplementasikan]"
+                    )
             lines.append(f"  {marker} {name} - {detail}{suffix}")
         lines.append("Pakai /mode <coding|workflow|multi-agent> untuk berganti.")
         return "\n".join(lines)
@@ -2349,6 +2471,11 @@ class HarnessSession:
         normalized = modes.normalize_mode(target_mode)
         if normalized == "workflow" and not workflow.workflow_runtime_ready():
             return workflow.workflow_unavailable_message()
+        if (
+            normalized == "multi-agent"
+            and not modes.multi_agent_runtime_ready()
+        ):
+            return modes.multi_agent_unavailable_message()
         if normalized == self.active_mode:
             return f"Mode sudah aktif: {normalized}."
         previous = self.active_mode
@@ -2429,6 +2556,19 @@ class HarnessSession:
             state.model_id == resolved_model
             and state.binding.provider_key == target_binding.provider_key
         ):
+            if state.binding != target_binding:
+                state.binding = target_binding
+                state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
+                    __version__,
+                    resolved_model,
+                    state.system_prompt,
+                    state.toolset_digest,
+                )
+                if self._active_lane == lane:
+                    self._sync_active_lane_properties()
+                    self.meter.active_model_id = self.active_model_id
+                    self.meter.context_limit = int(self.binding.context_limit)
+                    self.meter.output_limit = int(self.binding.output_limit)
             return False
         state.binding = target_binding
         state.pinned_prefix_hash = capsule.Capsule.compute_pinned_prefix_hash(
@@ -3636,7 +3776,9 @@ class HarnessSession:
                 )
             except Exception as exc:
                 return f"Model tidak dapat diganti: {exc}"
-            return self._switch_model_roles(["planner"], provider_key, model_id)
+            result_text = self._switch_model_roles(["planner"], provider_key, model_id)
+            self._emit_session_info_event()
+            return result_text
         if name == "/executor":
             if not args:
                 self._switch_lane("executor")
@@ -3650,9 +3792,13 @@ class HarnessSession:
                 )
             except Exception as exc:
                 return f"Model tidak dapat diganti: {exc}"
-            return self._switch_model_roles(["executor"], provider_key, model_id)
+            result_text = self._switch_model_roles(["executor"], provider_key, model_id)
+            self._emit_session_info_event()
+            return result_text
         if name == "/model":
-            return self.select_model(args)
+            result_text = self.select_model(args)
+            self._emit_session_info_event()
+            return result_text
         if name == "/connect":
             parts = args.split(None, 1)
             provider_name = parts[0] if parts else None
@@ -3662,7 +3808,9 @@ class HarnessSession:
                     "Connect ditolak: mode non-interaktif tidak dapat meminta "
                     "API key secara tersamar."
                 )
-            return self.connect_auth(provider_name, auth_name=auth_name)
+            result_text = self.connect_auth(provider_name, auth_name=auth_name)
+            self._emit_session_info_event()
+            return result_text
         if name == "/swap":
             p_model, e_model, changed = self.swap_lane_models()
             if not changed:
@@ -5808,7 +5956,7 @@ def _root(
     mode: Optional[str] = typer.Option(
         None,
         "--mode",
-        help="Execution mode: coding, workflow, or multi-agent.",
+        help="Execution mode: coding or workflow (multi-agent nonaktif sampai FR-23).",
     ),
 ) -> None:
     """Start the DeltaHarness session."""

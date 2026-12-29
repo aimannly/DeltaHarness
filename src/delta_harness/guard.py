@@ -244,6 +244,24 @@ class BudgetGuard:
         self._task_warned: set[float] = set()
         self._daily_warned: set[float] = set()
 
+    def reload_config(self, config: Mapping[str, Any]) -> None:
+        """Refresh config-derived limits while preserving session counters."""
+        cfg: Mapping[str, Any] = config
+        guard_cfg = cfg.get("guard", {}) or {}
+        ledger_cfg = cfg.get("ledger", {}) or {}
+        models_cfg = cfg.get("models", {}) or {}
+        executor_cfg = models_cfg.get("executor", {}) or {}
+        self.max_turns_per_task = int(guard_cfg.get("max_turns_per_task", 30))
+        self.max_tokens_per_task = int(guard_cfg.get("max_tokens_per_task", 500_000))
+        self.max_same_error = int(guard_cfg.get("max_same_error", 3))
+        self.max_tokens_per_day = int(guard_cfg.get("max_tokens_per_day", 2_000_000))
+        self.safety_margin_tokens = int(
+            ledger_cfg.get("safety_margin_tokens", 4_000)
+        )
+        self.context_limit = int(executor_cfg.get("context_limit", 120_000))
+        self.output_limit = int(executor_cfg.get("output_limit", 16_000))
+        self.loop_guard.max_same_error = max(1, int(self.max_same_error))
+
     # --- Task lifecycle ---------------------------------------------------
 
     def reset_task(self, task_id: str | None = None) -> None:

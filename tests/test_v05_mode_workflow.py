@@ -102,6 +102,12 @@ def test_mode_command_lists_modes_and_workflow_stays_inactive(
         assert "nonaktif" in lowered
         assert "sandbox" in lowered
         assert "allowlist" in lowered
+        multi_lines = [
+            line for line in listing.splitlines() if "multi-agent" in line
+        ]
+        assert multi_lines
+        assert "nonaktif" in multi_lines[0].lower()
+        assert "executor" in multi_lines[0].lower() or "fr-23" in multi_lines[0].lower()
 
         rejected = session.process_command("/mode workflow")
         assert rejected is not None
@@ -119,6 +125,21 @@ def test_mode_command_lists_modes_and_workflow_stays_inactive(
         ).fetchall()
         assert rows == []
 
+        multi_rejected = session.process_command("/mode multi-agent")
+        assert multi_rejected is not None
+        lowered = multi_rejected.lower()
+        assert "multi-agent" in lowered
+        assert "nonaktif" in lowered or "belum" in lowered
+        assert "executor" in lowered or "fr-23" in lowered
+        assert session.active_mode == "coding"
+        assert _session_mode(tmp_path / "ledger.db", "S-mode-list") == "coding"
+        rows = session.conn.execute(
+            "SELECT * FROM epoch_snapshots WHERE session_id = ? "
+            "AND flush_reason = 'mode_switch'",
+            ("S-mode-list",),
+        ).fetchall()
+        assert rows == []
+
         unknown = session.process_command("/mode ngawur")
         assert unknown is not None
         assert "tidak dikenal" in unknown.lower()
@@ -127,130 +148,93 @@ def test_mode_command_lists_modes_and_workflow_stays_inactive(
         session.close()
 
 
-def test_mode_switch_multi_agent_flushes_epoch_and_isolates_tools(
+def test_mode_switch_multi_agent_rejected_without_epoch_flush_or_persist(
     tmp_path: Path,
 ) -> None:
-    session, _client = _make_session(tmp_path, session_id="S-mode-switch")
+    session, _client = _make_session(tmp_path, session_id="S-mode-reject")
     try:
         assert session.process_message("halo") == "ok"
         old_prompt = session.system_prompt
-        old_tools = [
+        old_tools = tuple(
             item["function"]["name"] for item in session.tool_schemas
-        ]
-        assert tuple(old_tools) == LOCKED_TOOL_NAMES
+        )
+        assert old_tools == LOCKED_TOOL_NAMES
         old_hash = session.pinned_prefix_hash
         old_epoch = session._current_epoch()
 
-        switched = session.process_command("/mode multi-agent")
-        assert switched is not None
-        lowered = switched.lower()
+        rejected = session.process_command("/mode multi-agent")
+        assert rejected is not None
+        lowered = rejected.lower()
         assert "multi-agent" in lowered
-        assert "mode_switch" in lowered
-        assert session.active_mode == "multi-agent"
-        assert _session_mode(
-            tmp_path / "ledger.db", "S-mode-switch"
-        ) == "multi-agent"
-        assert session.system_prompt != old_prompt
-        assert "multi-agent" in session.system_prompt.lower()
-        visible = [
-            item["function"]["name"] for item in session.tool_schemas
-        ]
-        assert tuple(visible) == tuple(modes.MULTI_AGENT_TOOL_NAMES)
-        assert "read_file" not in visible
-        assert session.pinned_prefix_hash != old_hash
-        assert session._current_epoch() > old_epoch
-
-        rows = session.conn.execute(
-            "SELECT lane, mode_at_epoch, flush_reason, pinned_prefix_hash "
-            "FROM epoch_snapshots WHERE session_id = ? "
-            "AND flush_reason = 'mode_switch' ORDER BY lane",
-            ("S-mode-switch",),
-        ).fetchall()
-        assert {str(row["lane"]) for row in rows} == {"planner", "executor"}
-        for row in rows:
-            assert row["mode_at_epoch"] == "multi-agent"
-            lane = str(row["lane"])
-            assert row["pinned_prefix_hash"] == session._lane_states[
-                lane
-            ].pinned_prefix_hash
-
-        with pytest.raises(ToolError) as excinfo:
-            __import__("delta_harness.cli", fromlist=["execute_tool_call"]).execute_tool_call(
-                "read_file",
-                {"path": "sample.py"},
-                path_guard=session.path_guard,
-                vault=session.vault,
-                conn=session.conn,
-                session_id=session.session_id,
-                config=session.config,
-                workspace=session.workspace,
-                confirm_fn=None,
-                mode=session.active_mode,
-            )
-        assert excinfo.value.code == "mode_forbidden"
-
-        with pytest.raises(ToolError) as excinfo_spawn:
-            __import__("delta_harness.cli", fromlist=["execute_tool_call"]).execute_tool_call(
-                "spawn_subagent",
-                {"task": "x"},
-                path_guard=session.path_guard,
-                vault=session.vault,
-                conn=session.conn,
-                session_id=session.session_id,
-                config=session.config,
-                workspace=session.workspace,
-                confirm_fn=None,
-                mode=session.active_mode,
-            )
-        assert excinfo_spawn.value.code == "not_implemented"
-
-        # Switching back restores coding tools and flushes again.
-        back = session.process_command("/mode coding")
-        assert back is not None
-        assert "coding" in back.lower()
+        assert "nonaktif" in lowered or "belum" in lowered
+        assert "executor" in lowered or "fr-23" in lowered
         assert session.active_mode == "coding"
-        assert _session_mode(
-            tmp_path / "ledger.db", "S-mode-switch"
-        ) == "coding"
-        assert tuple(
-            item["function"]["name"] for item in session.tool_schemas
-        ) == LOCKED_TOOL_NAMES
+        assert _session_mode(tmp_path / "ledger.db", "S-mode-reject") == "coding"
         assert session.system_prompt == old_prompt
+        assert (
+            tuple(item["function"]["name"] for item in session.tool_schemas)
+            == LOCKED_TOOL_NAMES
+        )
         assert session.pinned_prefix_hash == old_hash
-        coding_rows = session.conn.execute(
-            "SELECT mode_at_epoch FROM epoch_snapshots "
-            "WHERE session_id = ? AND flush_reason = 'mode_switch' "
-            "AND mode_at_epoch = 'coding'",
-            ("S-mode-switch",),
+        assert session._current_epoch() == old_epoch
+        rows = session.conn.execute(
+            "SELECT * FROM epoch_snapshots WHERE session_id = ? "
+            "AND flush_reason = 'mode_switch'",
+            ("S-mode-reject",),
         ).fetchall()
-        assert len(coding_rows) == 2
+        assert rows == []
+
+        alias = session.process_command("/mode multi_agent")
+        assert alias is not None
+        assert "multi-agent" in alias.lower()
+        assert session.active_mode == "coding"
     finally:
         session.close()
 
 
-def test_mode_switch_multi_agent_persists_and_resumes_with_isolated_tools(
+def test_multi_agent_constructor_cli_and_resume_fail_closed(
     tmp_path: Path,
 ) -> None:
-    session, client = _make_session(tmp_path, session_id="S-mode-resume")
-    try:
-        assert session.process_command("/mode multi-agent") is not None
-        assert session.active_mode == "multi-agent"
-        assert session.process_message("halo") == "ok"
-        assert client.calls[-1]["execution_mode"] == "multi-agent"
-        assert "execution_mode" in client.calls[-1]
-    finally:
-        session.close()
+    with pytest.raises(modes.ModeUnavailableError) as excinfo:
+        _make_session(tmp_path, session_id="S-ma-init", mode="multi-agent")
+    lowered = str(excinfo.value).lower()
+    assert "multi-agent" in lowered
+    assert "nonaktif" in lowered or "belum" in lowered
+    assert "executor" in lowered or "fr-23" in lowered
 
-    resumed, resumed_client = _make_session(
-        tmp_path, session_id="S-mode-resume"
-    )
+    ledger = tmp_path / "ledger.db"
+    db.init_ledger_db(ledger)
+    conn = db.connect(ledger)
     try:
-        assert resumed.active_mode == "multi-agent"
-        assert "read_file" not in resumed.tool_schemas
-        assert resumed.process_message("lanjut") == "ok"
-        assert resumed_client.calls[-1]["execution_mode"] == "multi-agent"
+        db.insert_session(
+            conn,
+            session_id="S-ma-resume",
+            pinned_prefix_hash="stale",
+            active_mode="multi-agent",
+            status="active",
+        )
+        conn.commit()
     finally:
-        resumed.close()
+        conn.close()
+    with pytest.raises(modes.ModeUnavailableError) as resume_exc:
+        _make_session(tmp_path, session_id="S-ma-resume")
+    assert "multi-agent" in str(resume_exc.value).lower()
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "--mode",
+            "multi-agent",
+            "--non-interactive",
+            "--config",
+            str(CONFIG_PATH),
+        ],
+    )
+    assert result.exit_code == 1
+    output = result.output.lower()
+    assert "multi-agent" in output
+    assert "nonaktif" in output or "belum" in output
 
 
 def test_workflow_mode_unavailable_for_session_run_session_and_cli(
