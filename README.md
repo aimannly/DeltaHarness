@@ -1,9 +1,11 @@
 # DeltaHarness (`v0.5` — paket `0.4.0`)
 
-Harness coding single-lane hemat token untuk Windows, dengan gateway lokal **9Router**
-(`http://localhost:20128/v1`, kompatibel OpenAI Chat Completions) dan dukungan
-multi-provider (`v0.5`): OpenAI, Anthropic native (`/v1/messages`), Gemini,
-OpenRouter, DeepSeek, Groq, Mistral, Ollama, serta provider `custom`.
+Harness coding single-lane hemat token untuk Windows, dengan default
+multi-provider yang dikonfigurasi lewat `/connect` (`uv run delta-harness connect`)
+tanpa mewajibkan 9Router: OpenAI, Anthropic native (`/v1/messages`), Gemini,
+OpenRouter, DeepSeek, Groq, Mistral, Ollama, serta provider `custom`. Gateway
+lokal **9Router** (`http://localhost:20128/v1`, kompatibel OpenAI Chat
+Completions) tetap tersedia sebagai preset/legacy config.
 
 Fitur inti mencakup adapter 9Router dengan streaming/retry/fallback dan telemetri,
 ledger SQLite, Action Receipts (`RCPT-XX`), Tier 0 pre-compiler, Local Token Vault
@@ -21,7 +23,8 @@ opsional (FR-32 Tahap A + B + C, extra `tui`).
 - Windows 10/11 (PowerShell atau `cmd.exe`)
 - Python 3.12+
 - [`uv`](https://docs.astral.sh/uv/)
-- 9Router lokal berjalan di `http://localhost:20128/v1` (hanya untuk sesi live)
+- 9Router lokal berjalan di `http://localhost:20128/v1` (hanya bila memakai
+  provider 9Router atau config legacy `"gateway"`; provider lain tidak butuh 9Router)
 
 ## Instalasi
 
@@ -54,15 +57,19 @@ seperti placeholder, dan tidak pernah mencetak nilai key.
 
 Key provider lain dibaca dari environment yang ditunjuk `{env:NAMA}` pada
 `api_key` provider (mis. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-`GEMINI_API_KEY`). Alternatif tanpa environment: `uv run delta-harness connect
-<provider> [--name <auth-name>]` menyimpan key ke `~/.delta_harness/auth.json`
-dengan input tersamar (`getpass`; di TUI memakai modal password) dan izin privat
-best-effort (`chmod 600` di POSIX, `icacls` di Windows). Key kemudian dirujuk
-sebagai `"api_key": "{auth:nama}"` dan terikat ke `base_url` saat disimpan; jika
-`base_url` provider berbeda, resolver menolak tanpa mengirim request. Key literal
-di config yang di-track git memicu peringatan tanpa mencetak nilainya, dan config
-berisi key literal atau `auth.json` tidak dapat dibaca tool (`config_contains_key`
-/ `auth_store`). Override home global untuk pengujian: `DELTA_HARNESS_HOME`.
+`GEMINI_API_KEY`). Alur utama: `uv run delta-harness connect <provider>
+[--name <auth-name>] [--model <id>]` (atau `/connect [provider] [auth-name]`
+di REPL/TUI) memilih provider, meminta API key tersamar (`getpass`; di TUI
+memakai modal password), mengambil daftar model provider (best-effort
+`GET /models` / `/v1/models`, bisa juga ketik id manual), lalu menerapkan
+provider+model ke **Planner dan Executor** sekaligus. Key disimpan ke
+`~/.delta_harness/auth.json` dengan izin privat best-effort (`chmod 600` di
+POSIX, `icacls` di Windows) dan dirujuk sebagai `"api_key": "{auth:nama}"`
+serta terikat ke `base_url` saat disimpan; jika `base_url` provider berbeda,
+resolver menolak tanpa mengirim request. Key literal di config yang di-track git
+memicu peringatan tanpa mencetak nilainya, dan config berisi key literal atau
+`auth.json` tidak dapat dibaca tool (`config_contains_key` / `auth_store`).
+Override home global untuk pengujian: `DELTA_HARNESS_HOME`.
 
 ## Konfigurasi & provider (`v0.5`)
 
@@ -81,8 +88,12 @@ di level yang sama dianggap ambigu. Format JSONC didukung (komentar `//`/`/* */`
 dan trailing comma). `uv run delta-harness init [--force] [--json] [--config]`
 membuat config proyek dari template; `uv run delta-harness config [--json]`
 menampilkan sumber/path/workspace aktif, dan `status` menampilkan `Config source:`.
-Konfigurasi lama `"gateway"` (tanpa `"providers"`) tetap berjalan dan memakai
-buffer gateway 2000 token.
+Default paket/`init` bersifat provider-agnostic: tidak ada `gateway`, `worker_free`,
+atau ID model karangan; binding `planner`/`executor` kosong dan diisi oleh
+`/connect` (atau `connect`). Konfigurasi lama `"gateway"` (tanpa `"providers"`)
+tetap berjalan dan memakai buffer gateway 2000 token; saat `/connect` dijalankan,
+migrasi ke `providers.9router` ditawarkan dengan backup `<config>.bak` yang
+mempertahankan komentar JSONC.
 
 ### Contoh config JSONC multi-provider
 
@@ -208,10 +219,21 @@ Perilaku penting:
   request non-stream/stream, tool use, dan normalisasi `stop_reason`/`usage`
   ditangani adapter native.
 - **Persetujuan host**: `{env:...}`/`{auth:...}` untuk host non-resmi (bukan
-  host official preset/localhost) meminta persetujuan sekali per proyek+host dan
-  disimpan di `<workspace>/.delta_harness/trusted_hosts.json`. Mode
-  `-p`/non-interaktif gagal lebih awal dengan pesan persetujuan; key tidak
-  pernah ditulis ke file persetujuan.
+  host official preset/localhost) meminta persetujuan sekali per proyek dan
+  disimpan di file global `~/.delta_harness/trusted_hosts.json` yang terikat ke
+  `project + provider + scheme + host + port`; file workspace
+  `.delta_harness/trusted_hosts.json` diabaikan/diperlakukan tidak tepercaya.
+  Mode `-p`/non-interaktif gagal lebih awal dengan pesan persetujuan; key tidak
+  pernah ditulis ke file persetujuan. Request ber-API key ke `http://` non-lokal
+  (selain localhost/127.0.0.1) ditolak sebelum HTTP, termasuk saat
+  `allow_insecure_host_keys` aktif.
+- **Error terminal**: key kosong/tidak ditemukan atau HTTP 401 tidak di-retry dan
+  tidak fallback; pesan menyebut provider dan remediasi
+  (`/connect <provider>` atau `delta-harness connect <provider>`). Error jalur
+  non-legacy tidak memakai awalan `9Router error:`.
+- **Biaya kecil**: format biaya adaptif sehingga nilai USD/IDR positif yang
+  sangat kecil tidak tampil sebagai `0.00` (format normal tetap seperti
+  `Rp 1.47`, `Rp 93,87`, `estimasi Rp 12.50`).
 - **Scrub key**: key provider yang ter-resolve didaftarkan ke `LocalTokenVault`
   sehingga ikut discrub di prompt, transcript, SQLite, export, pesan error, dan
   environment shell (nama env `{env:...}` provider juga dibersihkan dari child).
@@ -227,7 +249,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**824 passed, 4 skipped** (5 menit; 4 skip = symlink tidak diizinkan Windows).
+**848 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -246,8 +268,9 @@ uv run delta-harness tui --session S-123
 uv run delta-harness --help
 ```
 
-- Default model: `models.executor` (`kenari/muse-ember-1-1`). Override dengan
-  `--model` atau `--config`.
+- Model aktif berasal dari `models.executor`/`models.planner` yang diisi lewat
+  `/connect`/`connect` (default paket tidak berisi ID model karangan). Override
+  dengan `--model` atau `--config`.
 - `--session`/`-s <id>` membuat sesi baru atau melanjutkan sesi yang sudah ada.
   Resume memvalidasi `pinned_prefix_hash` (model, system prompt, toolset, versi);
   mismatch menghasilkan error yang jelas, bukan crash. Riwayat pesan dan pasangan
@@ -277,10 +300,17 @@ uv run delta-harness --help
   - `/learnings [pending|view|approve <id>|reject <id>|graduate|evict]` mengelola
     rule `agent_learnings`; menampilkan `AGENT_LEARNINGS.md` butuh persetujuan
     eksplisit.
-  - `/model [nomor|provider:id]` menampilkan binding model dari config atau
-    mengganti model lane aktif lintas-provider (flush `model_swap` hanya pada
-    lane aktif). `/connect [provider] [auth-name]` meminta API key tersamar dan
-    menyimpannya ke `~/.delta_harness/auth.json` (ditolak di mode non-interaktif).
+  - `/model [nomor|provider:id] [--all|all|semua] [--role planner|executor]
+    [--planner|--executor]` menampilkan binding model dari config atau mengganti
+    model lane aktif/lintas-role; perubahan disimpan ke config aktif (JSONC
+    komentar dipertahankan) dan lane yang berubah di-flush `model_swap`.
+    `/planner <model>` dan `/executor <model>` juga menyimpan perubahan role.
+    `/connect [provider] [auth-name]` menjalankan alur provider → key tersamar →
+    pilih model (daftar fetch/manual) → terapkan ke Planner+Executor; config
+    global `~/.delta_harness/config.jsonc` dibuat bila proyek belum punya config,
+    dan config legacy `gateway` ditawarkan migrasi dengan backup `.bak`.
+    `/connect` ditolak di mode non-interaktif. CLI `model <seleksi>` juga
+    menyimpan dengan flag role/all; `model` tanpa seleksi tetap menampilkan daftar.
 - Output streaming selalu discrub vault; token yang berpotensi menjadi bagian
   secret ditahan sampai aman, sehingga secret yang terpecah antar-chunk tidak
   bocor ke konsol.
@@ -482,7 +512,11 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
 - **Keamanan**: semua teks dinamis di-escape (Textual `Text`, `markup=False`,
   glyph aman), streaming melewati scrub/drain yang mencegah secret terpotong
   antar-chunk, teks prompt konfirmasi di-scrub sebelum masuk modal, dan input
-  API key `/connect` memakai `Input(password=True)` tanpa echo/log.
+  API key `/connect` memakai `Input(password=True)` tanpa echo/log. Setelah key
+  disimpan, TUI mengambil daftar model di thread daemon latar lalu membuka
+  `ConnectModelModal` (`#connect-model-input`/`#connect-model-save`; Enter
+  memilih default, kosong/EOF=lewati, Esc=batal) dan menerapkan config provider
+  pada worker.
 - **Modal konfirmasi (Tahap B)**: shell memakai modal perintah penuh yang bisa
   di-scroll, cwd, timeout, dan penanda "tanpa sandbox OS"; penulisan path
   terproteksi memakai modal serupa. Fokus awal selalu di **Tolak**; `Esc`,
@@ -519,7 +553,10 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
 - Fitur `v0.5` bagian lain (`/mode`, Workflow Runner) dan `v0.6` (multi-agent
   blackboard, file mutex lock) belum ada; yang sudah dikerjakan di `v0.5` adalah
-  konfigurasi/provider (`A`) serta **Delta Cockpit TUI Tahap A + B + C**.
+  konfigurasi/provider/onboarding (`A`: `/connect`, model fetch + pemilihan,
+  persistensi `/model`/`/planner`/`/executor`, migrasi legacy `.bak`, config
+  global, error terminal/401, keamanan host/HTTP/biaya kecil) serta **Delta
+  Cockpit TUI Tahap A + B + C** (termasuk modal model `/connect`).
 - Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
   versi dependency belum diotomatiskan.
 - Provider/preset multi-provider diuji dengan mock transport; pengujian live

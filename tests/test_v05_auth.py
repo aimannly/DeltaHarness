@@ -144,6 +144,9 @@ def test_cli_connect_command_masked_input_saves_private_auth_without_printing_ke
     config.write_text(json.dumps(_provider_config()), encoding="utf-8")
     secret = "my-cli-secret-value-9876543210"
     prompts: list[str] = []
+    monkeypatch.setattr(
+        "delta_harness.onboarding.fetch_provider_models", lambda *a, **k: []
+    )
 
     def fake_getpass(prompt: str = "") -> str:
         prompts.append(prompt)
@@ -175,6 +178,9 @@ def test_session_slash_connect_masked_and_key_registered_in_vault(
     ws.mkdir()
     secret = "plain-looking-secret-token-without-pattern"
     monkeypatch.setattr("getpass.getpass", lambda prompt="": secret)
+    monkeypatch.setattr(
+        "delta_harness.onboarding.fetch_provider_models", lambda *a, **k: []
+    )
     session = HarnessSession(
         config=_provider_config(),
         config_path=config,
@@ -313,6 +319,9 @@ def test_pilot_connect_modal_masked_saves_private_auth_without_leaking(
     ws = tmp_path / "ws"
     ws.mkdir()
     secret = "tui-connect-secret-abcdef1234567890"
+    monkeypatch.setattr(
+        "delta_harness.onboarding.fetch_provider_models", lambda *a, **k: []
+    )
     app = CockpitApp(
         config_path=config,
         workspace=ws,

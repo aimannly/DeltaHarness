@@ -429,11 +429,16 @@ def format_compact_tokens(value: int | None) -> str:
 
 
 def _format_cost(state: CockpitState) -> str:
+    from delta_harness import usage as usage_mod
+
     if state.cost_unknown or state.session_cost_idr is None:
         return f"estimasi Rp {UNKNOWN}"
     currency = (state.currency or "IDR").strip()
     symbol = "Rp" if currency.upper() in {"IDR", "RP"} else currency
-    return f"estimasi {symbol} {state.session_cost_idr:,.2f}"
+    return (
+        f"estimasi {symbol} "
+        f"{usage_mod.format_cost_value(state.session_cost_idr, decimal_sep='.', thousands_sep=',')}"
+    )
 
 
 def _format_cache(state: CockpitState) -> str:
@@ -682,10 +687,14 @@ def _short_tokens(value: int) -> str:
 
 
 def _format_idr(value: float) -> str:
-    text = f"{float(value):,.2f}"
-    if text.endswith(".00"):
-        text = text[:-3]
-    return text.replace(",", "_").replace(".", ",").replace("_", ".")
+    from delta_harness import usage as usage_mod
+
+    formatted = usage_mod.format_cost_value(
+        value, decimal_sep=",", thousands_sep="."
+    )
+    if abs(float(value)) >= 0.01 and formatted.endswith(",00"):
+        return formatted[:-3]
+    return formatted
 
 
 def _status_cost(state: CockpitState) -> tuple[str, str]:

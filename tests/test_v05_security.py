@@ -138,6 +138,7 @@ def test_tool_cannot_read_config_with_literal_key_or_auth_json(tmp_path: Path) -
 def test_non_official_host_env_key_requires_one_time_project_approval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DELTA_HARNESS_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PROXY_API_KEY", "proxy-secret-key-123456")
     cfg = _custom_config()
     config_path = tmp_path / "harness.config.json"
@@ -166,9 +167,11 @@ def test_non_official_host_env_key_requires_one_time_project_approval(
         assert prompts and "proxy.example.test" in prompts[0]
         assert "proxy-secret-key-123456" not in prompts[0]
         assert approval_file_path(ws).is_file()
+        assert approval_file_path(ws) == (tmp_path / "home" / "trusted_hosts.json")
         stored = approval_file_path(ws).read_text(encoding="utf-8")
         assert "proxy.example.test" in stored
         assert "proxy-secret-key-123456" not in stored
+        assert not (ws / ".delta_harness" / "trusted_hosts.json").exists()
     finally:
         session.close()
 
@@ -196,6 +199,7 @@ def test_non_official_host_env_key_requires_one_time_project_approval(
 def test_official_and_localhost_providers_need_no_approval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DELTA_HARNESS_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret-key-123456")
     cfg = {
         "providers": {
@@ -238,6 +242,7 @@ def test_official_and_localhost_providers_need_no_approval(
 def test_prompt_mode_fails_for_unapproved_non_official_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DELTA_HARNESS_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PROXY_API_KEY", "proxy-secret-key-123456")
     cfg = _custom_config()
     config_path = tmp_path / "harness.config.json"

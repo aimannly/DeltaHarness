@@ -3,8 +3,10 @@
 Auth entries are bound to the provider base URL used at ``/connect`` so a
 later config change cannot silently redirect a stored credential to another
 host.  Host approvals for non-official/non-local hosts using ``{env:}`` /
-``{auth:}`` keys are stored once per project + host under the project's
-``.delta_harness`` directory.
+``{auth:}`` keys are stored in a single user-global file
+(``~/.delta_harness/trusted_hosts.json``) bound to project + provider +
+scheme + host + port.  A workspace-local ``.delta_harness/trusted_hosts.json``
+is never read or trusted.
 """
 
 from __future__ import annotations
@@ -204,11 +206,12 @@ def api_key_ref_kind(api_key_ref: Any) -> str:
     return "literal" if text else "none"
 
 
-# --- Host approvals (once per project+host) ---------------------------------
+# --- Host approvals (global, bound to project+provider+origin) -------------
 
 
 def approval_file_path(workspace: str | os.PathLike[str]) -> Path:
-    return Path(workspace) / ".delta_harness" / "trusted_hosts.json"
+    """Return the user-global approval file (workspace argument kept for API)."""
+    return harness_home() / "trusted_hosts.json"
 
 
 def _project_key(workspace: str | os.PathLike[str]) -> str:
@@ -218,32 +221,164 @@ def _project_key(workspace: str | os.PathLike[str]) -> str:
         return os.path.normcase(str(Path(workspace).absolute()))
 
 
-def load_approvals(workspace: str | os.PathLike[str]) -> set[str]:
+def _origin_binding(
+    *,
+    host: str,
+    base_url: str | None = None,
+    scheme: str | None = None,
+    port: int | None = None,
+) -> tuple[str, str, int | None, str]:
+    parsed = urlparse(str(base_url or "").strip()) if base_url else None
+    if parsed is not None and (parsed.scheme or parsed.hostname):
+        scheme_value = (parsed.scheme or scheme or "").lower()
+        host_value = (parsed.hostname or host or "").strip().lower()
+        if parsed.port is not None:
+            port_value: int | None = int(parsed.port)
+        elif port is not None:
+            port_value = int(port)
+        elif scheme_value == "https":
+            port_value = 443
+        elif scheme_value == "http":
+            port_value = 80
+        else:
+            port_value = None
+    else:
+        scheme_value = str(scheme or "https").strip().lower()
+        host_value = str(host or "").strip().lower()
+        port_value = int(port) if port is not None else None
+        if port_value is None and host_value.count(":") == 1:
+            maybe_host, maybe_port = host_value.rsplit(":", 1)
+            if maybe_port.isdigit():
+                host_value = maybe_host
+                port_value = int(maybe_port)
+        if port_value is None:
+            if scheme_value == "https":
+                port_value = 443
+            elif scheme_value == "http":
+                port_value = 80
+    origin = (
+        f"{scheme_value}://{host_value}:{port_value}"
+        if port_value is not None
+        else f"{scheme_value}://{host_value}"
+    )
+    return scheme_value, host_value, port_value, origin
+
+
+def _load_approval_entries(workspace: str | os.PathLike[str]) -> list[dict[str, Any]]:
     path = approval_file_path(workspace)
     if not path.is_file():
-        return set()
+        return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set()
+        return []
     if not isinstance(data, dict):
-        return set()
-    hosts = data.get("hosts")
-    return {str(host).lower() for host in hosts} if isinstance(hosts, list) else set()
+        return []
+    approvals = data.get("approvals")
+    if not isinstance(approvals, list):
+        return []
+    project = _project_key(workspace)
+    entries: list[dict[str, Any]] = []
+    for item in approvals:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("project") or "") != project:
+            continue
+        if not item.get("host"):
+            continue
+        entries.append(dict(item))
+    return entries
 
 
-def host_is_approved(workspace: str | os.PathLike[str], host: str) -> bool:
-    return str(host or "").strip().lower() in load_approvals(workspace)
+def load_approvals(workspace: str | os.PathLike[str]) -> set[str]:
+    return {
+        str(entry.get("origin") or entry.get("host") or "")
+        for entry in _load_approval_entries(workspace)
+    }
 
 
-def approve_host(workspace: str | os.PathLike[str], host: str) -> Path:
-    normalized = str(host or "").strip().lower()
-    if not normalized:
+def host_is_approved(
+    workspace: str | os.PathLike[str],
+    host: str,
+    *,
+    provider: str | None = None,
+    base_url: str | None = None,
+    scheme: str | None = None,
+    port: int | None = None,
+) -> bool:
+    scheme_value, host_value, port_value, _origin = _origin_binding(
+        host=host, base_url=base_url, scheme=scheme, port=port
+    )
+    if not host_value:
+        return False
+    for entry in _load_approval_entries(workspace):
+        if str(entry.get("host") or "").lower() != host_value:
+            continue
+        if str(entry.get("scheme") or "").lower() != scheme_value:
+            continue
+        try:
+            entry_port = int(entry.get("port")) if entry.get("port") is not None else None
+        except (TypeError, ValueError):
+            continue
+        if entry_port != port_value:
+            continue
+        if provider is not None and str(entry.get("provider") or "") != provider:
+            continue
+        return True
+    return False
+
+
+def approve_host(
+    workspace: str | os.PathLike[str],
+    host: str,
+    *,
+    provider: str = "",
+    base_url: str | None = None,
+    scheme: str | None = None,
+    port: int | None = None,
+) -> Path:
+    scheme_value, host_value, port_value, origin = _origin_binding(
+        host=host, base_url=base_url, scheme=scheme, port=port
+    )
+    if not host_value:
         raise ConfigError("host untuk persetujuan tidak boleh kosong")
     path = approval_file_path(workspace)
-    hosts = load_approvals(workspace)
-    hosts.add(normalized)
-    payload = {"version": 1, "project": _project_key(workspace), "hosts": sorted(hosts)}
+    project = _project_key(workspace)
+    payload: dict[str, Any] = {"version": 2, "approvals": []}
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and isinstance(existing.get("approvals"), list):
+                payload["approvals"] = [
+                    item
+                    for item in existing["approvals"]
+                    if isinstance(item, dict)
+                ]
+        except (OSError, ValueError):
+            pass
+    entry = {
+        "project": project,
+        "provider": str(provider or ""),
+        "scheme": scheme_value,
+        "host": host_value,
+        "port": port_value,
+        "origin": origin,
+    }
+    key = (project, entry["provider"], scheme_value, host_value, port_value)
+    kept = [
+        item
+        for item in payload["approvals"]
+        if (
+            str(item.get("project") or ""),
+            str(item.get("provider") or ""),
+            str(item.get("scheme") or "").lower(),
+            str(item.get("host") or "").lower(),
+            item.get("port"),
+        )
+        != key
+    ]
+    kept.append(entry)
+    payload["approvals"] = kept
     _atomic_write_json(path, payload, private=True)
     return path
 
@@ -257,6 +392,9 @@ def ensure_host_approval(
     official_hosts: tuple[str, ...],
     interactive: bool,
     confirm_fn: Any = None,
+    base_url: str | None = None,
+    scheme: str | None = None,
+    port: int | None = None,
 ) -> None:
     """Require one-time approval for non-official/non-local env/auth keys.
 
@@ -269,7 +407,14 @@ def ensure_host_approval(
         return
     if is_official_or_local_host(host, official_hosts=official_hosts):
         return
-    if host_is_approved(workspace, host):
+    if host_is_approved(
+        workspace,
+        host,
+        provider=provider_key,
+        base_url=base_url,
+        scheme=scheme,
+        port=port,
+    ):
         return
     if not interactive:
         raise AuthStoreError(
@@ -295,7 +440,14 @@ def ensure_host_approval(
         raise AuthStoreError(
             f"persetujuan host {host!r} ditolak untuk provider {provider_key!r}"
         )
-    approve_host(workspace, host)
+    approve_host(
+        workspace,
+        host,
+        provider=provider_key,
+        base_url=base_url,
+        scheme=scheme,
+        port=port,
+    )
 
 
 def literal_key_warnings(

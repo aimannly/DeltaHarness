@@ -1,40 +1,72 @@
 {
-  "gateway": {
-    "base_url": "http://localhost:20128/v1",
-    "timeout_sec": 120,
-    "request_timeout_sec": 300,
-    "version": "0.6.3"
+  "providers": {
+    "openai": {
+      "preset": "openai",
+      "type": "openai-compatible",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "{env:OPENAI_API_KEY}"
+    },
+    "anthropic": {
+      "preset": "anthropic",
+      "type": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "api_key": "{env:ANTHROPIC_API_KEY}"
+    },
+    "openrouter": {
+      "preset": "openrouter",
+      "type": "openai-compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "{env:OPENROUTER_API_KEY}"
+    },
+    "gemini": {
+      "preset": "gemini",
+      "type": "openai-compatible",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key": "{env:GEMINI_API_KEY}"
+    },
+    "deepseek": {
+      "preset": "deepseek",
+      "type": "openai-compatible",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "{env:DEEPSEEK_API_KEY}"
+    },
+    "groq": {
+      "preset": "groq",
+      "type": "openai-compatible",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "{env:GROQ_API_KEY}"
+    },
+    "mistral": {
+      "preset": "mistral",
+      "type": "openai-compatible",
+      "base_url": "https://api.mistral.ai/v1",
+      "api_key": "{env:MISTRAL_API_KEY}"
+    },
+    "ollama": {
+      "preset": "ollama",
+      "type": "openai-compatible",
+      "base_url": "http://localhost:11434/v1",
+      "api_key": null
+    }
   },
   "models": {
     "default_single_lane_role": "executor",
     "planner": {
-      "id": "kenari/deepseek-v4-1-flash-1214",
+      "provider": "",
+      "id": "",
       "context_limit": 120000,
       "output_limit": 16000,
       "reasoning_effort": "high",
-      "currency": "IDR",
-      "price_miss_per_1m": 3250,
-      "price_hit_per_1m": 95,
-      "price_write_per_1m": 0,
-      "price_out_per_1m": 6000,
-      "fallback": "kenari/glm-5-3-flash"
+      "currency": "IDR"
     },
     "executor": {
-      "id": "kenari/muse-ember-1-1",
+      "provider": "",
+      "id": "",
       "context_limit": 120000,
       "output_limit": 16000,
       "reasoning_effort": "low",
-      "currency": "IDR",
-      "price_miss_per_1m": 1500,
-      "price_hit_per_1m": 50,
-      "price_write_per_1m": 0,
-      "price_out_per_1m": 5500,
-      "fallback": "kenari/deepseek-v4-1-flash-1214"
-    },
-    "worker_free": [
-      "deepseek-v4.1-flash-free",
-      "oc/muse-ember-1.1-free"
-    ]
+      "currency": "IDR"
+    }
   },
   "planner_executor": {
     "require_plan_approval": true,
@@ -80,8 +112,7 @@
     "default_mode": "coding",
     "approval_policy": "workspace_auto",
     "global_usage_db": "D:\\.delta_harness\\global_usage.db",
-    "max_concurrent_subagents": 3,
-    "gateway_prompt_buffer_tokens": 2000
+    "max_concurrent_subagents": 3
   },
   "ledger": {
     "db_path": ".delta_harness/ledger.db",

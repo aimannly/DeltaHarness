@@ -410,8 +410,63 @@ def build_usage_report(
     )
 
 
+def format_cost_value(
+    value: float,
+    *,
+    decimal_sep: str = ".",
+    thousands_sep: str = ",",
+    normal_decimals: int = 2,
+) -> str:
+    """Format a cost without collapsing tiny positive values to zero."""
+    import math
+
+    numeric = float(value)
+    if numeric == 0:
+        decimals = normal_decimals
+        strip = False
+    elif abs(numeric) < 0.01:
+        decimals = min(12, max(2, 2 - int(math.floor(math.log10(abs(numeric))))))
+        strip = True
+    else:
+        decimals = normal_decimals
+        strip = False
+    raw = f"{numeric:,.{decimals}f}"
+    if "." in raw:
+        integer_part, fraction = raw.rsplit(".", 1)
+    else:
+        integer_part, fraction = raw, ""
+    if strip:
+        fraction = fraction.rstrip("0")
+        if len(fraction) < 2:
+            fraction = fraction.ljust(2, "0")
+    sign = "-" if integer_part.startswith("-") else ""
+    digits = integer_part.lstrip("-").replace(",", "")
+    groups: list[str] = []
+    while len(digits) > 3:
+        groups.insert(0, digits[-3:])
+        digits = digits[:-3]
+    groups.insert(0, digits or "0")
+    grouped = sign + thousands_sep.join(groups)
+    return f"{grouped}{decimal_sep}{fraction}" if fraction else grouped
+
+
 def _format_cost(value: float | None) -> str:
-    return "tidak diketahui" if value is None else f"{value:,.6f}"
+    if value is None:
+        return "tidak diketahui"
+    import math
+
+    numeric = float(value)
+    if numeric != 0 and abs(numeric) < 0.01:
+        decimals = min(12, max(6, 2 - int(math.floor(math.log10(abs(numeric))))))
+        raw = f"{numeric:,.{decimals}f}"
+        if "." in raw:
+            integer_part, fraction = raw.split(".", 1)
+            fraction = fraction.rstrip("0")
+            if len(fraction) < 2:
+                fraction = fraction.ljust(2, "0")
+            return f"{integer_part}.{fraction}"
+        return raw
+    return f"{numeric:,.6f}"
 
 
 def _format_rate(value: float | None) -> str:

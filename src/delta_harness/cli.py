@@ -21,7 +21,7 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 
-from delta_harness import __version__, awareness, usage as usage_mod
+from delta_harness import __version__, awareness, onboarding, usage as usage_mod
 from delta_harness.auth import (
     api_key_ref_kind,
     ensure_host_approval,
@@ -382,7 +382,8 @@ class MeterState:
             )
             prefix = "Rp" if currency == "IDR" else str(currency)
             lines.append(
-                f"Biaya sesi (estimasi, {currency}): {prefix} {self.session_cost_idr:,.2f}"
+                f"Biaya sesi (estimasi, {currency}): {prefix} "
+                f"{usage_mod.format_cost_value(self.session_cost_idr)}"
             )
         return lines
 
@@ -414,6 +415,32 @@ def non_interactive_confirm(prompt: str) -> bool:
     except OSError:
         pass
     return False
+
+
+def _prompt_input(prompt: str) -> str:
+    try:
+        return str(input(prompt) or "")
+    except (EOFError, OSError, KeyboardInterrupt):
+        return ""
+
+
+def _prompt_yes_no(prompt: str, *, default: bool = True) -> bool:
+    raw = _prompt_input(prompt).strip().lower()
+    if not raw:
+        return default
+    return raw in {"y", "ya", "yes"}
+
+
+def _provider_protocol(config: Mapping[str, Any], provider: str) -> str:
+    preset = PROVIDER_PRESETS.get(str(provider or "").strip().lower())
+    if preset is not None:
+        return preset.protocol
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    if isinstance(providers, Mapping):
+        entry = providers.get(provider)
+        if isinstance(entry, Mapping) and entry.get("type"):
+            return str(entry["type"])
+    return "openai-compatible"
 
 
 def denied_tool_names(config: Mapping[str, Any]) -> set[str]:
@@ -1249,6 +1276,7 @@ class HarnessSession:
                     official_hosts=spec.official_hosts,
                     interactive=bool(self.interactive),
                     confirm_fn=self.confirm_fn,
+                    base_url=spec.base_url,
                 )
             except Exception as exc:
                 raise ConfigError(str(exc)) from exc
@@ -1275,63 +1303,172 @@ class HarnessSession:
         lines.append("Pakai /model <nomor|provider:id> untuk memilih model.")
         return "\n".join(lines)
 
+    def _persist_model_roles(
+        self,
+        roles: Sequence[str],
+        provider_key: str | None,
+        model_id: str,
+    ) -> Path | None:
+        target, new_data = onboarding.persist_model_bindings(
+            config_path=self.config_path,
+            config_data=self.config,
+            roles=list(roles),
+            provider=provider_key,
+            model_id=model_id,
+        )
+        if target is not None and new_data is not None:
+            self.config = new_data
+            self.config_path = target
+            try:
+                self._base_planner_binding = resolve_model_binding(new_data, "planner")
+                self._base_executor_binding = resolve_model_binding(new_data, "executor")
+            except Exception:
+                pass
+            self._api_key_providers_checked = False
+        return target
+
+    def _switch_model_roles(
+        self,
+        roles: Sequence[str],
+        provider_key: str | None,
+        model_id: str,
+    ) -> str:
+        has_providers = isinstance(self.config.get("providers"), Mapping) and bool(
+            self.config.get("providers")
+        )
+        changed_roles: list[str] = []
+        for role in roles:
+            try:
+                changed = self.set_lane_model(
+                    role,
+                    model_id,
+                    provider=provider_key if has_providers else None,
+                )
+            except Exception as exc:
+                return f"Model tidak dapat diganti: {exc}"
+            if changed:
+                changed_roles.append(role)
+        persisted: Path | None = None
+        if has_providers:
+            try:
+                persisted = self._persist_model_roles(
+                    roles, provider_key if has_providers else None, model_id
+                )
+            except Exception as exc:
+                return f"Model diganti tetapi config gagal disimpan: {exc}"
+        if not changed_roles:
+            return f"Model {', '.join(roles)} tetap {model_id}."
+        if list(roles) == ["planner"]:
+            label = "Planner"
+        elif list(roles) == ["executor"]:
+            label = "Executor"
+        else:
+            label = "Planner+Executor"
+        prefix = (
+            f"{provider_key}:" if has_providers and provider_key else ""
+        )
+        message = (
+            f"Model {label} diganti ke {prefix}{model_id}; lane {label} "
+            "di-flush (model_swap)."
+        )
+        if persisted is not None:
+            message += f" Config disimpan ke {persisted}."
+        return message
+
     def select_model(self, arg: str) -> str:
         raw = str(arg or "").strip()
         if not raw:
             return self.render_models()
-        options = self.list_models()
-        choice: dict[str, str] | None = None
-        if raw.isdigit():
-            index = int(raw)
-            if 1 <= index <= len(options):
-                choice = options[index - 1]
-            else:
-                return f"Model nomor {index} tidak tersedia (1..{len(options)})."
-        else:
-            for option in options:
-                if raw in (option["id"], f"{option['provider']}:{option['id']}") or (
-                    raw.startswith(f"{option['provider']}/")
-                    and raw.split("/", 1)[1] == option["id"]
-                ):
-                    choice = option
-                    break
-            if choice is None and ":" in raw:
-                provider_name, model_id = raw.split(":", 1)
-                try:
-                    resolve_provider(self.config, provider_name)
-                except Exception as exc:
-                    return f"Model tidak dikenal: {exc}"
-                choice = {"provider": provider_name, "id": model_id.strip(), "role": "custom"}
-            if choice is None:
-                provider_name = self.binding.provider_key or "9router"
-                target = raw
-                if isinstance(self.config.get("providers"), Mapping) and self.config.get("providers"):
-                    try:
-                        resolved_spec = resolve_provider(self.config, provider_name)
-                        if resolved_spec.key:
-                            pass
-                    except Exception:
-                        pass
-                choice = {"provider": provider_name, "id": target, "role": self.lane}
-        target_lane = self.lane if self.lane in ("planner", "executor") else "executor"
-        model_ref = choice["id"]
         try:
-            self._validate_provider_key_hosts()
-            changed = self.set_lane_model(
-                target_lane,
-                model_ref,
-                provider=choice.get("provider")
-                if isinstance(self.config.get("providers"), Mapping)
-                and self.config.get("providers")
-                else None,
+            selection, roles, _all_roles = onboarding.parse_model_command_args(
+                raw, active_lane=self.lane
             )
         except Exception as exc:
             return f"Model tidak dapat diganti: {exc}"
-        if not changed:
-            return f"Model {self.lane.capitalize()} tetap {choice['id']}."
+        if not selection:
+            return self.render_models()
+        try:
+            self._validate_provider_key_hosts()
+            provider_key, model_id = onboarding.parse_model_selection(
+                self.config,
+                selection,
+                active_provider=self.binding.provider_key or None,
+            )
+        except Exception as exc:
+            return f"Model tidak dapat diganti: {exc}"
+        return self._switch_model_roles(roles, provider_key, model_id)
+
+    def _apply_connected_config(self, result: onboarding.ConnectResult) -> None:
+        self.config = dict(result.data)
+        if result.config_path is not None:
+            self.config_path = Path(result.config_path)
+        self._api_key_providers_checked = False
+        try:
+            self._register_provider_secrets()
+        except Exception:
+            pass
+        for lane in ("planner", "executor"):
+            try:
+                binding = resolve_model_binding(self.config, lane)
+            except Exception:
+                continue
+            if not str(binding.model_id or "").strip():
+                continue
+            try:
+                self.set_lane_model(
+                    lane,
+                    binding.model_id,
+                    provider=binding.provider_key or None,
+                )
+            except Exception:
+                pass
+        try:
+            self._base_planner_binding = resolve_model_binding(self.config, "planner")
+            self._base_executor_binding = resolve_model_binding(self.config, "executor")
+        except Exception:
+            pass
+
+    def apply_connect(
+        self,
+        provider_name: str | None,
+        auth_name: str | None,
+        *,
+        model_id: str | None = None,
+        base_url: str | None = None,
+        migration_decision: bool | None = True,
+    ) -> str:
+        """Apply provider/auth/model config to the active config and session."""
+        target = str(provider_name or "").strip()
+        if not target:
+            target = str(self.binding.provider_key or "9router")
+        try:
+            resolved_base = onboarding.resolve_base_url_for_provider(
+                self.config, target, base_url=base_url
+            )
+        except Exception as exc:
+            return f"Connect gagal: {exc}"
+        name = onboarding.resolve_auth_name(self.config, target, auth_name)
+        config_path = self.config_path
+        if config_path is None:
+            return "Connect gagal: config path tidak diketahui."
+        try:
+            result = onboarding.apply_connect_config(
+                config_path=config_path,
+                workspace=self.workspace,
+                source="explicit",
+                provider=target,
+                auth_name=name,
+                base_url=resolved_base,
+                model_id=model_id,
+                migration_decision=migration_decision,
+            )
+        except Exception as exc:
+            return f"Connect gagal: {exc}"
+        self._apply_connected_config(result)
+        model_text = f" dengan model {result.model_id}" if result.model_id else ""
         return (
-            f"Model {self.lane.capitalize()} diganti ke {choice['provider']}:"
-            f"{self.active_model_id}; lane {self.lane.capitalize()} di-flush (model_swap)."
+            f"Provider {target} terhubung (auth {name!r}){model_text} dan "
+            f"diterapkan ke Planner+Executor. Config: {result.config_path}."
         )
 
     def connect_auth(
@@ -1341,27 +1478,63 @@ class HarnessSession:
         api_key: str | None = None,
         base_url: str | None = None,
         auth_name: str | None = None,
+        model_id: str | None = None,
+        choose_model: bool = True,
+        apply_config: bool = True,
+        migration_decision: bool | None = None,
+        input_fn: Callable[[str], str] | None = None,
+        output_fn: Callable[[str], None] | None = None,
     ) -> str:
-        providers = self.config.get("providers")
-        target = str(provider_name or "").strip() or self.binding.provider_key or "9router"
-        resolved_base = base_url
-        if not resolved_base:
-            if isinstance(providers, Mapping) and target in providers:
-                spec = resolve_provider(self.config, target)
-                resolved_base = spec.base_url
-            elif target in PROVIDER_PRESETS and PROVIDER_PRESETS[target].base_url:
-                resolved_base = str(PROVIDER_PRESETS[target].base_url)
-            else:
-                spec = resolve_provider(self.config, None)
-                resolved_base = spec.base_url
+        try:
+            target = onboarding.select_provider_name(
+                self.config,
+                provider_name,
+                input_fn=input_fn,
+                output_fn=output_fn,
+                default_provider=self.binding.provider_key or None,
+            )
+        except Exception as exc:
+            return f"Connect gagal: {exc}"
+        try:
+            resolved_base = onboarding.resolve_base_url_for_provider(
+                self.config, target, base_url=base_url
+            )
+        except Exception as exc:
+            return f"Connect gagal: {exc}"
+        if (
+            apply_config
+            and migration_decision is None
+            and onboarding.is_legacy_gateway_config(self.config)
+        ):
+            decision = bool(
+                onboarding._safe_input(
+                    "Config legacy 'gateway' ditemukan. Migrasikan ke "
+                    "providers.9router dengan backup <config>.bak? [Y/n]: ",
+                    input_fn,
+                )
+                .strip()
+                .lower()
+                not in {"n", "no", "tidak"}
+            )
+            if not decision:
+                return "Migrasi config legacy dibatalkan; config tidak diubah."
+            migration_decision = True
         if api_key is None:
             import getpass
 
-            api_key = getpass.getpass(f"API key untuk {target} (tersamar)> ")
+            try:
+                api_key = getpass.getpass(
+                    f"API key untuk {target} (tersamar)> "
+                )
+            except (EOFError, OSError, KeyboardInterrupt):
+                api_key = ""
         secret = str(api_key or "").strip()
         if not secret:
-            return "Connect dibatalkan: API key kosong."
-        name = str(auth_name or target).strip()
+            return (
+                f"Connect dibatalkan: API key untuk provider {target} kosong. "
+                f"Jalankan /connect {target} atau delta-harness connect {target}."
+            )
+        name = onboarding.resolve_auth_name(self.config, target, auth_name)
         try:
             path = save_auth_credential(name, secret, str(resolved_base))
         except Exception as exc:
@@ -1370,10 +1543,65 @@ class HarnessSession:
             self.vault.register_secret(secret)
         except Exception:
             pass
+        if not apply_config:
+            return (
+                f"Auth {name!r} disimpan ke {path} (izin pengguna saja), "
+                f"terikat ke base_url {resolved_base}."
+            )
+        chosen = str(model_id or "").strip() or None
+        if choose_model and not chosen:
+            out = output_fn or (
+                lambda text: self.console.print(
+                    text, markup=False, highlight=False, soft_wrap=True
+                )
+            )
+            models = onboarding.fetch_provider_models(
+                target,
+                resolved_base,
+                secret,
+                protocol=_provider_protocol(self.config, target),
+            )
+            existing_model = ""
+            models_cfg = self.config.get("models", {}) if isinstance(self.config, Mapping) else {}
+            if isinstance(models_cfg, Mapping):
+                for role_name in ("executor", "planner"):
+                    role_cfg = models_cfg.get(role_name)
+                    if isinstance(role_cfg, Mapping) and role_cfg.get("id"):
+                        existing_model = str(role_cfg["id"])
+                        break
+            chosen = onboarding.choose_model_via_prompt(
+                target,
+                models,
+                input_fn=input_fn,
+                output_fn=out,
+                existing_model=existing_model or None,
+            )
+        config_path = self.config_path
+        if config_path is None:
+            return (
+                f"Auth {name!r} disimpan ke {path} (izin pengguna saja), "
+                f"terikat ke base_url {resolved_base}. Config tidak disimpan."
+            )
+        try:
+            result = onboarding.apply_connect_config(
+                config_path=config_path,
+                workspace=self.workspace,
+                source="explicit",
+                provider=target,
+                auth_name=name,
+                base_url=resolved_base,
+                model_id=chosen,
+                migration_decision=migration_decision,
+            )
+        except Exception as exc:
+            return f"Connect gagal: {exc}"
+        self._apply_connected_config(result)
+        model_text = f" dengan model {result.model_id}" if result.model_id else ""
         return (
             f"Auth {name!r} disimpan ke {path} (izin pengguna saja), "
-            f"terikat ke base_url {resolved_base}. "
-            f"Pakai api_key \"{{auth:{name}}}\" pada provider."
+            f"terikat ke base_url {resolved_base}. Provider {target} "
+            f"diterapkan ke Planner+Executor{model_text}. "
+            f"Config: {result.config_path}."
         )
 
     def _digest_for_names(self, names: Sequence[str]) -> str:
@@ -2810,23 +3038,29 @@ class HarnessSession:
                 self._switch_lane("planner")
                 return f"Lane Planner aktif ({self.active_model_id})."
             try:
-                changed = self.set_lane_model("planner", args)
+                provider_key, model_id = onboarding.parse_model_selection(
+                    self.config,
+                    args,
+                    active_provider=self._lane_states["planner"].binding.provider_key
+                    or None,
+                )
             except Exception as exc:
                 return f"Model tidak dapat diganti: {exc}"
-            if not changed:
-                return f"Model Planner tetap {args}."
-            return f"Model Planner diganti ke {args}; lane Planner di-flush (model_swap)."
+            return self._switch_model_roles(["planner"], provider_key, model_id)
         if name == "/executor":
             if not args:
                 self._switch_lane("executor")
                 return f"Lane Executor aktif ({self.active_model_id})."
             try:
-                changed = self.set_lane_model("executor", args)
+                provider_key, model_id = onboarding.parse_model_selection(
+                    self.config,
+                    args,
+                    active_provider=self._lane_states["executor"].binding.provider_key
+                    or None,
+                )
             except Exception as exc:
                 return f"Model tidak dapat diganti: {exc}"
-            if not changed:
-                return f"Model Executor tetap {args}."
-            return f"Model Executor diganti ke {args}; lane Executor di-flush (model_swap)."
+            return self._switch_model_roles(["executor"], provider_key, model_id)
         if name == "/model":
             return self.select_model(args)
         if name == "/connect":
@@ -3906,13 +4140,27 @@ class HarnessSession:
         except RouterError as exc:
             self.last_turn_failed = True
             self._finish_task("paused")
-            message = f"9Router error: {exc}"
-            if isinstance(exc, RouterHTTPError) and exc.status_code == 401:
-                message += (
-                    f" (periksa {API_KEY_ENV}: env harus berisi key asli dari "
-                    "dashboard 9Router tanpa tanda kurung; jalankan "
-                    "`delta-harness status` untuk melihat peringatan placeholder)"
-                )
+            legacy = bool(getattr(exc, "legacy", True))
+            provider = str(getattr(exc, "provider", "") or "").strip()
+            if legacy:
+                message = f"9Router error: {exc}"
+                if isinstance(exc, RouterHTTPError) and exc.status_code == 401:
+                    message += (
+                        f" (periksa {API_KEY_ENV}: env harus berisi key asli dari "
+                        "dashboard 9Router tanpa tanda kurung; jalankan "
+                        "`delta-harness status` untuk melihat peringatan placeholder)"
+                    )
+            else:
+                text = str(exc)
+                if provider and provider.lower() not in text.lower():
+                    message = f"Provider {provider}: {text}"
+                elif text.lower().startswith("provider "):
+                    message = text
+                else:
+                    message = f"Provider {provider or 'provider'} error: {text}"
+                remediation = getattr(exc, "remediation", None)
+                if remediation and "connect" not in message.lower():
+                    message = f"{message} {remediation}"
             return finish(message)
         except Exception as exc:
             self.last_turn_failed = True
@@ -4060,13 +4308,6 @@ _INIT_CONFIG_TEMPLATE = '''{
   // Keep API keys out of this file: use {env:NAME} or `delta-harness connect`
   // with {auth:name}.
   "providers": {
-    "9router": {
-      "preset": "9router",
-      "type": "openai-compatible",
-      "base_url": "http://localhost:20128/v1",
-      "api_key": "{env:NINE_ROUTER_API_KEY}",
-      "gateway_prompt_buffer_tokens": 2000,
-    },
     "openai": {
       "preset": "openai",
       "type": "openai-compatible",
@@ -4079,40 +4320,62 @@ _INIT_CONFIG_TEMPLATE = '''{
       "base_url": "https://api.anthropic.com",
       "api_key": "{env:ANTHROPIC_API_KEY}",
     },
-    // Other presets: gemini, openrouter, deepseek, groq, mistral, ollama, custom
+    "openrouter": {
+      "preset": "openrouter",
+      "type": "openai-compatible",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "{env:OPENROUTER_API_KEY}",
+    },
+    "gemini": {
+      "preset": "gemini",
+      "type": "openai-compatible",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key": "{env:GEMINI_API_KEY}",
+    },
+    "deepseek": {
+      "preset": "deepseek",
+      "type": "openai-compatible",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "{env:DEEPSEEK_API_KEY}",
+    },
+    "groq": {
+      "preset": "groq",
+      "type": "openai-compatible",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "{env:GROQ_API_KEY}",
+    },
+    "mistral": {
+      "preset": "mistral",
+      "type": "openai-compatible",
+      "base_url": "https://api.mistral.ai/v1",
+      "api_key": "{env:MISTRAL_API_KEY}",
+    },
+    "ollama": {
+      "preset": "ollama",
+      "type": "openai-compatible",
+      "base_url": "http://localhost:11434/v1",
+      "api_key": null,
+    },
+    // Other presets: custom
   },
   "models": {
     "default_single_lane_role": "executor",
     "planner": {
-      "provider": "9router",
-      "id": "kenari/deepseek-v4-1-flash-1214",
+      "provider": "",
+      "id": "",
       "context_limit": 120000,
       "output_limit": 16000,
       "reasoning_effort": "high",
       "currency": "IDR",
-      "price_miss_per_1m": 3250,
-      "price_hit_per_1m": 95,
-      "price_write_per_1m": 0,
-      "price_out_per_1m": 6000,
-      "fallback": "kenari/glm-5-3-flash",
     },
     "executor": {
-      "provider": "9router",
-      "id": "kenari/muse-ember-1-1",
+      "provider": "",
+      "id": "",
       "context_limit": 120000,
       "output_limit": 16000,
       "reasoning_effort": "low",
       "currency": "IDR",
-      "price_miss_per_1m": 1500,
-      "price_hit_per_1m": 50,
-      "price_write_per_1m": 0,
-      "price_out_per_1m": 5500,
-      "fallback": "kenari/deepseek-v4-1-flash-1214",
     },
-    "worker_free": [
-      "deepseek-v4.1-flash-free",
-      "oc/muse-ember-1.1-free",
-    ],
   },
   "planner_executor": {
     "require_plan_approval": true,
@@ -4258,8 +4521,11 @@ def connect_command(
     base_url: Optional[str] = typer.Option(
         None, "--base-url", help="Override base_url yang diikat ke auth."
     ),
+    model: Optional[str] = typer.Option(
+        None, "--model", "-m", help="Model id untuk Planner+Executor."
+    ),
 ) -> None:
-    """Save an API key to ~/.delta_harness/auth.json with masked input."""
+    """Save API key (masked), choose model, and apply provider config."""
     import getpass
 
     console = Console()
@@ -4269,42 +4535,113 @@ def connect_command(
         console.print(f"Config error: {exc}", markup=False, highlight=False)
         raise typer.Exit(code=1)
     cfg = resolved.data
-    target = str(provider or "").strip() or "9router"
-    resolved_base = base_url
-    if not resolved_base:
-        providers = cfg.get("providers")
-        if isinstance(providers, Mapping) and target in providers:
-            try:
-                resolved_base = resolve_provider(cfg, target).base_url
-            except Exception as exc:
-                console.print(f"Config error: {exc}", markup=False, highlight=False)
-                raise typer.Exit(code=1)
-        elif target in PROVIDER_PRESETS and PROVIDER_PRESETS[target].base_url:
-            resolved_base = str(PROVIDER_PRESETS[target].base_url)
-        else:
-            try:
-                resolved_base = resolve_provider(cfg, None).base_url
-            except Exception:
-                resolved_base = "http://localhost:20128/v1"
+    try:
+        target = onboarding.select_provider_name(
+            cfg,
+            provider,
+            default_provider=None,
+            output_fn=lambda text: console.print(
+                text, markup=False, highlight=False, soft_wrap=True
+            ),
+        )
+    except Exception as exc:
+        console.print(f"Connect gagal: {exc}", markup=False, highlight=False)
+        raise typer.Exit(code=1)
+    try:
+        resolved_base = onboarding.resolve_base_url_for_provider(
+            cfg, target, base_url=base_url
+        )
+    except Exception as exc:
+        console.print(f"Config error: {exc}", markup=False, highlight=False)
+        raise typer.Exit(code=1)
+    migration_decision: bool | None = None
+    if onboarding.is_legacy_gateway_config(cfg):
+        migration_decision = _prompt_yes_no(
+            "Config legacy 'gateway' ditemukan. Migrasikan ke "
+            "providers.9router dengan backup <config>.bak? [Y/n]: ",
+            default=True,
+        )
+        if not migration_decision:
+            console.print(
+                "Migrasi config legacy dibatalkan; config tidak diubah.",
+                markup=False,
+                highlight=False,
+            )
+            raise typer.Exit(code=1)
+    auth_name = onboarding.resolve_auth_name(cfg, target, name)
     try:
         secret = getpass.getpass(f"API key untuk {target} (tersamar)> ")
-    except (EOFError, KeyboardInterrupt):
-        console.print("Connect dibatalkan.")
+    except (EOFError, OSError, KeyboardInterrupt):
+        console.print(
+            f"Connect dibatalkan untuk provider {target}. "
+            f"Jalankan /connect {target} atau delta-harness connect {target}.",
+            markup=False,
+            highlight=False,
+        )
         raise typer.Exit(code=1)
     secret = str(secret or "").strip()
     if not secret:
-        console.print("Connect dibatalkan: API key kosong.", markup=False)
+        console.print(
+            f"Connect dibatalkan: API key untuk provider {target} kosong. "
+            f"Jalankan /connect {target} atau delta-harness connect {target}.",
+            markup=False,
+            highlight=False,
+        )
         raise typer.Exit(code=1)
     try:
-        path = save_auth_credential(name or target, secret, str(resolved_base))
+        path = save_auth_credential(auth_name, secret, str(resolved_base))
     except Exception as exc:
         console.print(f"Connect gagal: {exc}", markup=False)
         raise typer.Exit(code=1)
+    chosen = str(model or "").strip() or None
+    if not chosen:
+        models = onboarding.fetch_provider_models(
+            target,
+            resolved_base,
+            secret,
+            protocol=_provider_protocol(cfg, target),
+        )
+        existing_model = ""
+        models_cfg = cfg.get("models", {}) if isinstance(cfg, Mapping) else {}
+        if isinstance(models_cfg, Mapping):
+            for role_name in ("executor", "planner"):
+                role_cfg = models_cfg.get(role_name)
+                if isinstance(role_cfg, Mapping) and role_cfg.get("id"):
+                    existing_model = str(role_cfg["id"])
+                    break
+        chosen = onboarding.choose_model_via_prompt(
+            target,
+            models,
+            output_fn=lambda text: console.print(
+                text, markup=False, highlight=False, soft_wrap=True
+            ),
+            existing_model=existing_model or None,
+        )
+    try:
+        result = onboarding.apply_connect_config(
+            config_path=resolved.path,
+            workspace=resolved.workspace,
+            source=resolved.source,
+            provider=target,
+            auth_name=auth_name,
+            base_url=resolved_base,
+            model_id=chosen,
+            migration_decision=migration_decision,
+        )
+    except Exception as exc:
+        console.print(f"Connect gagal: {exc}", markup=False, highlight=False)
+        raise typer.Exit(code=1)
+    model_text = f" Model Planner+Executor: {result.model_id}." if result.model_id else ""
+    backup_text = (
+        f" Backup config lama: {result.backup_path}." if result.backup_path else ""
+    )
     console.print(
-        f"Auth {name or target!r} disimpan ke {path} (izin pengguna saja), "
-        f"terikat ke base_url {resolved_base}.",
+        f"Auth {auth_name!r} disimpan ke {path} (izin pengguna saja), "
+        f"terikat ke base_url {resolved_base}. Provider {target} diterapkan."
+        f"{model_text} Config: {result.config_path}.{backup_text}",
         markup=False,
         highlight=False,
+        soft_wrap=True,
     )
 
 
@@ -4316,8 +4653,16 @@ def model_command(
     config: Optional[Path] = typer.Option(
         None, "--config", help="Path to harness.config.json(c)."
     ),
+    all_roles: bool = typer.Option(
+        False, "--all", help="Terapkan ke Planner dan Executor."
+    ),
+    role: Optional[str] = typer.Option(
+        None, "--role", help="Terapkan hanya ke planner atau executor."
+    ),
+    planner: bool = typer.Option(False, "--planner", help="Terapkan ke planner."),
+    executor: bool = typer.Option(False, "--executor", help="Terapkan ke executor."),
 ) -> None:
-    """List configured model bindings (and optionally validate a selection)."""
+    """List configured model bindings or persist a model selection."""
     console = Console()
     try:
         resolved = _resolve_config(config)
@@ -4327,26 +4672,70 @@ def model_command(
     options = resolve_all_bindings(resolved.data)
     if selection is not None:
         raw = selection.strip()
-        matched = None
-        if raw.isdigit():
-            index = int(raw)
-            if 1 <= index <= len(options):
-                matched = options[index - 1]
-        else:
-            for option in options:
-                if raw in (option["id"], f"{option['provider']}:{option['id']}"):
-                    matched = option
-                    break
-        if matched is None:
-            console.print(f"Model tidak ditemukan: {raw}", markup=False)
+        roles: list[str] = []
+        if planner:
+            roles.append("planner")
+        if executor and "executor" not in roles:
+            roles.append("executor")
+        if role is not None:
+            role_value = str(role).strip().lower()
+            if role_value not in {"planner", "executor"}:
+                console.print(
+                    "--role harus 'planner' atau 'executor'", markup=False
+                )
+                raise typer.Exit(code=1)
+            if role_value not in roles:
+                roles.append(role_value)
+        if all_roles:
+            roles = ["planner", "executor"]
+        if not roles:
+            models_cfg = resolved.data.get("models", {}) or {}
+            default_role = str(
+                models_cfg.get("default_single_lane_role", "executor")
+                or "executor"
+            )
+            roles = [default_role if default_role in {"planner", "executor"} else "executor"]
+        active_provider = None
+        models_cfg = resolved.data.get("models", {}) if isinstance(resolved.data, Mapping) else {}
+        if isinstance(models_cfg, Mapping):
+            role_cfg = models_cfg.get(roles[0])
+            if isinstance(role_cfg, Mapping) and role_cfg.get("provider"):
+                active_provider = str(role_cfg["provider"])
+        try:
+            provider_key, model_id = onboarding.parse_model_selection(
+                resolved.data, raw, active_provider=active_provider
+            )
+        except Exception as exc:
+            console.print(f"Model tidak ditemukan: {exc}", markup=False)
             raise typer.Exit(code=1)
-        console.print(
-            f"Model dipilih: {matched['provider']}:{matched['id']} [{matched['role']}] "
-            "(gunakan /model di sesi untuk menerapkan ke lane aktif)",
-            markup=False,
-            highlight=False,
-            soft_wrap=True,
-        )
+        try:
+            persisted, _data = onboarding.persist_model_bindings(
+                config_path=resolved.path,
+                config_data=resolved.data,
+                roles=roles,
+                provider=provider_key,
+                model_id=model_id,
+                source=resolved.source,
+            )
+        except Exception as exc:
+            console.print(f"Model gagal disimpan: {exc}", markup=False)
+            raise typer.Exit(code=1)
+        label = f"{provider_key}:{model_id}" if provider_key else model_id
+        if persisted is None:
+            console.print(
+                f"Model dipilih: {label} [{', '.join(roles)}] "
+                "(config legacy tidak diubah; gunakan /model di sesi)",
+                markup=False,
+                highlight=False,
+                soft_wrap=True,
+            )
+        else:
+            console.print(
+                f"Model disimpan ke {persisted}: {', '.join(roles)} -> {label}",
+                markup=False,
+                highlight=False,
+                soft_wrap=True,
+            )
         return
     lines = ["Model tersedia:"]
     for index, option in enumerate(options, start=1):
@@ -4670,6 +5059,7 @@ def run_session(
         else resolved.workspace
     )
     interactive = (not non_interactive) and prompt is None
+    session: HarnessSession | None = None
     try:
         session = HarnessSession(
             stream=True,
@@ -4688,6 +5078,11 @@ def run_session(
         if not interactive:
             session._validate_provider_key_hosts()
     except Exception as exc:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
         console.print(
             f"Session error: {exc}",
             markup=False,

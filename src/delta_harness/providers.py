@@ -281,18 +281,35 @@ def resolve_provider(
         )
     if not isinstance(providers, Mapping) or not providers:
         raise ConfigError("providers must be a non-empty object")
-    key = requested or "9router"
+    if requested:
+        key = requested
+    else:
+        key = ""
+        models = config.get("models") if isinstance(config, Mapping) else None
+        if isinstance(models, Mapping):
+            default_role = str(
+                models.get("default_single_lane_role", "executor") or "executor"
+            )
+            for role_name in (default_role, "executor", "planner"):
+                binding = models.get(role_name)
+                if isinstance(binding, Mapping):
+                    candidate = str(binding.get("provider") or "").strip()
+                    if candidate and candidate in providers:
+                        key = candidate
+                        break
+        if not key:
+            if "9router" in providers:
+                key = "9router"
+            elif len(providers) == 1:
+                key = str(next(iter(providers)))
+            else:
+                key = str(next(iter(providers)))
     if key not in providers:
         if requested:
             raise ConfigError(f"unknown provider {requested!r}")
-        # If only one provider exists, allow bindings that omit provider? The
-        # schema requires provider for providers config, so default is 9router.
-        if len(providers) == 1:
-            key = str(next(iter(providers)))
-        else:
-            raise ConfigError(
-                "provider is required and '9router' is not defined in providers"
-            )
+        raise ConfigError(
+            "provider is required and no configured default provider is available"
+        )
     entry = providers.get(key)
     if not isinstance(entry, Mapping):
         raise ConfigError(f"providers.{key} must be an object")

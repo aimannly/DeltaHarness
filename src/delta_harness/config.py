@@ -16,8 +16,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -178,6 +179,397 @@ def parse_jsonc(text: str, *, source: str = "<config>") -> dict[str, Any]:
     return data
 
 
+# --- Comment-preserving JSONC span editor -----------------------------------
+
+
+@dataclass
+class _JsonProp:
+    key: str
+    key_start: int
+    key_end: int
+    value: "_JsonNode"
+    comma_start: int | None = None
+    comma_end: int | None = None
+
+    @property
+    def start(self) -> int:
+        return self.key_start
+
+    @property
+    def end(self) -> int:
+        return self.comma_end if self.comma_end is not None else self.value.end
+
+
+@dataclass
+class _JsonNode:
+    kind: str
+    start: int
+    end: int
+    value: Any = None
+    props: list[_JsonProp] = field(default_factory=list)
+    items: list["_JsonNode"] = field(default_factory=list)
+
+
+class _JsoncTreeParser:
+    """Minimal JSONC recursive-descent parser recording source spans."""
+
+    def __init__(self, text: str, *, source: str) -> None:
+        self.text = text
+        self.source = source
+        self.pos = 0
+        self.length = len(text)
+
+    def error(self, message: str) -> ConfigError:
+        return ConfigError(
+            f"{self.source}: invalid JSON/JSONC: {message} at position {self.pos}"
+        )
+
+    def skip(self) -> None:
+        while self.pos < self.length:
+            char = self.text[self.pos]
+            if char in " \t\r\n":
+                self.pos += 1
+                continue
+            if char == "/" and self.pos + 1 < self.length:
+                nxt = self.text[self.pos + 1]
+                if nxt == "/":
+                    self.pos += 2
+                    while self.pos < self.length and self.text[self.pos] not in "\r\n":
+                        self.pos += 1
+                    continue
+                if nxt == "*":
+                    self.pos += 2
+                    closed = False
+                    while self.pos + 1 < self.length:
+                        if self.text[self.pos] == "*" and self.text[self.pos + 1] == "/":
+                            self.pos += 2
+                            closed = True
+                            break
+                        self.pos += 1
+                    if not closed:
+                        raise self.error("unterminated block comment")
+                    continue
+            break
+
+    def parse(self) -> _JsonNode:
+        self.skip()
+        node = self.parse_value()
+        self.skip()
+        if self.pos != self.length:
+            raise self.error("unexpected trailing content")
+        return node
+
+    def parse_value(self) -> _JsonNode:
+        self.skip()
+        if self.pos >= self.length:
+            raise self.error("unexpected end of input")
+        char = self.text[self.pos]
+        if char == "{":
+            return self.parse_object()
+        if char == "[":
+            return self.parse_array()
+        if char == '"':
+            return self.parse_string()
+        start = self.pos
+        pattern = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null")
+        match = pattern.match(self.text, self.pos)
+        if match is None:
+            raise self.error("unexpected value")
+        raw = match.group(0)
+        self.pos = match.end()
+        if raw == "true":
+            value: Any = True
+        elif raw == "false":
+            value = False
+        elif raw == "null":
+            value = None
+        else:
+            try:
+                value = json.loads(raw)
+            except ValueError as exc:
+                raise self.error("invalid number") from exc
+        return _JsonNode("literal", start, self.pos, value=value)
+
+    def parse_string(self) -> _JsonNode:
+        start = self.pos
+        if self.text[self.pos] != '"':
+            raise self.error("expected string")
+        self.pos += 1
+        while self.pos < self.length:
+            char = self.text[self.pos]
+            if char == "\\":
+                self.pos += 2
+                continue
+            if char == '"':
+                self.pos += 1
+                raw = self.text[start : self.pos]
+                try:
+                    value = json.loads(raw)
+                except ValueError as exc:
+                    raise self.error("invalid string") from exc
+                return _JsonNode("string", start, self.pos, value=value)
+            if char in "\r\n":
+                raise self.error("unterminated string")
+            self.pos += 1
+        raise self.error("unterminated string")
+
+    def parse_object(self) -> _JsonNode:
+        start = self.pos
+        self.pos += 1
+        props: list[_JsonProp] = []
+        self.skip()
+        if self.pos < self.length and self.text[self.pos] == "}":
+            self.pos += 1
+            return _JsonNode("object", start, self.pos, props=props)
+        while True:
+            self.skip()
+            if self.pos >= self.length:
+                raise self.error("unterminated object")
+            if self.text[self.pos] == "}":
+                self.pos += 1
+                break
+            key_node = self.parse_string()
+            key = str(key_node.value)
+            self.skip()
+            if self.pos >= self.length or self.text[self.pos] != ":":
+                raise self.error("expected ':'")
+            self.pos += 1
+            value_node = self.parse_value()
+            prop = _JsonProp(key, key_node.start, key_node.end, value_node)
+            props.append(prop)
+            self.skip()
+            if self.pos >= self.length:
+                raise self.error("unterminated object")
+            char = self.text[self.pos]
+            if char == ",":
+                prop.comma_start = self.pos
+                prop.comma_end = self.pos + 1
+                self.pos += 1
+                self.skip()
+                if self.pos < self.length and self.text[self.pos] == "}":
+                    self.pos += 1
+                    break
+                continue
+            if char == "}":
+                self.pos += 1
+                break
+            raise self.error("expected ',' or '}'")
+        return _JsonNode("object", start, self.pos, props=props)
+
+    def parse_array(self) -> _JsonNode:
+        start = self.pos
+        self.pos += 1
+        items: list[_JsonNode] = []
+        self.skip()
+        if self.pos < self.length and self.text[self.pos] == "]":
+            self.pos += 1
+            return _JsonNode("array", start, self.pos, items=items)
+        while True:
+            self.skip()
+            if self.pos >= self.length:
+                raise self.error("unterminated array")
+            if self.text[self.pos] == "]":
+                self.pos += 1
+                break
+            items.append(self.parse_value())
+            self.skip()
+            if self.pos >= self.length:
+                raise self.error("unterminated array")
+            char = self.text[self.pos]
+            if char == ",":
+                self.pos += 1
+                self.skip()
+                if self.pos < self.length and self.text[self.pos] == "]":
+                    self.pos += 1
+                    break
+                continue
+            if char == "]":
+                self.pos += 1
+                break
+            raise self.error("expected ',' or ']'")
+        return _JsonNode("array", start, self.pos, items=items)
+
+
+def _parse_jsonc_tree(text: str, *, source: str) -> _JsonNode:
+    return _JsoncTreeParser(text, source=source).parse()
+
+
+def _node_to_value(node: _JsonNode) -> Any:
+    if node.kind == "object":
+        return {prop.key: _node_to_value(prop.value) for prop in node.props}
+    if node.kind == "array":
+        return [_node_to_value(item) for item in node.items]
+    return node.value
+
+
+def _line_indent_at(text: str, pos: int) -> str:
+    line_start = text.rfind("\n", 0, pos) + 1
+    prefix = text[line_start:pos]
+    if prefix.strip(" \t") == "":
+        return prefix
+    return ""
+
+
+def _find_prop(node: _JsonNode, key: str) -> _JsonProp | None:
+    for prop in node.props:
+        if prop.key == key:
+            return prop
+    return None
+
+
+def _serialize_json_value(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _set_path_once(text: str, path: Sequence[str], value: Any, *, source: str) -> str:
+    tree = _parse_jsonc_tree(text, source=source)
+    if tree.kind != "object":
+        raise ConfigError(f"{source}: config root must be an object")
+    node = tree
+    for index, part in enumerate(path[:-1]):
+        if node.kind != "object":
+            raise ConfigError(
+                f"{source}: cannot set {'.'.join(path)} through non-object value"
+            )
+        prop = _find_prop(node, str(part))
+        if prop is not None:
+            node = prop.value
+            continue
+        nested: Any = value
+        for remaining in reversed(path[index + 1 :]):
+            nested = {remaining: nested}
+        prop_text = f"{json.dumps(str(part), ensure_ascii=False)}: {_serialize_json_value(nested)}"
+        if node.props:
+            prop_indent = _line_indent_at(text, node.props[-1].key_start)
+            if not prop_indent:
+                close_indent = _line_indent_at(text, node.start)
+                prop_indent = close_indent + "  "
+            last = node.props[-1]
+            insert_at = last.comma_end if last.comma_end is not None else last.value.end
+            separator = "" if last.comma_end is not None else ","
+            insertion = f"{separator}\n{prop_indent}{prop_text}"
+            return text[:insert_at] + insertion + text[insert_at:]
+        close_indent = _line_indent_at(text, node.start)
+        prop_indent = close_indent + "  "
+        inner_start = node.start + 1
+        inner_end = node.end - 1
+        insertion = f"\n{prop_indent}{prop_text}\n{close_indent}"
+        return text[:inner_start] + insertion + text[inner_end:]
+    if node.kind != "object":
+        raise ConfigError(
+            f"{source}: cannot set {'.'.join(path)} through non-object value"
+        )
+    prop = _find_prop(node, str(path[-1]))
+    if prop is not None:
+        return (
+            text[: prop.value.start]
+            + _serialize_json_value(value)
+            + text[prop.value.end :]
+        )
+    key = str(path[-1])
+    prop_text = f"{json.dumps(key, ensure_ascii=False)}: {_serialize_json_value(value)}"
+    if node.props:
+        prop_indent = _line_indent_at(text, node.props[-1].key_start)
+        if not prop_indent:
+            close_indent = _line_indent_at(text, node.start)
+            prop_indent = close_indent + "  "
+        last = node.props[-1]
+        insert_at = last.comma_end if last.comma_end is not None else last.value.end
+        separator = "" if last.comma_end is not None else ","
+        insertion = f"{separator}\n{prop_indent}{prop_text}"
+        return text[:insert_at] + insertion + text[insert_at:]
+    close_indent = _line_indent_at(text, node.start)
+    prop_indent = close_indent + "  "
+    insertion = f"\n{prop_indent}{prop_text}\n{close_indent}"
+    return text[: node.start + 1] + insertion + text[node.end - 1 :]
+
+
+def set_jsonc_path(
+    text: str, path: Sequence[str], value: Any, *, source: str = "<config>"
+) -> str:
+    """Set a JSONC path while preserving comments and trailing commas."""
+    parts = [str(part) for part in path]
+    if not parts:
+        raise ConfigError(f"{source}: config path must not be empty")
+    return _set_path_once(text, parts, value, source=source)
+
+
+def delete_jsonc_path(
+    text: str, path: Sequence[str], *, source: str = "<config>"
+) -> str:
+    """Delete a JSONC path if present, preserving comments elsewhere."""
+    parts = [str(part) for part in path]
+    if not parts:
+        raise ConfigError(f"{source}: config path must not be empty")
+    tree = _parse_jsonc_tree(text, source=source)
+    node = tree
+    for part in parts[:-1]:
+        if node.kind != "object":
+            return text
+        prop = _find_prop(node, part)
+        if prop is None or prop.value.kind != "object":
+            return text
+        node = prop.value
+    if node.kind != "object":
+        return text
+    target = _find_prop(node, parts[-1])
+    if target is None:
+        return text
+    removals: list[tuple[int, int]] = []
+    if target.comma_start is not None:
+        removals.append((target.key_start, target.comma_end or target.comma_end + 1))
+    else:
+        idx = node.props.index(target)
+        removals.append((target.key_start, target.value.end))
+        if idx > 0:
+            prev = node.props[idx - 1]
+            if prev.comma_start is not None:
+                removals.append((prev.comma_start, prev.comma_end or prev.comma_start + 1))
+    result = text
+    for start, end in sorted(removals, key=lambda item: item[0], reverse=True):
+        result = result[:start] + result[end:]
+    return result
+
+
+def global_config_target() -> Path:
+    """Return the global config path to create/update (existing or jsonc)."""
+    existing = _find_global_config()
+    if existing is not None:
+        return existing.resolve()
+    return harness_home() / "config.jsonc"
+
+
+def write_validated_config_text(
+    path: str | Path,
+    text: str,
+    *,
+    backup_original: bool = False,
+) -> Path:
+    """Validate JSONC text and atomically replace ``path`` (optional .bak)."""
+    target = Path(path).expanduser()
+    data = parse_jsonc(text, source=str(target))
+    _validate_config(data, path=target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if backup_original and target.is_file():
+        backup = target.with_name(target.name + ".bak")
+        backup.write_bytes(target.read_bytes())
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    temp_path = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(temp_path, target)
+    finally:
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except OSError:
+            pass
+    return target.resolve()
+
+
 def _list_project_candidates(directory: Path) -> list[Path]:
     return [directory / name for name in HARNESS_CONFIG_FILENAMES if (directory / name).is_file()]
 
@@ -309,33 +701,23 @@ def save_tui_preferences(
         resolved_target == PACKAGE_DEFAULT_CONFIG.resolve()
     )
     if is_package:
-        target = harness_home() / "config.json"
-        data = parse_jsonc(
-            PACKAGE_DEFAULT_CONFIG.read_text(encoding="utf-8-sig"),
-            source=str(PACKAGE_DEFAULT_CONFIG),
-        )
+        target = global_config_target()
+        text = PACKAGE_DEFAULT_CONFIG.read_text(encoding="utf-8-sig")
     else:
         if not target.is_file():
             raise FileNotFoundError(f"config file not found: {target}")
-        data = load_raw_config(target)
-    section = data.get("tui")
-    tui_data = dict(section) if isinstance(section, Mapping) else {}
+        text = target.read_text(encoding="utf-8-sig")
     for key, value in preferences.items():
         if str(key) == "theme":
             candidate = str(value or "").strip().lower()
             if candidate not in {"dark", "light"}:
                 raise ConfigError("tui.theme must be 'dark' or 'light'")
-            tui_data["theme"] = candidate
+            text = set_jsonc_path(text, ["tui", "theme"], candidate, source=str(target))
         else:
-            tui_data[str(key)] = value
-    data["tui"] = tui_data
-    _validate_config(data, path=target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    return target.resolve()
+            text = set_jsonc_path(
+                text, ["tui", str(key)], value, source=str(target)
+            )
+    return write_validated_config_text(target, text)
 
 
 # --- Validation --------------------------------------------------------------
@@ -366,17 +748,22 @@ def validate_binding_fields(
     label: str,
     *,
     require_provider: bool = False,
+    allow_unconfigured: bool = False,
 ) -> None:
     if not isinstance(binding, dict):
         raise ConfigError(f"{label} must be an object")
     provider = binding.get("provider")
-    if require_provider and (not isinstance(provider, str) or not provider.strip()):
-        raise ConfigError(f"{label}.provider is required")
-    if provider is not None and (not isinstance(provider, str) or not provider.strip()):
-        raise ConfigError(f"{label}.provider must be a non-empty string")
+    provider_present = isinstance(provider, str) and bool(provider.strip())
     model_id = binding.get("id")
-    if not isinstance(model_id, str) or not model_id.strip():
-        raise ConfigError(f"{label}.id is required and must be a non-empty string")
+    model_id_present = isinstance(model_id, str) and bool(model_id.strip())
+    unconfigured = allow_unconfigured and not provider_present and not model_id_present
+    if not unconfigured:
+        if require_provider and not provider_present:
+            raise ConfigError(f"{label}.provider is required")
+        if provider is not None and not provider_present:
+            raise ConfigError(f"{label}.provider must be a non-empty string")
+        if not model_id_present:
+            raise ConfigError(f"{label}.id is required and must be a non-empty string")
     context_limit = binding.get("context_limit")
     if not _is_positive_int(context_limit):
         raise ConfigError(f"{label}.context_limit is required and must be > 0")
@@ -441,6 +828,7 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
             _require_mapping(models.get(role), f"models.{role}"),
             f"models.{role}",
             require_provider=False,
+            allow_unconfigured=True,
         )
     providers = data.get("providers")
     gateway = data.get("gateway")
@@ -459,8 +847,18 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
             _validate_provider_entry(str(name), entry)
         for role in _REQUIRED_TOP_LEVEL_BINDINGS:
             binding = models[role]
-            validate_binding_fields(binding, f"models.{role}", require_provider=True)
-            provider_name = str(binding.get("provider"))
+            validate_binding_fields(
+                binding,
+                f"models.{role}",
+                require_provider=False,
+                allow_unconfigured=True,
+            )
+            provider_name = str(binding.get("provider") or "").strip()
+            binding_id = str(binding.get("id") or "").strip()
+            if not provider_name and not binding_id:
+                # Provider presets ship with an unconfigured model binding;
+                # /connect fills provider+id for both roles.
+                continue
             if provider_name not in providers:
                 raise ConfigError(
                     f"{source}: models.{role}.provider references unknown "
@@ -485,6 +883,9 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
     else:
         for role in _REQUIRED_TOP_LEVEL_BINDINGS:
             binding = models[role]
+            validate_binding_fields(
+                binding, f"models.{role}", require_provider=False
+            )
             provider_name = binding.get("provider")
             if provider_name not in (None, "9router", "gateway"):
                 raise ConfigError(

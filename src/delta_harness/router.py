@@ -77,17 +77,55 @@ def api_key_issue(value: str | None) -> str | None:
 
 
 class RouterError(RuntimeError):
-    """Base error for 9Router calls."""
+    """Base error for provider/9Router calls.
+
+    ``legacy`` defaults to True so direct ``RouterError(\"gateway down\")``
+    callers/tests keep the historical ``9Router error:`` wording.  Terminal
+    errors (missing/empty key, HTTP 401, insecure http key transport) must not
+    be retried or followed by a fallback candidate.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        terminal: bool = False,
+        provider: str | None = None,
+        legacy: bool = True,
+        remediation: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.terminal = bool(terminal)
+        self.provider = provider
+        self.legacy = bool(legacy)
+        self.remediation = remediation
 
 
 class RouterHTTPError(RouterError):
-    def __init__(self, status_code: int, message: str) -> None:
-        super().__init__(f"9Router HTTP {status_code}: {message}")
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        *,
+        provider: str | None = None,
+        legacy: bool = True,
+        terminal: bool | None = None,
+        remediation: str | None = None,
+    ) -> None:
         self.status_code = status_code
+        is_terminal = bool(status_code == 401) if terminal is None else bool(terminal)
+        prefix = "9Router" if legacy else f"Provider {provider or 'provider'}"
+        super().__init__(
+            f"{prefix} HTTP {status_code}: {message}",
+            terminal=is_terminal,
+            provider=provider,
+            legacy=legacy,
+            remediation=remediation,
+        )
 
 
 class RouterTransportError(RouterError):
-    """Network / timeout failure while talking to 9Router."""
+    """Network / timeout failure while talking to the provider."""
 
 
 class RouterTimeoutError(RouterTransportError):
@@ -206,6 +244,18 @@ def _provider_for(model_id: str) -> str:
     if "/" in model_id:
         return model_id.split("/", 1)[0] or "unknown"
     return "9router"
+
+
+def _connect_remediation(provider_key: str) -> str:
+    key = str(provider_key or "provider").strip() or "provider"
+    return f"Jalankan /connect {key} atau delta-harness connect {key}."
+
+
+def _is_local_host(host: str) -> bool:
+    normalized = str(host or "").strip().lower().rstrip(".")
+    return normalized in {"localhost", "127.0.0.1", "::1"} or normalized.endswith(
+        ".localhost"
+    )
 
 
 def _load_config(config: Mapping[str, Any] | str | Path | None) -> dict[str, Any]:
@@ -994,6 +1044,29 @@ class NineRouterClient:
         except Exception:
             pass
 
+    def _provider_key_error(
+        self,
+        spec: ProviderSpec,
+        message: str,
+        *,
+        remediation: bool = True,
+    ) -> RouterError:
+        text = self._safe_error(message)
+        hint = (
+            _connect_remediation(spec.key)
+            if remediation and not spec.legacy_gateway
+            else None
+        )
+        if hint and hint not in text:
+            text = f"{text} {hint}"
+        return RouterError(
+            text,
+            terminal=True,
+            provider=spec.key,
+            legacy=spec.legacy_gateway,
+            remediation=hint,
+        )
+
     def _resolve_api_key_for_spec(self, spec: ProviderSpec) -> str | None:
         ref = spec.api_key_ref
         if ref is None:
@@ -1002,20 +1075,36 @@ class NineRouterClient:
             return None
         text = str(ref).strip()
         if not text:
-            return None
+            if spec.legacy_gateway:
+                return None
+            raise self._provider_key_error(
+                spec,
+                f"Provider {spec.key} tidak memiliki API key (kosong).",
+            )
         if text.startswith("{env:") and text.endswith("}"):
             name = text[5:-1].strip()
             value = os.environ.get(name)
-            if value is None:
+            if value is None or not value.strip():
                 if spec.legacy_gateway and name == API_KEY_ENV:
                     return None
-                return None
+                raise self._provider_key_error(
+                    spec,
+                    f"Provider {spec.key} tidak memiliki API key: env {name} "
+                    "kosong atau tidak ditemukan.",
+                )
             value = value.strip()
-            if not value:
-                return None
             issue = api_key_issue(value)
             if issue is not None:
-                raise RouterError(f"{name} {issue}.")
+                if spec.legacy_gateway:
+                    raise RouterError(
+                        f"{name} {issue}.",
+                        terminal=True,
+                        provider=spec.key,
+                        legacy=True,
+                    )
+                raise self._provider_key_error(
+                    spec, f"Provider {spec.key}: {name} {issue}."
+                )
             self._remember_key(value)
             return value
         if text.startswith("{auth:") and text.endswith("}"):
@@ -1025,15 +1114,24 @@ class NineRouterClient:
 
                 value = resolve_auth_entry(name, spec.base_url)
             except Exception as exc:
-                raise RouterError(self._safe_error(str(exc))) from exc
+                raise self._provider_key_error(
+                    spec,
+                    f"Provider {spec.key}: auth {name!r} gagal dipakai: "
+                    f"{self._safe_error(str(exc))}",
+                ) from exc
             issue = api_key_issue(value)
             if issue is not None:
-                raise RouterError(f"auth {name!r} {issue}.")
+                raise self._provider_key_error(
+                    spec,
+                    f"Provider {spec.key}: auth {name!r} {issue}.",
+                )
             self._remember_key(value)
             return value
         issue = api_key_issue(text)
         if issue is not None:
-            raise RouterError(f"{spec.key} API key {issue}.")
+            raise self._provider_key_error(
+                spec, f"{spec.key} API key {issue}."
+            )
         self._remember_key(text)
         return text
 
@@ -1091,6 +1189,26 @@ class NineRouterClient:
                 return f"{base}/messages"
             return f"{base}/v1/messages"
         return f"{base}/chat/completions"
+
+    def _provider_label(self, spec: ProviderSpec) -> str:
+        return "9Router" if spec.legacy_gateway else f"Provider {spec.key}"
+
+    def _raise_http_error(
+        self, spec: ProviderSpec, status_code: int, body: str
+    ) -> None:
+        message = self._safe_error(body)[:500]
+        remediation: str | None = None
+        if not spec.legacy_gateway and status_code == 401:
+            remediation = _connect_remediation(spec.key)
+            if remediation not in message:
+                message = f"{message} {remediation}".strip()
+        raise RouterHTTPError(
+            status_code,
+            message,
+            provider=spec.key,
+            legacy=spec.legacy_gateway,
+            remediation=remediation,
+        )
 
     @staticmethod
     def _anthropic_messages(
@@ -1352,6 +1470,7 @@ class NineRouterClient:
         headers: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any], str | None, str | None]:
         provider = spec or resolve_provider(self.config)
+        label = self._provider_label(provider)
         url = self._endpoint_url(provider)
         try:
             async with self._http() as client:
@@ -1362,17 +1481,27 @@ class NineRouterClient:
                     timeout=self.timeout_sec,
                 )
         except httpx.HTTPError as exc:
-            raise RouterTransportError(self._safe_error(f"9Router transport error: {exc}")) from exc
+            raise RouterTransportError(
+                self._safe_error(f"{label} transport error: {exc}"),
+                provider=provider.key,
+                legacy=provider.legacy_gateway,
+            ) from exc
         if response.status_code >= 400:
-            raise RouterHTTPError(
-                response.status_code, self._safe_error(response.text)[:500]
-            )
+            self._raise_http_error(provider, response.status_code, response.text)
         try:
             payload = response.json()
         except ValueError as exc:
-            raise RouterError("9Router returned non-JSON response") from exc
+            raise RouterError(
+                f"{label} returned non-JSON response",
+                provider=provider.key,
+                legacy=provider.legacy_gateway,
+            ) from exc
         if not isinstance(payload, Mapping):
-            raise RouterError("9Router returned an unexpected payload")
+            raise RouterError(
+                f"{label} returned an unexpected payload",
+                provider=provider.key,
+                legacy=provider.legacy_gateway,
+            )
         return dict(payload), response.headers.get("x-request-id"), None
 
     async def _post_stream(
@@ -1384,6 +1513,7 @@ class NineRouterClient:
         headers: dict[str, str] | None = None,
     ) -> tuple[str, list[dict[str, Any]] | None, Mapping[str, Any] | None, str | None, str | None, str | None]:
         provider = spec or resolve_provider(self.config)
+        label = self._provider_label(provider)
         url = self._endpoint_url(provider)
         request_headers = headers if headers is not None else self._headers(provider)
         content_parts: list[str] = []
@@ -1479,7 +1609,9 @@ class NineRouterClient:
                     else:
                         message = error_value
                     raise RouterError(
-                        self._safe_error(f"9Router stream error: {message}")[:500]
+                        self._safe_error(f"{label} stream error: {message}")[:500],
+                        provider=provider.key,
+                        legacy=provider.legacy_gateway,
                     )
                 return False
             if "error" in chunk and chunk.get("error") not in (None, "", False):
@@ -1493,7 +1625,9 @@ class NineRouterClient:
                 else:
                     message = error_value
                 raise RouterError(
-                    self._safe_error(f"9Router stream error: {message}")[:500]
+                    self._safe_error(f"{label} stream error: {message}")[:500],
+                    provider=provider.key,
+                    legacy=provider.legacy_gateway,
                 )
             if chunk.get("_done"):
                 return True
@@ -1527,11 +1661,10 @@ class NineRouterClient:
                 ) as response:
                     if response.status_code >= 400:
                         raw = await response.aread()
-                        raise RouterHTTPError(
+                        self._raise_http_error(
+                            provider,
                             response.status_code,
-                            self._safe_error(
-                                raw.decode("utf-8", "replace")
-                            )[:500],
+                            raw.decode("utf-8", "replace"),
                         )
                     content_type = str(
                         response.headers.get("content-type", "")
@@ -1545,10 +1678,16 @@ class NineRouterClient:
                             payload = __import__("json").loads(raw.decode("utf-8"))
                         except (UnicodeDecodeError, ValueError) as exc:
                             raise RouterError(
-                                "9Router returned non-JSON response"
+                                f"{label} returned non-JSON response",
+                                provider=provider.key,
+                                legacy=provider.legacy_gateway,
                             ) from exc
                         if not isinstance(payload, Mapping):
-                            raise RouterError("9Router returned an unexpected payload")
+                            raise RouterError(
+                                f"{label} returned an unexpected payload",
+                                provider=provider.key,
+                                legacy=provider.legacy_gateway,
+                            )
                         if provider.protocol == "anthropic":
                             response_id = str(payload["id"]) if payload.get("id") else None
                             if payload.get("model"):
@@ -1648,7 +1787,11 @@ class NineRouterClient:
         except RouterError:
             raise
         except httpx.HTTPError as exc:
-            raise RouterTransportError(self._safe_error(f"9Router transport error: {exc}")) from exc
+            raise RouterTransportError(
+                self._safe_error(f"{label} transport error: {exc}"),
+                provider=provider.key,
+                legacy=provider.legacy_gateway,
+            ) from exc
         normalized_tools = [
             tool_calls[index] for index in sorted(tool_calls)
         ] or None
@@ -1902,6 +2045,7 @@ class NineRouterClient:
         timed_out = False
         suppress_streaming = False
         terminal_recorded = False
+        terminal_error = False
         failed_attempts: list[dict[str, Any]] = []
         synthetic_model = str(model or "unknown")
         last_binding = ModelBinding(
@@ -2031,7 +2175,13 @@ class NineRouterClient:
                             suppress_streaming = True
                         last_error = exc
                         reason = self._error_reason(exc)
-                        if isinstance(exc, RouterTimeoutError):
+                        terminal = bool(getattr(exc, "terminal", False)) or (
+                            isinstance(exc, RouterHTTPError)
+                            and exc.status_code == 401
+                        )
+                        if terminal:
+                            retryable = False
+                        elif isinstance(exc, RouterTimeoutError):
                             retryable = False
                             timed_out = True
                         elif isinstance(exc, RouterHTTPError):
@@ -2048,10 +2198,13 @@ class NineRouterClient:
                             next_action = "retry"
                         elif (
                             has_next_candidate
+                            and not terminal
                             and not deadline_expired()
                             and not isinstance(exc, RouterTimeoutError)
                         ):
                             next_action = "fallback"
+                        if terminal:
+                            terminal_error = True
                         failed_attempts.append(
                             {
                                 "attempt": attempts,
@@ -2141,6 +2294,8 @@ class NineRouterClient:
                     )
                     terminal_recorded = True
                     return result
+                if terminal_error:
+                    break
                 if timed_out:
                     break
                 if candidate_index == len(candidates) - 1:
@@ -2223,6 +2378,22 @@ class NineRouterClient:
         extra_body: Mapping[str, Any] | None,
     ) -> ChatResult:
         spec = self._spec_for_binding(binding)
+        key = self._resolve_api_key_for_spec(spec)
+        if key:
+            from urllib.parse import urlparse
+
+            parsed_base = urlparse(spec.base_url)
+            if (
+                parsed_base.scheme.lower() == "http"
+                and not _is_local_host(spec.host)
+            ):
+                raise self._provider_key_error(
+                    spec,
+                    f"Provider {spec.key} menolak base_url http:// non-lokal "
+                    f"untuk request ber-API key ({spec.host}); gunakan https "
+                    "atau localhost.",
+                    remediation=not spec.legacy_gateway,
+                )
         if not self._allow_insecure_host_keys and api_key_ref_kind(spec.api_key_ref) in {
             "env",
             "auth",
@@ -2236,10 +2407,24 @@ class NineRouterClient:
                     official_hosts=spec.official_hosts,
                     interactive=self.interactive,
                     confirm_fn=self.confirm_fn,
+                    base_url=spec.base_url,
                 )
             except Exception as exc:
-                raise RouterError(self._safe_error(str(exc))) from exc
-        key = self._resolve_api_key_for_spec(spec)
+                message = self._safe_error(str(exc))
+                hint = (
+                    _connect_remediation(spec.key)
+                    if not spec.legacy_gateway
+                    else None
+                )
+                if hint and hint not in message:
+                    message = f"{message} {hint}"
+                raise RouterError(
+                    message,
+                    terminal=True,
+                    provider=spec.key,
+                    legacy=spec.legacy_gateway,
+                    remediation=hint,
+                ) from exc
         headers = self._headers(spec, key)
         body = self._build_body(
             binding,

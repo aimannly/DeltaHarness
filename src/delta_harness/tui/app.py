@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from rich.text import Text
 
+from delta_harness import onboarding
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import (
     ConfigError,
@@ -602,6 +603,95 @@ class _SessionWorker:
                     provider,
                     api_key=api_key,
                     auth_name=auth_name,
+                    choose_model=False,
+                    apply_config=False,
+                )
+            except Exception as exc:
+                text = f"Connect gagal: {exc}"
+            try:
+                text = session.vault.scrub(text).text
+                session._emit_warning_event(text, source="connect", level="warning")
+            except Exception:
+                pass
+            return text
+
+        return self._call(run)
+
+    def connect_context(
+        self, provider: str | None, auth_name: str | None
+    ) -> dict[str, Any]:
+        """Resolve provider/base_url/auth name/model context on the worker."""
+
+        def run() -> dict[str, Any]:
+            session = self.session
+            if session is None:
+                return {}
+            try:
+                target = str(provider or "").strip()
+                if not target:
+                    target = str(
+                        getattr(getattr(session, "binding", None), "provider_key", "")
+                        or "9router"
+                    )
+                base_url = onboarding.resolve_base_url_for_provider(
+                    session.config, target
+                )
+                resolved_auth = onboarding.resolve_auth_name(
+                    session.config, target, auth_name
+                )
+                preset = onboarding.PROVIDER_PRESETS.get(target.lower())
+                if preset is not None:
+                    protocol = preset.protocol
+                else:
+                    providers = session.config.get("providers")
+                    entry = (
+                        providers.get(target)
+                        if isinstance(providers, dict)
+                        else None
+                    )
+                    protocol = (
+                        str(entry.get("type") or "openai-compatible")
+                        if isinstance(entry, dict)
+                        else "openai-compatible"
+                    )
+                existing_model = ""
+                models_cfg = session.config.get("models")
+                if isinstance(models_cfg, dict):
+                    for role_name in ("executor", "planner"):
+                        role_cfg = models_cfg.get(role_name)
+                        if isinstance(role_cfg, dict) and role_cfg.get("id"):
+                            existing_model = str(role_cfg["id"])
+                            break
+                return {
+                    "provider": target,
+                    "auth_name": resolved_auth,
+                    "base_url": base_url,
+                    "protocol": protocol,
+                    "existing_model": existing_model,
+                }
+            except Exception:
+                return {}
+
+        return self._call(run)
+
+    def apply_connect(
+        self,
+        provider: str | None,
+        auth_name: str | None,
+        model_id: str | None,
+    ) -> str:
+        """Apply provider/auth/model config on the worker thread."""
+
+        def run() -> str:
+            session = self.session
+            if session is None:
+                return "Session belum siap."
+            try:
+                text = session.apply_connect(
+                    provider,
+                    auth_name,
+                    model_id=model_id,
+                    migration_decision=True,
                 )
             except Exception as exc:
                 text = f"Connect gagal: {exc}"
@@ -1047,6 +1137,98 @@ if _TEXTUAL_AVAILABLE:
         def on_button_pressed(self, event: Any) -> None:
             event.stop()
             if str(getattr(event.button, "id", "")) == "connect-save":
+                self._result()
+            else:
+                self.dismiss(None)
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+    class ConnectModelModal(ModalScreen[Any]):
+        """Model selection (fetched list or manual id) after masked key entry."""
+
+        BINDINGS = [Binding("escape", "cancel", "Batal", priority=True)]
+
+        def __init__(
+            self,
+            *,
+            provider: str,
+            auth_name: str,
+            models: list[str],
+            existing_model: str = "",
+        ) -> None:
+            super().__init__()
+            self.provider = provider
+            self.auth_name = auth_name
+            self.models = list(models)
+            self.existing_model = existing_model
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(
+                f"MODEL {self.provider} (auth '{self.auth_name}')",
+                id="connect-model-header",
+                markup=False,
+            )
+            if self.models:
+                lines = ["Model tersedia:"]
+                for index, model_id in enumerate(self.models[:50], start=1):
+                    lines.append(f"  {index}. {model_id}")
+                lines.append(
+                    f"Masukkan nomor (1-{min(len(self.models), 50)}) atau id "
+                    "model manual; Enter memilih default."
+                )
+            else:
+                lines = [
+                    "Daftar model tidak tersedia; ketik id model manual "
+                    "(Enter kosong = lewati)."
+                ]
+            yield Static("\n".join(lines), id="connect-model-list", markup=False)
+            if self.existing_model:
+                yield Static(
+                    f"Model saat ini: {self.existing_model}",
+                    id="connect-model-existing",
+                    markup=False,
+                )
+            yield Input(
+                id="connect-model-input",
+                placeholder=self.models[0] if self.models else "provider:model-id",
+            )
+            with Horizontal(id="connect-model-actions"):
+                yield Button("Batal (Esc)", id="connect-model-cancel")
+                yield Button("Simpan", id="connect-model-save", variant="primary")
+
+        def on_mount(self) -> None:
+            try:
+                self.query_one("#connect-model-input", Input).focus()
+            except Exception:
+                pass
+
+        def _result(self) -> None:
+            try:
+                raw = str(
+                    self.query_one("#connect-model-input", Input).value or ""
+                ).strip()
+            except Exception:
+                raw = ""
+            try:
+                model_id = onboarding.resolve_model_choice(raw, self.models)
+            except Exception:
+                model_id = None
+            self.dismiss(
+                {
+                    "provider": self.provider,
+                    "auth_name": self.auth_name,
+                    "model_id": model_id,
+                }
+            )
+
+        def on_input_submitted(self, event: Any) -> None:
+            event.stop()
+            self._result()
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            if str(getattr(event.button, "id", "")) == "connect-model-save":
                 self._result()
             else:
                 self.dismiss(None)
@@ -1709,11 +1891,17 @@ if _TEXTUAL_AVAILABLE:
             layout: horizontal;
             align-horizontal: right;
         }
-        #connect-actions Button {
+        #connect-actions Button, #connect-model-actions Button {
             margin-left: 1;
         }
-        ConnectModal {
+        ConnectModal, ConnectModelModal {
             align: center middle;
+        }
+        #connect-model-actions {
+            height: auto;
+            width: 100%;
+            layout: horizontal;
+            align-horizontal: right;
         }
         #connect-header {
             height: 1;
@@ -1836,7 +2024,8 @@ if _TEXTUAL_AVAILABLE:
         Screen.theme-light #picker-modal,
         Screen.theme-light #prefs-modal,
         Screen.theme-light #confirm-modal,
-        Screen.theme-light ConnectModal {
+        Screen.theme-light ConnectModal,
+        Screen.theme-light ConnectModelModal {
             background: #ffffff;
             color: #1f2328;
         }
@@ -3132,7 +3321,14 @@ if _TEXTUAL_AVAILABLE:
             try:
                 return isinstance(
                     self.screen,
-                    (HelpModal, SearchModal, PickerModal, PreferencesModal),
+                    (
+                        HelpModal,
+                        SearchModal,
+                        PickerModal,
+                        PreferencesModal,
+                        ConnectModal,
+                        ConnectModelModal,
+                    ),
                 )
             except Exception:
                 return False
@@ -3150,7 +3346,15 @@ if _TEXTUAL_AVAILABLE:
             except Exception:
                 current = None
             if isinstance(
-                current, (HelpModal, SearchModal, PickerModal, PreferencesModal)
+                current,
+                (
+                    HelpModal,
+                    SearchModal,
+                    PickerModal,
+                    PreferencesModal,
+                    ConnectModal,
+                    ConnectModelModal,
+                ),
             ):
                 for method_name in ("action_cancel", "action_close"):
                     method = getattr(current, method_name, None)
@@ -3218,37 +3422,83 @@ if _TEXTUAL_AVAILABLE:
             resolved_auth = auth_name or resolved_provider or "default"
             base_url = ""
             try:
-                session = getattr(worker, "session", None)
-                if session is not None:
-                    cfg = getattr(session, "config", {})
-                    providers = cfg.get("providers") if isinstance(cfg, dict) else None
-                    target = resolved_provider or (
-                        getattr(getattr(session, "binding", None), "provider_key", "") or "9router"
+                context = worker.connect_context(provider, auth_name)
+                if context:
+                    resolved_provider = str(
+                        context.get("provider") or resolved_provider
                     )
-                    resolved_provider = target
-                    resolved_auth = auth_name or target
-                    try:
-                        from delta_harness.providers import resolve_provider
-
-                        if isinstance(providers, dict) and target in providers:
-                            base_url = resolve_provider(cfg, target).base_url
-                    except Exception:
-                        base_url = ""
+                    resolved_auth = str(
+                        context.get("auth_name") or resolved_auth
+                    )
+                    base_url = str(context.get("base_url") or "")
             except Exception:
-                pass
+                context = {}
 
             def on_closed(result: Any) -> None:
                 if isinstance(result, dict):
                     secret = str(result.get("api_key") or "")
+                    selected_provider = str(
+                        result.get("provider") or resolved_provider or ""
+                    )
+                    selected_auth = str(
+                        result.get("auth_name") or resolved_auth
+                    )
                     if secret:
                         try:
                             worker.connect_credential(
-                                result.get("provider") or resolved_provider or None,
-                                result.get("auth_name") or resolved_auth,
+                                selected_provider or None,
+                                selected_auth,
                                 secret,
                             )
                         finally:
-                            secret = ""
+                            pass
+                        ctx = {}
+                        try:
+                            ctx = worker.connect_context(
+                                selected_provider or None, selected_auth
+                            )
+                        except Exception:
+                            ctx = {}
+                        fetch_base = str(ctx.get("base_url") or base_url)
+                        fetch_protocol = str(
+                            ctx.get("protocol") or "openai-compatible"
+                        )
+                        existing_model = str(ctx.get("existing_model") or "")
+                        secret_holder = [secret]
+                        secret = ""
+
+                        def fetch_models() -> None:
+                            key = secret_holder[0] if secret_holder else None
+                            try:
+                                models = onboarding.fetch_provider_models(
+                                    selected_provider,
+                                    fetch_base,
+                                    key,
+                                    protocol=fetch_protocol,
+                                )
+                            except Exception:
+                                models = []
+                            finally:
+                                secret_holder[0] = ""
+                            if self._unmounting or self._ui_shutdown:
+                                return
+                            try:
+                                self.call_from_thread(
+                                    self._open_connect_model_modal,
+                                    selected_provider,
+                                    selected_auth,
+                                    models,
+                                    existing_model,
+                                )
+                            except Exception:
+                                # App may have shut down between fetch and UI.
+                                return
+
+                        threading.Thread(
+                            target=fetch_models,
+                            name="delta-connect-models",
+                            daemon=True,
+                        ).start()
                     else:
                         try:
                             worker._emit_local_notice(
@@ -3266,6 +3516,49 @@ if _TEXTUAL_AVAILABLE:
                 ),
                 on_closed,
             )
+
+        def _open_connect_model_modal(
+            self,
+            provider: str,
+            auth_name: str,
+            models: list[str],
+            existing_model: str = "",
+        ) -> None:
+            if self._unmounting or self._ui_shutdown:
+                return
+            worker = self.worker
+            if worker is None:
+                return
+
+            def on_model_closed(result: Any) -> None:
+                if isinstance(result, dict):
+                    model_id = result.get("model_id")
+                    try:
+                        worker.apply_connect(
+                            str(result.get("provider") or provider),
+                            str(result.get("auth_name") or auth_name),
+                            str(model_id).strip() if model_id else None,
+                        )
+                    except Exception as exc:
+                        try:
+                            worker._emit_local_notice(f"Connect gagal: {exc}")
+                        except Exception:
+                            pass
+                self._focus_composer()
+
+            try:
+                self.push_screen(
+                    ConnectModelModal(
+                        provider=provider,
+                        auth_name=auth_name,
+                        models=list(models),
+                        existing_model=existing_model,
+                    ),
+                    on_model_closed,
+                )
+            except Exception:
+                # Shutdown race: ignore a modal push after unmount.
+                return
 
         # --- event pump & rendering --------------------------------------
         def _pump_events(self) -> None:

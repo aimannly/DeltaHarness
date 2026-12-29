@@ -447,7 +447,9 @@ def test_tui_preferences_single_source_project_vs_global(
     assert saved_package.parent == home.resolve()
     created = json.loads(saved_package.read_text(encoding="utf-8"))
     assert created["tui"]["theme"] == "light"
-    assert "models" in created and "gateway" in created
+    assert "models" in created
+    # Package defaults have no gateway field (provider-agnostic)
+    assert "gateway" not in created
     assert tui_preferences(resolve_config(start=tmp_path).data) == {
         "theme": "light"
     }
