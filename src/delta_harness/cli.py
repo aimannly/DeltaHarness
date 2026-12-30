@@ -181,8 +181,8 @@ def build_system_prompt(
         parts.append("Protected files require manual user confirmation.")
     if "delete_file" in visible:
         parts.append(
-            "delete_file requires manual confirmation for non-empty directories "
-            "and protected paths."
+            "delete_file always requires manual confirmation, including single "
+            "files; .git and paths under it are always refused."
         )
     parts.append("Never repeat the same failing action three times.")
     return " ".join(parts)

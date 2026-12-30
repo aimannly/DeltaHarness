@@ -391,13 +391,13 @@ def websearch(
     vault = vault if vault is not None else LocalTokenVault()
     scrubbed_query = vault.scrub(clean_query).text
     search_url = _search_endpoint(config, endpoint)
-    validate_web_url(search_url, resolver=resolver, transport=transport)
     require_confirmation(
         "Web search requires manual confirmation (no network sandbox/allowlist):\n"
         f"  query: {scrubbed_query}\n"
         f"  endpoint: {search_url}",
         confirm_fn,
     )
+    validate_web_url(search_url, resolver=resolver, transport=transport)
     try:
         with _http_client(
             timeout_sec=timeout, transport=transport, client=client
@@ -500,12 +500,14 @@ def webfetch(
     max_bytes = _validate_fetch_bytes(max_bytes)
     vault = vault if vault is not None else LocalTokenVault()
     scrubbed_url = vault.scrub(url.strip()).text
-    current = validate_web_url(scrubbed_url, resolver=resolver, transport=transport)
     require_confirmation(
         "Web fetch requires manual confirmation (no network sandbox/allowlist):\n"
-        f"  url: {current}\n"
+        f"  url: {scrubbed_url}\n"
         f"  max_bytes: {max_bytes}",
         confirm_fn,
+    )
+    current = validate_web_url(
+        scrubbed_url, resolver=resolver, transport=transport
     )
     visited: set[str] = set()
     response: httpx.Response | None = None

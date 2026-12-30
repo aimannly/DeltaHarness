@@ -314,6 +314,16 @@ def _has_link_component(path: Path, base_root: Path) -> bool:
         current = current.parent
 
 
+def _has_dot_git_component(path: Path, base_root: Path) -> bool:
+    absolute = Path(os.path.abspath(path))
+    root = Path(os.path.abspath(base_root))
+    try:
+        relative = absolute.relative_to(root)
+    except ValueError:
+        relative = absolute
+    return any(part.lower() == ".git" for part in relative.parts)
+
+
 def _guard_write_node(
     node: Path,
     *,
@@ -366,6 +376,12 @@ def delete_path(
             f"refusing to delete symlink or junction path: {raw_path}",
             code="path_denied",
         )
+    if _has_dot_git_component(target, base_root):
+        raise ToolDenied(
+            "refusing to delete .git or anything inside .git: "
+            f"{_relative_display(target, base_root)}",
+            code="path_denied",
+        )
     protected: list[str] = []
     try:
         guard.require(target, operation="write")
@@ -408,6 +424,12 @@ def delete_path(
             current_path = Path(current)
             for name in list(dirs):
                 child = current_path / name
+                if name.lower() == ".git":
+                    raise ToolDenied(
+                        "refusing to delete a directory tree containing .git: "
+                        f"{_relative_display(child, base_root)}",
+                        code="path_denied",
+                    )
                 if _is_link_like(child):
                     raise ToolDenied(
                         "refusing to delete directory tree containing a "
@@ -418,6 +440,12 @@ def delete_path(
                 directories.append(child)
             for name in names:
                 child = current_path / name
+                if name.lower() == ".git":
+                    raise ToolDenied(
+                        "refusing to delete a directory tree containing .git: "
+                        f"{_relative_display(child, base_root)}",
+                        code="path_denied",
+                    )
                 if _is_link_like(child):
                     raise ToolDenied(
                         "refusing to delete directory tree containing a "
@@ -449,6 +477,13 @@ def delete_path(
     elif protected:
         prompt = (
             "Protected path requires manual confirmation:\n"
+            f"  path: {scrubbed_display}\n"
+            "  summary: delete file"
+        )
+        require_confirmation(prompt, confirm_fn)
+    else:
+        prompt = (
+            "Delete file requires manual confirmation (no OS sandbox):\n"
             f"  path: {scrubbed_display}\n"
             "  summary: delete file"
         )

@@ -276,7 +276,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**902 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
+**905 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -463,15 +463,19 @@ uv run delta-harness --help
   `recursive`). Keduanya memakai Path Guard, menghormati `watcher_ignore` dan
   `guard.deny_paths`, memangkas symlink/junction, serta membatasi hasil
   (`max_results` <= 5000) dengan receipt untuk output besar.
-- **`delete_file`**: menghapus file workspace tanpa konfirmasi hanya untuk path
-  normal; direktori (selalu) dan path terproteksi meminta konfirmasi manual.
-  Path deny/never-write/`../`/absolut di luar workspace ditolak, workspace root
-  ditolak, symlink/junction tidak pernah dihapus atau ditelusuri, dan tree yang
-  memuat link ditolak. Registry File Ledger dibersihkan lewat `forget_path`.
+- **`delete_file`**: **selalu** meminta konfirmasi manual (default tolak),
+  termasuk untuk satu file normal; direktori dan path terproteksi juga
+  dikonfirmasi. `.git` dan seluruh isinya ditolak total, termasuk lewat
+  penghapusan folder induk yang memuat `.git`. Path deny/never-write/`../`/
+  absolut di luar workspace ditolak, workspace root ditolak, symlink/junction
+  tidak pernah dihapus atau ditelusuri, dan tree yang memuat link ditolak.
+  Registry File Ledger dibersihkan lewat `forget_path`.
 - **`websearch` / `webfetch`**: pencarian web (default endpoint HTML DuckDuckGo,
   bisa diatur lewat `tools.websearch.endpoint`) dan pengambilan konten publik
   `http(s)`. Karena belum ada sandbox jaringan/allowlist, keduanya **selalu**
-  meminta konfirmasi manual. Query/URL/respons discrub vault; URL lokal/privat/
+  meminta konfirmasi manual **sebelum aktivitas jaringan apa pun** (termasuk
+  resolve DNS); tanpa persetujuan tidak ada DNS atau HTTP yang dijalankan.
+  Query/URL/respons discrub vault; URL lokal/privat/
   link-local dan hasil DNS privat ditolak (SSRF guard), redirect divalidasi ulang
   (maks 3), ukuran/waktu dibatasi, HTML dikonversi ke teks, dan output besar
   menjadi receipt `RCPT-XX`. Catatan: resolusi DNS validasi dan koneksi HTTP

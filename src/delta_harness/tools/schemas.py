@@ -355,8 +355,8 @@ def delete_file_schema() -> dict[str, Any]:
         "name": "delete_file",
         "description": (
             "Delete a workspace file (or directory with recursive=true). "
-            "Requires manual confirmation for directories and protected paths; "
-            "refuses workspace root, symlinks/junctions, and denied paths."
+            "Always requires manual confirmation; refuses .git and paths "
+            "containing .git, workspace root, symlinks/junctions, and denied paths."
         ),
         "parameters": {
             "type": "object",

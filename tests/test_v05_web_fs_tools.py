@@ -330,7 +330,9 @@ def test_delete_file_confirmation_guard_tree_and_ledger_cleanup(
         )
         assert result == "deleted file a.txt"
         assert not victim.exists()
-        assert prompts == []
+        assert len(prompts) == 1
+        assert "Delete file requires manual confirmation" in prompts[0]
+        assert "a.txt" in prompts[0]
         remaining = conn.execute(
             "SELECT COUNT(*) FROM file_registry WHERE session_id = ?",
             ("S-delete",),
@@ -430,6 +432,108 @@ def test_delete_file_confirmation_guard_tree_and_ledger_cleanup(
     assert "deleted directory tree (1 files, 2 directories)" in result
     assert not tree.exists()
     assert prompts and "Delete directory requires manual confirmation" in prompts[0]
+
+
+def test_delete_file_requires_confirmation_even_for_single_file_and_default_denies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    victim = workspace / "solo.txt"
+    victim.write_text("keep\n", encoding="utf-8")
+    cfg = make_config()
+    guard = PathGuard(workspace, config=cfg)
+    vault = make_vault()
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    with pytest.raises(ToolConfirmationDenied):
+        delete_path(
+            "solo.txt",
+            guard=guard,
+            vault=vault,
+            config=cfg,
+            workspace=workspace,
+        )
+    assert victim.exists()
+
+    with pytest.raises(ToolConfirmationDenied):
+        delete_path(
+            "solo.txt",
+            guard=guard,
+            vault=vault,
+            config=cfg,
+            workspace=workspace,
+            confirm_fn=always_no,
+        )
+    assert victim.exists()
+
+    prompts: list[str] = []
+    result = delete_path(
+        "solo.txt",
+        guard=guard,
+        vault=vault,
+        config=cfg,
+        workspace=workspace,
+        confirm_fn=lambda prompt: prompts.append(prompt) or True,
+    )
+    assert result == "deleted file solo.txt"
+    assert not victim.exists()
+    assert len(prompts) == 1
+    assert "Delete file requires manual confirmation" in prompts[0]
+    assert "solo.txt" in prompts[0]
+
+
+def test_delete_file_rejects_dot_git_and_parents_even_with_confirmation(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    git_dir = workspace / ".git"
+    (git_dir / "objects").mkdir(parents=True)
+    (git_dir / "config").write_text("[core]\n", encoding="utf-8")
+    (git_dir / "objects" / "obj").write_text("x\n", encoding="utf-8")
+    project = workspace / "project"
+    (project / ".git").mkdir(parents=True)
+    (project / ".git" / "HEAD").write_text("ref\n", encoding="utf-8")
+    (project / "src").mkdir()
+    (project / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+    outer = workspace / "outer"
+    (outer / "sub" / ".git").mkdir(parents=True)
+    (outer / "sub" / ".git" / "HEAD").write_text("x\n", encoding="utf-8")
+    (outer / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+    cfg = make_config()
+    cfg.setdefault("guard", {})["deny_paths"] = []
+    guard = PathGuard(workspace, config=cfg)
+    vault = make_vault()
+    prompts: list[str] = []
+
+    for target, recursive in (
+        (".git/config", False),
+        (".git", True),
+        ("project", True),
+        ("outer", True),
+    ):
+        with pytest.raises(ToolDenied) as excinfo:
+            delete_path(
+                target,
+                recursive=recursive,
+                guard=guard,
+                vault=vault,
+                config=cfg,
+                workspace=workspace,
+                confirm_fn=lambda prompt: prompts.append(prompt) or True,
+            )
+        assert excinfo.value.code == "path_denied"
+        assert ".git" in str(excinfo.value).lower()
+
+    assert prompts == []
+    assert (git_dir / "config").exists()
+    assert (git_dir / "objects" / "obj").exists()
+    assert (project / ".git" / "HEAD").exists()
+    assert (project / "src" / "app.py").exists()
+    assert (outer / "sub" / ".git" / "HEAD").exists()
+    assert (outer / "keep.txt").exists()
 
 
 def test_delete_file_refuses_symlink_and_junction_targets(tmp_path: Path) -> None:
@@ -748,6 +852,96 @@ def test_websearch_parses_scrubs_and_requires_confirmation() -> None:
             confirm_fn=always_yes,
         )
     assert excinfo.value.code == "http_error"
+
+
+def test_web_tools_require_confirmation_before_dns_or_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    def resolver(host: str, port: int) -> list[str]:
+        events.append(f"dns:{host}:{port}")
+        return ["93.184.216.34"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        events.append(f"http:{request.url}")
+        return httpx.Response(
+            200, headers={"content-type": "text/plain"}, text="ok"
+        )
+
+    transport = httpx.MockTransport(handler)
+    vault = make_vault()
+
+    def deny(prompt: str) -> bool:
+        events.append(f"confirm:{prompt.splitlines()[0]}")
+        return False
+
+    with pytest.raises(ToolConfirmationDenied):
+        webfetch(
+            "https://example.com/page",
+            resolver=resolver,
+            transport=transport,
+            vault=vault,
+            confirm_fn=deny,
+        )
+    assert events == ["confirm:Web fetch requires manual confirmation (no network sandbox/allowlist):"]
+
+    events.clear()
+    with pytest.raises(ToolConfirmationDenied):
+        websearch(
+            "query",
+            endpoint="https://search.example/html",
+            resolver=resolver,
+            transport=transport,
+            vault=vault,
+            confirm_fn=deny,
+        )
+    assert events == ["confirm:Web search requires manual confirmation (no network sandbox/allowlist):"]
+
+    # Default confirmation (no confirm_fn) denies on empty stdin before any DNS.
+    def default_deny(prompt: str = "") -> str:
+        events.append("default-confirm")
+        return ""
+
+    monkeypatch.setattr("builtins.input", default_deny)
+    events.clear()
+    with pytest.raises(ToolConfirmationDenied):
+        webfetch(
+            "https://example.com/default",
+            resolver=resolver,
+            transport=transport,
+            vault=vault,
+        )
+    assert events == ["default-confirm"]
+    events.clear()
+    with pytest.raises(ToolConfirmationDenied):
+        websearch(
+            "default query",
+            endpoint="https://search.example/default",
+            resolver=resolver,
+            transport=transport,
+            vault=vault,
+        )
+    assert events == ["default-confirm"]
+
+    # After approval, DNS validation runs before the HTTP request.
+    events.clear()
+
+    def approve(prompt: str) -> bool:
+        events.append("confirm")
+        return True
+
+    result = webfetch(
+        "https://example.com/ok",
+        resolver=resolver,
+        transport=transport,
+        vault=vault,
+        confirm_fn=approve,
+    )
+    assert "ok" in result
+    assert events[0] == "confirm"
+    assert events[1].startswith("dns:example.com:")
+    assert events[-1] == "http:https://example.com/ok"
 
 
 def test_websearch_execute_dispatch_with_mocked_http(
