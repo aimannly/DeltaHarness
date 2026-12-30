@@ -104,6 +104,11 @@ COMMANDS: tuple[PaletteCommand, ...] = (
         "Tampilkan atau ganti mode eksekusi (mode_switch)",
     ),
     PaletteCommand(
+        "/effort",
+        "/effort [none|low|medium|high|xhigh|max]",
+        "Tampilkan atau atur effort reasoning lane aktif",
+    ),
+    PaletteCommand(
         "/connect",
         "/connect [provider] [auth-name]",
         "Simpan API key tersamar ke auth.json",

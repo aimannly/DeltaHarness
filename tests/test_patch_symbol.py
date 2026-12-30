@@ -20,7 +20,7 @@ from delta_harness.tools.patch_symbol import patch_symbol
 from delta_harness.tools.read_zoom import read_zoom
 from delta_harness.tools.schemas import patch_symbol_schema
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 GHP2 = "ghp_" + "B1c2D3e4F5g6H7i8J9k0L1m2N3o4P5q6R7s8"
 

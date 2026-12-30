@@ -23,7 +23,7 @@ from delta_harness.router import UsageMetrics
 from delta_harness.tools.base import ToolError
 from delta_harness.tools.schemas import LOCKED_TOOL_NAMES
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 
 
 class _FakeClient:

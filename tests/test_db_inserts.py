@@ -286,7 +286,7 @@ def test_usage_event_free_text_requires_scrubbed_text(
         "execution_mode": "coding",
         "agent_tier": "executor",
         "provider": "kenari",
-        "model_id": "kenari/muse-ember-1-1",
+        "model_id": "kenari/test-executor",
         "task_id": vault.scrub("T-1"),
         "run_id": vault.scrub("run-1"),
         "scenario": vault.scrub("C"),
@@ -308,7 +308,7 @@ def test_usage_event_records_raw_and_corrected_tokens(
         execution_mode="coding",
         agent_tier="executor",
         provider="kenari",
-        model_id="kenari/muse-ember-1-1",
+        model_id="kenari/test-executor",
         raw_input_tokens=12000,
         gateway_buffer_applied=2000,
         gateway_version="0.6.3",
@@ -349,7 +349,7 @@ def test_usage_event_records_attempts_and_failed_attempt_reasons(
     usage_conn, vault: LocalTokenVault
 ) -> None:
     failures = vault.scrub(
-        '[{"attempt": 1, "model": "kenari/muse-ember-1-1", '
+        '[{"attempt": 1, "model": "kenari/test-executor", '
         '"reason": "9Router HTTP 503: busy"}]'
     )
     db.insert_usage_event(
@@ -360,7 +360,7 @@ def test_usage_event_records_attempts_and_failed_attempt_reasons(
         execution_mode="coding",
         agent_tier="executor",
         provider="kenari",
-        model_id="kenari/muse-ember-1-1",
+        model_id="kenari/test-executor",
         attempts=3,
         failed_attempts_json=failures,
         recorded_date="2026-12-22",

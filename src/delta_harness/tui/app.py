@@ -579,7 +579,7 @@ class _SessionWorker:
         )
         self.adapter(
             tui_adapter.make_warning_event(
-                vault, _scrub(vault, text), source="cockpit"
+                vault, _scrub(vault, text), source="cockpit", transient=True
             )
         )
 
@@ -868,6 +868,9 @@ class _SessionWorker:
             return
         if session is None:
             return
+        if name in {"/model", "/mode", "/effort"}:
+            await self._handle_panel_command(name, text, session)
+            return
         try:
             seq_before = getattr(session, "_turn_result_seq", 0)
             result = await session.handle_slash_command(text)
@@ -876,6 +879,61 @@ class _SessionWorker:
                 return
             if getattr(session, "_turn_result_seq", 0) == seq_before:
                 session._emit_turn_result(result)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # pragma: no cover - defensive
+            session._emit_warning_event(
+                f"session error: {exc}", source="session", level="error"
+            )
+
+    async def _handle_panel_command(self, name: str, text: str, session: Any) -> None:
+        """Run /model, /mode, /effort into dedicated panels, not transcript floods."""
+        error_prefixes = (
+            "Model tidak dapat diganti",
+            "Model diganti tetapi config gagal",
+            "Mode tidak dikenal",
+            "Mode gagal diganti",
+            "Effort tidak dapat diganti",
+            "Format:",
+        )
+        try:
+            seq_before = getattr(session, "_turn_result_seq", 0)
+            result = await session.handle_slash_command(text)
+            if result is None:
+                await session.handle_user_message(text)
+                return
+            if getattr(session, "_turn_result_seq", 0) != seq_before:
+                return
+            result_text = str(result)
+            title = {
+                "/model": "Model",
+                "/mode": "Mode",
+                "/effort": "Effort",
+            }.get(name, "Panel")
+            kind = name.lstrip("/")
+            if result_text.startswith(error_prefixes):
+                try:
+                    session._emit_warning_event(
+                        result_text,
+                        source=kind,
+                        level="error",
+                        transient=True,
+                    )
+                except TypeError:
+                    session._emit_warning_event(
+                        result_text, source=kind, level="error"
+                    )
+                return
+            if name == "/mode":
+                session._emit_session_info_event()
+            self.adapter(
+                tui_adapter.make_report_event(
+                    session.vault,
+                    title=title,
+                    text=result_text,
+                    kind=kind,
+                )
+            )
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # pragma: no cover - defensive
@@ -2194,6 +2252,36 @@ if _TEXTUAL_AVAILABLE:
         #plan-card-slot.has-plan {
             display: block;
         }
+        #command-panel-slot {
+            display: none;
+            height: auto;
+            max-height: 12;
+            padding: 0 2;
+            background: #161b22;
+            color: #e6edf3;
+            border-top: solid #2a3240;
+            overflow-y: auto;
+        }
+        #command-panel-slot.has-panel {
+            display: block;
+        }
+        #command-panel {
+            height: auto;
+            width: 100%;
+            background: #161b22;
+            color: #e6edf3;
+        }
+        #notice-line {
+            display: none;
+            height: 1;
+            width: 100%;
+            padding: 0 2;
+            background: #161b22;
+            color: #e6edf3;
+        }
+        #notice-line.has-notice {
+            display: block;
+        }
         #plan-card {
             height: auto;
             width: 100%;
@@ -2343,7 +2431,10 @@ if _TEXTUAL_AVAILABLE:
         Screen.theme-light #plan-card-slot,
         Screen.theme-light #plan-card,
         Screen.theme-light #plan-status,
-        Screen.theme-light #plan-buttons {
+        Screen.theme-light #plan-buttons,
+        Screen.theme-light #command-panel-slot,
+        Screen.theme-light #command-panel,
+        Screen.theme-light #notice-line {
             background: #f6f8fa;
             color: #1f2328;
         }
@@ -2542,6 +2633,8 @@ if _TEXTUAL_AVAILABLE:
             self._busy_started_at: float | None = None
             self._shown_plan_signature: tuple[str, int, str] | None = None
             self._plan_action_mode = False
+            self._notice_seq_seen = 0
+            self._notice_expires_at = 0.0
 
             self.palette_visible = False
             self.palette_items: list[PaletteCommand] = []
@@ -2567,10 +2660,13 @@ if _TEXTUAL_AVAILABLE:
                     )
                     yield Static("", id="stream-live", markup=False)
                     yield Container(id="plan-card-slot")
+                    with VerticalScroll(id="command-panel-slot"):
+                        yield Static("", id="command-panel", markup=False)
                     yield Static("", id="transcript-footer", markup=False)
                 yield InspectorPane("", id="inspector-pane", markup=False)
             yield Static("", id="rail-strip", markup=False)
             yield Static("", id="palette", markup=False)
+            yield Static("", id="notice-line", markup=False)
             with Container(id="composer-shell"):
                 with Horizontal(id="composer-body"):
                     yield Static("", id="composer-bar", markup=False)
@@ -3744,6 +3840,12 @@ if _TEXTUAL_AVAILABLE:
                 return
             if self._close_palette():
                 return
+            if self.state.command_panel_open:
+                self.close_command_panel()
+                return
+            if self.dismiss_transient_notice():
+                self._focus_composer()
+                return
             worker = self.worker
             if worker is not None:
                 worker.cancel_current_turn()
@@ -4069,6 +4171,9 @@ if _TEXTUAL_AVAILABLE:
                 for event in events:
                     reduce_event(self.state, event)
                     self._processed_events.append(event)
+                if int(self.state.notice_seq) != self._notice_seq_seen:
+                    self._notice_seq_seen = int(self.state.notice_seq)
+                    self._notice_expires_at = time.monotonic() + 4.0
                 self._sync_busy_clock()
                 try:
                     for event in events:
@@ -4123,7 +4228,22 @@ if _TEXTUAL_AVAILABLE:
                 self.state.cache_expires_at is not None
                 and str(self.state.cache_status or "") in {"hit", "written"}
             )
-            if not self.state.busy and not cache_ticking and not expired_now:
+            notice_active = bool(
+                str(getattr(self.state, "notice_text", "") or "").strip()
+            )
+            notice_expires = float(getattr(self, "_notice_expires_at", 0.0) or 0.0)
+            if notice_active and time.monotonic() >= notice_expires > 0:
+                # Transient notices live in a small dedicated line and vanish
+                # after a short TTL; the transcript does not accumulate them.
+                self.state.notice_text = ""
+                self.state.notice_level = ""
+                self.state.notice_source = ""
+                notice_active = False
+                try:
+                    self._update_notice_widget()
+                except NoMatches:
+                    pass
+            if not self.state.busy and not cache_ticking and not expired_now and not notice_active:
                 return
             if self.state.busy:
                 self._spinner_index = (self._spinner_index + 1) % len(
@@ -4441,6 +4561,10 @@ if _TEXTUAL_AVAILABLE:
                     event.tool_name.text,
                 )
             elif isinstance(event, ev.WarningEvent):
+                if getattr(event, "transient", False):
+                    # Transient notices are rendered in the dedicated notice
+                    # line, never appended as repeated warning cards.
+                    return
                 self._write_block(
                     render.render_warning_card(
                         event.source, event.text.text, level=event.level
@@ -4462,14 +4586,9 @@ if _TEXTUAL_AVAILABLE:
                 self._emit_new_vault_markers(event.line.text, source="router")
             elif isinstance(event, ev.ReportEvent):
                 self._flush_stream_buffer()
-                if event.kind in {"context", "usage"}:
-                    self._write_block(
-                        render.render_report_card(
-                            event.title.text,
-                            event.text.text,
-                            kind=event.kind,
-                        )
-                    )
+                if event.kind in {"context", "usage", "model", "mode", "effort"}:
+                    # Rendered in the dedicated command panel; keep transcript
+                    # clean so the inspector and status bar stay visible.
                     self._emit_new_vault_markers(
                         event.text.text, source="report"
                     )
@@ -4536,6 +4655,46 @@ if _TEXTUAL_AVAILABLE:
             width = int(self._layout_width or 0)
             return width if width > 0 else 120
 
+        def _update_command_panel_widget(self) -> None:
+            try:
+                slot = self.query_one("#command-panel-slot")
+                panel = self.query_one("#command-panel", Static)
+            except NoMatches:
+                return
+            state = self.state
+            if state.command_panel_open and state.command_panel_text:
+                panel.update(render.render_command_panel(state))
+                slot.set_class(True, "has-panel")
+            else:
+                panel.update(Text(""))
+                slot.set_class(False, "has-panel")
+
+        def _update_notice_widget(self) -> None:
+            try:
+                widget = self.query_one("#notice-line", Static)
+            except NoMatches:
+                return
+            state = self.state
+            text = render.render_notice_line(state)
+            widget.update(text)
+            widget.set_class(bool(str(text).strip()), "has-notice")
+
+        def close_command_panel(self) -> bool:
+            """Close the dedicated command panel (Esc); returns True if open."""
+            if not self.state.command_panel_open:
+                return False
+            self.state.command_panel_open = False
+            self._update_command_panel_widget()
+            self._focus_composer()
+            return True
+
+        def dismiss_transient_notice(self) -> bool:
+            if not str(self.state.notice_text or "").strip():
+                return False
+            self.state.notice_text = ""
+            self._update_notice_widget()
+            return True
+
         def _render_state_widgets(self) -> None:
             state = self.state
             spinner = self._spinner_frame()
@@ -4574,6 +4733,8 @@ if _TEXTUAL_AVAILABLE:
                     width=width,
                 )
             )
+            self._update_command_panel_widget()
+            self._update_notice_widget()
             self._update_palette_widget()
             self._render_plan_card()
 

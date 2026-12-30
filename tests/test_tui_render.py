@@ -66,10 +66,11 @@ def test_palette_catalog_contains_only_real_commands_and_filters_queries() -> No
         "/learnings",
         "/model",
         "/mode",
+        "/effort",
         "/connect",
         "/exit",
     )
-    assert len(palette.COMMANDS) == len(set(palette.command_names())) == 17
+    assert len(palette.COMMANDS) == len(set(palette.command_names())) == 18
     assert palette.palette_query_for_text("/") == ""
     assert palette.palette_query_for_text("/con") == "con"
     assert palette.palette_query_for_text("/etc/hosts") is None
@@ -79,11 +80,13 @@ def test_palette_catalog_contains_only_real_commands_and_filters_queries() -> No
         "/context",
         "/connect",
     ]
+    assert [c.name for c in palette.filter_commands("eff")] == ["/effort"]
     assert [c.name for c in palette.filter_commands("")] == list(
         palette.command_names()
     )
     assert palette.filter_commands("zzz-tidak-ada") == []
     assert palette.is_exact_command_text("/context") is True
+    assert palette.is_exact_command_text("/effort high") is True
     assert palette.is_exact_command_text("/plan audit repo") is True
     assert palette.is_exact_command_text("/con") is False
     assert palette.is_exact_command_text("/etc/hosts") is False
@@ -246,7 +249,7 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
 
     state = CockpitState()
     state.session_id = "S-demo-cockpit"
-    state.model_id = "kenari/muse-ember-1-1"
+    state.model_id = "kenari/test-executor"
     state.epoch_number = 1
     state.provider = "9router"
     state.connection = "ok"
@@ -255,7 +258,7 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
     assert len(lines) == 2
     assert all(len(line) <= 68 for line in lines)
     assert "S-demo-cockpit" in top
-    assert "kenari/muse-ember-1-1" in top
+    assert "kenari/test-executor" in top
     assert "epoch 1" in top
     assert "9router: ok" in top
 
@@ -802,7 +805,7 @@ def test_render_palette_windows_items_and_marks_selection() -> None:
     assert "/context" in full
     assert "/planner" in full
     assert "/learnings" not in full
-    assert "12 perintah berikutnya" in full
+    assert "13 perintah berikutnya" in full
     assert "› /context" in full
     _assert_supported_glyphs(full)
 

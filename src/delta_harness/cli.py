@@ -27,6 +27,7 @@ from delta_harness import (
     cache_ttl,
     modes,
     onboarding,
+    reasoning,
     usage as usage_mod,
     workflow,
 )
@@ -322,8 +323,56 @@ class MeterState:
                     return cfg
         return None
 
-    def estimate_cost_idr(self, usage: Any) -> float | None:
+    def _effective_pricing(self) -> Mapping[str, Any] | None:
         pricing = self.pricing_for()
+        if pricing is None:
+            return None
+        effective = dict(pricing)
+        provider_name = str(effective.get("provider") or "").strip()
+        if not provider_name:
+            models = self.config.get("models", {}) or {}
+            for role in ("executor", "planner"):
+                cfg = models.get(role)
+                if (
+                    isinstance(cfg, Mapping)
+                    and cfg.get("id") == self.active_model_id
+                    and cfg.get("provider")
+                ):
+                    provider_name = str(cfg.get("provider")).strip()
+                    break
+        providers = self.config.get("providers")
+        entry = (
+            providers.get(provider_name)
+            if isinstance(providers, Mapping)
+            and provider_name
+            and isinstance(providers.get(provider_name), Mapping)
+            else None
+        )
+        if isinstance(entry, Mapping):
+            for key in (
+                "cache_free",
+                "price_cache_read_per_1m",
+                "price_cache_write_per_1m",
+            ):
+                if effective.get(key) is None and key in entry:
+                    effective[key] = entry.get(key)
+        return effective
+
+    def cache_is_free(self) -> bool:
+        effective = self._effective_pricing()
+        if not effective:
+            return False
+        if effective.get("cache_free") is True:
+            return True
+        return (
+            effective.get("price_cache_read_per_1m") == 0
+            and effective.get("price_cache_write_per_1m") == 0
+            and "price_cache_read_per_1m" in effective
+            and "price_cache_write_per_1m" in effective
+        )
+
+    def estimate_cost_idr(self, usage: Any) -> float | None:
+        pricing = self._effective_pricing()
         if pricing is None:
             return None
         status = getattr(usage, "usage_status", "unknown")
@@ -337,9 +386,19 @@ class MeterState:
         cache_write = int(getattr(usage, "cache_write_tokens", 0) or 0)
         t_miss = max(0, int(input_tokens) - cached - cache_write)
         price_miss = usage_mod._as_float(pricing.get("price_miss_per_1m", 0))
-        price_hit = usage_mod._as_float(pricing.get("price_hit_per_1m", 0))
-        price_write = usage_mod._as_float(pricing.get("price_write_per_1m", 0))
         price_out = usage_mod._as_float(pricing.get("price_out_per_1m", 0))
+        if self.cache_is_free():
+            price_hit = 0.0
+            price_write = 0.0
+        else:
+            raw_hit = pricing.get("price_cache_read_per_1m")
+            if raw_hit is None:
+                raw_hit = pricing.get("price_hit_per_1m", 0)
+            raw_write = pricing.get("price_cache_write_per_1m")
+            if raw_write is None:
+                raw_write = pricing.get("price_write_per_1m", 0)
+            price_hit = usage_mod._as_float(raw_hit)
+            price_write = usage_mod._as_float(raw_write)
         if (
             price_miss is None
             or price_hit is None
@@ -436,7 +495,7 @@ class MeterState:
         )
         lines = [
             context_line,
-            f"Cache hit: {ratio}",
+            f"Cache hit: {ratio}" + (" (gratis)" if self.cache_is_free() else ""),
             self.cache_ttl_line(usage, now=now),
             f"Turn: {self.guard.turns_used} / {self.guard.max_turns_per_task}",
             f"Budget tugas: {budget_text} / {self.guard.max_tokens_per_task} token",
@@ -1497,14 +1556,23 @@ class HarnessSession:
         return None
 
     def _emit_warning_event(
-        self, text: str, *, source: str = "guard", level: str = "warning"
+        self,
+        text: str,
+        *,
+        source: str = "guard",
+        level: str = "warning",
+        transient: bool = False,
     ) -> None:
         if getattr(self, "_event_hook", None) is None:
             return
         try:
             self._emit_ui_event(
                 tui_adapter.make_warning_event(
-                    self.vault, text, source=source, level=level
+                    self.vault,
+                    text,
+                    source=source,
+                    level=level,
+                    transient=transient,
                 )
             )
         except Exception:
@@ -1765,6 +1833,128 @@ class HarnessSession:
                 f"  {marker} {index}. {option['provider']}:{option['id']} [{option['role']}]"
             )
         lines.append("Pakai /model <nomor|provider:id> untuk memilih model.")
+        return "\n".join(lines)
+
+    def _reasoning_plan_for_binding(self, binding: Any) -> reasoning.ReasoningPlan:
+        client = getattr(self, "client", None)
+        planner = getattr(client, "reasoning_plan_for_binding", None)
+        if callable(planner):
+            try:
+                return planner(binding)
+            except Exception:
+                pass
+        spec = None
+        try:
+            spec = resolve_provider(
+                self.config,
+                getattr(binding, "provider_key", None) or None,
+            )
+        except Exception:
+            spec = None
+        caps = reasoning.resolve_reasoning_capabilities(
+            provider_preset=getattr(spec, "preset", None),
+            model_id=str(getattr(binding, "model_id", "") or ""),
+            protocol=(
+                getattr(spec, "protocol", None)
+                or getattr(binding, "protocol", "openai-compatible")
+            ),
+            legacy_gateway=bool(
+                getattr(spec, "legacy_gateway", False) if spec is not None else False
+            ),
+        )
+        return reasoning.plan_reasoning(
+            getattr(binding, "reasoning_effort", None),
+            caps,
+            model_id=str(getattr(binding, "model_id", "") or ""),
+        )
+
+    def render_effort(self) -> str:
+        binding = self.binding
+        plan = self._reasoning_plan_for_binding(binding)
+        provider_label = (
+            getattr(binding, "provider_key", "")
+            or getattr(binding, "provider", "")
+            or "-"
+        )
+        supported = ", ".join(plan.supported) if plan.supported else "(tidak ada)"
+        lines = [
+            f"Effort lane {self.lane} ({provider_label}:{binding.model_id}):",
+            f"  requested : {plan.requested or '(default provider)'}",
+            f"  effective : {plan.effective or '-'}",
+            f"  wire      : {reasoning.wire_label(plan)}",
+            f"  supported : {supported}",
+        ]
+        if plan.note:
+            lines.append(f"  catatan   : {plan.note}")
+        lines.append(
+            "Pakai /effort <none|low|medium|high|xhigh|max> untuk lane aktif."
+        )
+        return "\n".join(lines)
+
+    def _persist_reasoning_effort(self, role: str, effort: str) -> Path | None:
+        target, new_data = onboarding.persist_reasoning_effort(
+            config_path=self.config_path,
+            config_data=self.config,
+            role=role,
+            effort=effort,
+        )
+        if target is not None and new_data is not None:
+            self.config = new_data
+            self.config_path = target
+        self._reload_runtime_config()
+        return target
+
+    def set_lane_reasoning_effort(self, lane: str, value: str) -> str:
+        if lane not in ("planner", "executor"):
+            raise ValueError(f"unknown lane: {lane!r}")
+        raw = str(value or "").strip().lower()
+        try:
+            normalized = reasoning.normalize_requested(raw)
+        except ValueError as exc:
+            return f"Effort tidak dapat diganti: {exc}"
+        stored = "auto" if normalized is None else normalized
+        config_data: dict[str, Any]
+        if isinstance(self.config, dict):
+            config_data = self.config
+        else:
+            config_data = dict(self.config)
+            self.config = config_data
+        models = config_data.get("models")
+        if not isinstance(models, dict):
+            models = dict(models) if isinstance(models, Mapping) else {}
+            config_data["models"] = models
+        existing_role = models.get(lane)
+        role_cfg = dict(existing_role) if isinstance(existing_role, Mapping) else {}
+        role_cfg["reasoning_effort"] = stored
+        models[lane] = role_cfg
+        persisted: Path | None = None
+        persist_error: str | None = None
+        try:
+            persisted = self._persist_reasoning_effort(lane, stored)
+        except Exception as exc:
+            persist_error = str(exc)
+            try:
+                self._reload_runtime_config()
+            except Exception:
+                pass
+        lines: list[str] = []
+        if normalized is None:
+            lines.append(f"Effort lane {lane} direset ke default provider.")
+        else:
+            lines.append(f"Effort lane {lane} diset ke {normalized}.")
+        if persisted is not None:
+            lines.append(f"Config disimpan ke {persisted}.")
+        elif persist_error is not None:
+            lines.append(
+                f"Config gagal disimpan: {persist_error} "
+                "(berlaku untuk sesi ini)."
+            )
+        else:
+            lines.append(
+                "Config tidak diubah (tidak ada config persisten/legacy "
+                "gateway); berlaku untuk sesi ini."
+            )
+        lines.append(self.render_effort())
         return "\n".join(lines)
 
     def _persist_model_roles(
@@ -3799,6 +3989,15 @@ class HarnessSession:
             result_text = self.select_model(args)
             self._emit_session_info_event()
             return result_text
+        if name == "/effort":
+            if not args:
+                return self.render_effort()
+            tokens = args.split()
+            if len(tokens) != 1:
+                return "Format: /effort [none|low|medium|high|xhigh|max]"
+            result_text = self.set_lane_reasoning_effort(self.lane, tokens[0])
+            self._emit_session_info_event()
+            return result_text
         if name == "/connect":
             parts = args.split(None, 1)
             provider_name = parts[0] if parts else None
@@ -4305,6 +4504,9 @@ class HarnessSession:
             input_tokens=getattr(usage, "input_tokens", None),
             cached_tokens=getattr(usage, "cached_tokens", None),
             prefix_hash=self.pinned_prefix_hash,
+            cache_write_tokens=getattr(usage, "cache_write_tokens", 0),
+            cache_status=getattr(usage, "cache_status", None),
+            expires_at=getattr(usage, "cache_expires_at", None),
         )
         if alarm is not None:
             scrubbed = self.vault.scrub(alarm)
@@ -5158,6 +5360,8 @@ _INIT_CONFIG_TEMPLATE = '''{
     "approval_policy": "workspace_auto",
     "global_usage_db": "D:/.delta_harness/global_usage.db",
     "max_concurrent_subagents": 3,
+    "max_retries": 2,
+    "retry_backoff_sec": 0.5,
   },
   "ledger": {
     "db_path": ".delta_harness/ledger.db",

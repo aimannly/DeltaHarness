@@ -259,11 +259,13 @@ def make_warning_event(
     *,
     source: str = "guard",
     level: str = "warning",
+    transient: bool = False,
 ) -> ev.WarningEvent:
     return ev.WarningEvent(
         text=_scrub(vault, text),
         source=str(source),
         level="error" if str(level).lower() == "error" else "warning",
+        transient=bool(transient),
     )
 
 
@@ -346,6 +348,11 @@ def make_usage_event(
         ),
         cache_expires_at=(
             float(cache_expires_at) if cache_expires_at is not None else None
+        ),
+        cache_free=(
+            bool(meter.cache_is_free())
+            if callable(getattr(meter, "cache_is_free", None))
+            else False
         ),
     )
 
@@ -448,7 +455,11 @@ def make_report_event(
     text: str | ScrubbedText,
     kind: str = "report",
 ) -> ev.ReportEvent:
-    safe_kind = kind if kind in {"report", "context", "usage"} else "report"
+    safe_kind = (
+        kind
+        if kind in {"report", "context", "usage", "model", "mode", "effort"}
+        else "report"
+    )
     return ev.ReportEvent(
         title=_scrub(vault, title),
         text=_scrub(vault, text),
@@ -490,7 +501,7 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
             f"total {int(capsule.total_tokens)}/{context_limit}"
         )
         pinned_hash = str(capsule.pinned_prefix_hash)[:12]
-        total_tokens = int(capsule.total_tokens)
+        capsule_total = int(capsule.total_tokens)
         pinned_tokens = int(capsule.pinned_prefix.token_estimate)
         frozen_tokens = int(capsule.frozen.token_estimate)
         window_tokens = int(capsule.window.token_estimate)
@@ -500,11 +511,33 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
         frozen = f"Frozen tidak tersedia: {type(exc).__name__}"
         window = "Window tidak tersedia"
         pinned_hash = ""
-        total_tokens = 0
+        capsule_total = 0
         pinned_tokens = None
         frozen_tokens = None
         window_tokens = None
         pinned_hash_full = ""
+
+    tool_schema_tokens: int | None = None
+    tool_schema_count: int | None = None
+    try:
+        schemas = list(getattr(session, "tool_schemas", ()) or ())
+        tool_schema_count = len(schemas)
+        tool_schema_tokens = (
+            0
+            if not schemas
+            else max(1, (len(json.dumps(schemas)) + 3) // 4)
+        )
+    except Exception:
+        tool_schema_tokens = None
+        tool_schema_count = None
+    # The inspector total and the status bar must show the same request
+    # context total: the 3-layer capsule plus the serialized tool schemas
+    # that are actually sent with every request (same as /context).
+    total_tokens = int(capsule_total or 0) + int(tool_schema_tokens or 0)
+    if window_tokens is not None and pinned_tokens is not None:
+        window = (
+            f"Window {int(window_tokens)} tok | total {total_tokens}/{context_limit}"
+        )
 
     try:
         budget_lines = tuple(
@@ -782,20 +815,6 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
         usage_text = _scrub(vault, f"Usage: {exc}")
     except Exception as exc:
         usage_text = _scrub(vault, f"Usage error: {exc}")
-
-    tool_schema_tokens: int | None = None
-    tool_schema_count: int | None = None
-    try:
-        schemas = list(getattr(session, "tool_schemas", ()) or ())
-        tool_schema_count = len(schemas)
-        tool_schema_tokens = (
-            0
-            if not schemas
-            else max(1, (len(json.dumps(schemas)) + 3) // 4)
-        )
-    except Exception:
-        tool_schema_tokens = None
-        tool_schema_count = None
 
     return ev.InspectionSnapshotEvent(
         capsule_pinned=_scrub(vault, pinned),

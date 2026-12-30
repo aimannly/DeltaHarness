@@ -23,7 +23,7 @@ from delta_harness.ledger.file_ledger import (
 from delta_harness.tools import read_file, rehydrate_ref, replace_text, write_file
 from delta_harness.tools.path_guard import PathGuard
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 
@@ -665,7 +665,7 @@ def test_db_window_helpers_and_resume_session_wrap_scrubbed_text(
         execution_mode="coding",
         agent_tier="executor",
         provider="kenari",
-        model_id="kenari/muse-ember-1-1",
+        model_id="kenari/test-executor",
         epoch_number=2,
         flush_reason="context_limit",
         esgl_saved_tokens_est=321,

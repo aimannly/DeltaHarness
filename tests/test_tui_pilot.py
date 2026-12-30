@@ -25,7 +25,7 @@ from delta_harness.tui import palette as palette_mod
 from delta_harness.tui import render
 from delta_harness.tui.app import CockpitApp
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 
@@ -151,8 +151,12 @@ def test_pilot_full_turn_streaming_mock_transport_and_scrubbed_secret(
             dumped = _find_texts(app)
             assert "Jawaban stream" in dumped
             assert GHP not in dumped
-            # prompt_tokens 4000 minus gateway buffer 2000 = 2000 input tokens
-            assert app.state.context_tokens == 2000
+            # Provider-reported usage is kept separately (4000 - 2000 buffer),
+            # while status-bar and inspector context totals are synced from the
+            # same capsule+schema snapshot.
+            assert app.state.input_tokens == 2000
+            assert app.state.context_tokens == app.state.inspector_total_tokens
+            assert app.state.context_tokens > 0
             assert app.state.context_limit == 120_000
             assert app.state.cache_ratio == pytest.approx(0.4)
             assert app.state.session_cost_idr is not None
@@ -1604,9 +1608,9 @@ def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
             )
             assert "/context" in str(palette_widget.render())
             assert "/planner" in str(palette_widget.render())
-            assert "... 12 perintah berikutnya" in str(palette_widget.render())
+            assert "... 13 perintah berikutnya" in str(palette_widget.render())
             # All listed commands are real commands (unique, start with '/').
-            assert len(palette_mod.COMMANDS) == 17
+            assert len(palette_mod.COMMANDS) == 18
             assert all(c.name.startswith("/") for c in app.palette_items)
             await pilot.press("c", "o")
             await pilot.pause(0.05)
@@ -1635,8 +1639,8 @@ def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
             await pilot.press("ctrl+p")
             await pilot.pause(0.05)
             assert app.palette_visible is True
-            assert len(app.palette_items) == 17
-            assert "12 perintah berikutnya" in str(palette_widget.render())
+            assert len(app.palette_items) == 18
+            assert "13 perintah berikutnya" in str(palette_widget.render())
             await pilot.press("down")
             await pilot.pause(0.05)
             assert app.palette_index == 1

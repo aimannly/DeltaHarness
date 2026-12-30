@@ -23,7 +23,7 @@ from delta_harness.tui.state import (
 )
 from delta_harness.tui import events as ev
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 ALLOWED_GLYPHS = set("Δ·→•›├└─│█░●►■×□√▌")
 
 

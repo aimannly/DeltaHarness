@@ -803,9 +803,16 @@ def _cost_fields(
         ("ref_0.25", REFERENCE_RATIOS[1]),
     ]
     try:
-        ratios.insert(0, ("verified", _bench_ab.verified_ratio(model_id)))
+        verified_ratio = _bench_ab.verified_ratio(model_id)
     except KeyError:
-        pass
+        # Models without a PRD-pinned verified ratio (e.g. free provider
+        # models configured by the user) can still report an effective cost
+        # ratio derived from their configured hit/miss prices.
+        verified_ratio = (
+            pricing.p_hit / pricing.p_miss if pricing.p_miss > 0 else None
+        )
+    if verified_ratio is not None:
+        ratios.insert(0, ("verified", verified_ratio))
     for key, ratio in ratios:
         result = _bench_ab.effective_cost(
             pricing.p_miss,

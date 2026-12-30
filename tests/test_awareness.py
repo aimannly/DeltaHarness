@@ -19,7 +19,7 @@ from delta_harness.config import load_config
 from delta_harness.ledger.capsule import Capsule, Layer
 from delta_harness.router import UsageMetrics
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 
 EXACT_USAGE = UsageMetrics(
     input_tokens=1000,

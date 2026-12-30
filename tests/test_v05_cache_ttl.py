@@ -24,7 +24,7 @@ from delta_harness.tui import events as ev
 from delta_harness.tui import render
 from delta_harness.tui.state import CockpitState, reduce_event
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 
 
 def _vault() -> LocalTokenVault:
@@ -571,7 +571,7 @@ def test_meter_lines_count_down_then_report_miss() -> None:
     meter = MeterState(
         config=config,
         guard=guard,
-        active_model_id="kenari/muse-ember-1-1",
+        active_model_id="kenari/test-executor",
         context_limit=120_000,
         output_limit=16_000,
     )

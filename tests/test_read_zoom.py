@@ -17,7 +17,7 @@ from delta_harness.tools import ToolDenied, ToolError
 from delta_harness.tools.path_guard import PathGuard
 from delta_harness.tools.read_zoom import read_zoom
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 

@@ -27,7 +27,7 @@ from delta_harness.ledger.file_ledger import (
 )
 
 VERSION = "0.4.0"
-MODEL = "kenari/muse-ember-1-1"
+MODEL = "kenari/test-executor"
 PROMPT = "You are DeltaHarness in single-lane executor mode."
 TOOLSET = "toolset-digest-abc"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"

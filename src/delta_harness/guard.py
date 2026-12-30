@@ -11,7 +11,16 @@ from pathlib import Path
 from typing import Any
 
 from delta_harness.compiler.vault import strip_ansi
-from delta_harness.config import load_config
+from delta_harness.config import ConfigError, load_config
+
+
+def _positive_int_setting(
+    mapping: Mapping[str, Any], key: str, default: int, *, label: str
+) -> int:
+    value = mapping.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ConfigError(f"{label}.{key} must be a positive integer")
+    return int(value)
 
 __all__ = [
     "BudgetGuard",
@@ -219,10 +228,18 @@ class BudgetGuard:
         models_cfg = cfg.get("models", {}) or {}
         executor_cfg = models_cfg.get("executor", {}) or {}
 
-        self.max_turns_per_task = int(guard_cfg.get("max_turns_per_task", 30))
-        self.max_tokens_per_task = int(guard_cfg.get("max_tokens_per_task", 500_000))
-        self.max_same_error = int(guard_cfg.get("max_same_error", 3))
-        self.max_tokens_per_day = int(guard_cfg.get("max_tokens_per_day", 2_000_000))
+        self.max_turns_per_task = _positive_int_setting(
+            guard_cfg, "max_turns_per_task", 30, label="guard"
+        )
+        self.max_tokens_per_task = _positive_int_setting(
+            guard_cfg, "max_tokens_per_task", 500_000, label="guard"
+        )
+        self.max_same_error = _positive_int_setting(
+            guard_cfg, "max_same_error", 3, label="guard"
+        )
+        self.max_tokens_per_day = _positive_int_setting(
+            guard_cfg, "max_tokens_per_day", 2_000_000, label="guard"
+        )
         self.safety_margin_tokens = int(ledger_cfg.get("safety_margin_tokens", 4_000))
         self.context_limit = int(executor_cfg.get("context_limit", 120_000))
         self.output_limit = int(executor_cfg.get("output_limit", 16_000))
@@ -251,10 +268,18 @@ class BudgetGuard:
         ledger_cfg = cfg.get("ledger", {}) or {}
         models_cfg = cfg.get("models", {}) or {}
         executor_cfg = models_cfg.get("executor", {}) or {}
-        self.max_turns_per_task = int(guard_cfg.get("max_turns_per_task", 30))
-        self.max_tokens_per_task = int(guard_cfg.get("max_tokens_per_task", 500_000))
-        self.max_same_error = int(guard_cfg.get("max_same_error", 3))
-        self.max_tokens_per_day = int(guard_cfg.get("max_tokens_per_day", 2_000_000))
+        self.max_turns_per_task = _positive_int_setting(
+            guard_cfg, "max_turns_per_task", 30, label="guard"
+        )
+        self.max_tokens_per_task = _positive_int_setting(
+            guard_cfg, "max_tokens_per_task", 500_000, label="guard"
+        )
+        self.max_same_error = _positive_int_setting(
+            guard_cfg, "max_same_error", 3, label="guard"
+        )
+        self.max_tokens_per_day = _positive_int_setting(
+            guard_cfg, "max_tokens_per_day", 2_000_000, label="guard"
+        )
         self.safety_margin_tokens = int(
             ledger_cfg.get("safety_margin_tokens", 4_000)
         )

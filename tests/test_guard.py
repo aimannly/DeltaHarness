@@ -25,7 +25,7 @@ from delta_harness.guard import (
 from delta_harness.ledger import db
 from delta_harness.router import UsageMetrics
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 
 
 def make_config() -> dict:
@@ -59,7 +59,7 @@ def insert_usage(
             execution_mode="coding",
             agent_tier="executor",
             provider="kenari",
-            model_id="kenari/muse-ember-1-1",
+            model_id="kenari/test-executor",
             source=source,
             input_tokens=input_tokens,
             cached_tokens=cached_tokens,

@@ -14,6 +14,7 @@ error instead of silently inheriting values from a global/default config.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -23,15 +24,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from delta_harness.reasoning import CONFIG_EFFORT_VALUES
+
 HARNESS_CONFIG_FILENAME = "harness.config.json"
 HARNESS_CONFIG_FILENAMES = ("harness.config.jsonc", "harness.config.json")
 GLOBAL_CONFIG_FILENAMES = ("config.jsonc", "config.json")
 PACKAGE_DEFAULT_CONFIG = Path(__file__).with_name("default_config.json")
 
 _REQUIRED_TOP_LEVEL_BINDINGS = ("planner", "executor")
-_REASONING_EFFORTS = frozenset(
-    {"none", "minimal", "low", "medium", "high", "xhigh", "auto"}
-)
+_REASONING_EFFORTS = CONFIG_EFFORT_VALUES
 
 
 class ConfigError(ValueError):
@@ -774,7 +775,10 @@ def validate_binding_fields(
         raise ConfigError(f"{label}.output_limit must be <= context_limit")
     reasoning = binding.get("reasoning_effort")
     if reasoning is not None:
-        if not isinstance(reasoning, str) or reasoning.strip().lower() not in _REASONING_EFFORTS:
+        if (
+            not isinstance(reasoning, str)
+            or reasoning.strip().lower() not in _REASONING_EFFORTS
+        ):
             raise ConfigError(
                 f"{label}.reasoning_effort must be one of "
                 f"{', '.join(sorted(_REASONING_EFFORTS))}"
@@ -784,12 +788,22 @@ def validate_binding_fields(
         "price_hit_per_1m",
         "price_write_per_1m",
         "price_out_per_1m",
+        "price_cache_read_per_1m",
+        "price_cache_write_per_1m",
     ):
         value = binding.get(key)
         if value is None or value == "":
             continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or value < 0
+            or not math.isfinite(float(value))
+        ):
             raise ConfigError(f"{label}.{key} must be a non-negative number or empty")
+    cache_free = binding.get("cache_free")
+    if cache_free is not None and not isinstance(cache_free, bool):
+        raise ConfigError(f"{label}.cache_free must be a boolean")
 
 
 def _validate_provider_entry(name: str, entry: Any) -> None:
@@ -940,10 +954,62 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
                 raise ConfigError(
                     f"{source}: models.worker_free[{index}] must be a string or object"
                 )
-    for section in ("ledger", "runtime", "guard", "memory", "planner_executor", "tool_output", "vault", "tui", "tools"):
+    for section in ("ledger", "runtime", "guard", "memory", "planner_executor", "tool_output", "vault", "tui", "tools", "router"):
         value = data.get(section)
         if value is not None and not isinstance(value, dict):
             raise ConfigError(f"{source}: {section} must be an object")
+    guard_section = data.get("guard")
+    if isinstance(guard_section, dict):
+        for key in (
+            "max_turns_per_task",
+            "max_tokens_per_task",
+            "max_same_error",
+            "max_tokens_per_day",
+        ):
+            if key in guard_section and guard_section.get(key) is not None:
+                if not _is_positive_int(guard_section.get(key)):
+                    raise ConfigError(
+                        f"{source}: guard.{key} must be a positive integer"
+                    )
+        deny_paths = guard_section.get("deny_paths")
+        if deny_paths is not None:
+            if not isinstance(deny_paths, list) or any(
+                not isinstance(item, str) or not item.strip()
+                for item in deny_paths
+            ):
+                raise ConfigError(
+                    f"{source}: guard.deny_paths must be a list of non-empty strings"
+                )
+    for retry_section in ("router", "runtime", "gateway"):
+        section_value = data.get(retry_section)
+        if not isinstance(section_value, dict):
+            continue
+        if "max_retries" in section_value and section_value.get("max_retries") is not None:
+            raw_retries = section_value.get("max_retries")
+            if (
+                isinstance(raw_retries, bool)
+                or not isinstance(raw_retries, int)
+                or raw_retries < 0
+            ):
+                raise ConfigError(
+                    f"{source}: {retry_section}.max_retries must be a "
+                    "non-negative integer"
+                )
+        if (
+            "retry_backoff_sec" in section_value
+            and section_value.get("retry_backoff_sec") is not None
+        ):
+            raw_backoff = section_value.get("retry_backoff_sec")
+            if (
+                isinstance(raw_backoff, bool)
+                or not isinstance(raw_backoff, (int, float))
+                or not math.isfinite(float(raw_backoff))
+                or float(raw_backoff) < 0
+            ):
+                raise ConfigError(
+                    f"{source}: {retry_section}.retry_backoff_sec must be a "
+                    "non-negative finite number"
+                )
     tui_section = data.get("tui")
     if isinstance(tui_section, dict):
         theme = tui_section.get("theme")

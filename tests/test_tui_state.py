@@ -21,7 +21,7 @@ from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
 from delta_harness.tui.state import CockpitState, reduce_event
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 EXACT_USAGE = UsageMetrics(
     input_tokens=1000,

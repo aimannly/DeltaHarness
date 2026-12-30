@@ -26,7 +26,7 @@ from delta_harness.config import load_config
 from delta_harness.router import NineRouterClient, RouterError, UsageMetrics, normalize_usage
 from delta_harness.tools.path_guard import PathGuard
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 
 
 def _custom_config(base_url: str = "https://proxy.example.test/v1", api_key: str = "{env:PROXY_API_KEY}") -> dict[str, Any]:

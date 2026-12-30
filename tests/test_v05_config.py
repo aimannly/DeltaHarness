@@ -32,7 +32,7 @@ def _minimal_config(**overrides):
                 "output_limit": 16000,
             },
             "executor": {
-                "id": "kenari/muse-ember-1-1",
+                "id": "kenari/test-executor",
                 "context_limit": 120000,
                 "output_limit": 16000,
             },
@@ -82,7 +82,7 @@ def test_json_extension_still_supported(tmp_path: Path) -> None:
     path = tmp_path / "harness.config.json"
     path.write_text(json.dumps(_minimal_config()), encoding="utf-8")
     data = load_config(path)
-    assert data["models"]["executor"]["id"] == "kenari/muse-ember-1-1"
+    assert data["models"]["executor"]["id"] == "kenari/test-executor"
 
 
 def test_jsonc_loaded_for_project(tmp_path: Path) -> None:

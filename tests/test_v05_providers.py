@@ -20,7 +20,7 @@ from delta_harness.providers import (
 )
 from delta_harness.router import NineRouterClient, resolve_model_binding
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 
 
 def _config(two_providers: bool = False) -> dict[str, Any]:

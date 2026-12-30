@@ -26,7 +26,7 @@ from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.config import load_config
 from delta_harness.router import NineRouterClient, UsageMetrics, resolve_model_binding
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 
 
 def _provider_config() -> dict[str, Any]:

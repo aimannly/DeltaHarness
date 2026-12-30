@@ -8,6 +8,7 @@ labelled as estimates in rendered output.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from statistics import median
@@ -232,6 +233,7 @@ class PreSendEstimator:
 class CacheSample:
     cache_ratio: float
     prefix_hash: str
+    expires_at: float | None = None
 
 
 @dataclass
@@ -247,21 +249,47 @@ class CacheBreakAlarm:
         input_tokens: int | None,
         cached_tokens: int | None,
         prefix_hash: str,
+        cache_write_tokens: int | None = 0,
+        cache_status: str | None = None,
+        expires_at: float | None = None,
+        now: float | None = None,
     ) -> str | None:
-        """Record one response and return an alarm on a >30 point drop."""
+        """Record one response and return an alarm on a >30 point drop.
+
+        Drops caused by normal cache lifecycle events (caching disabled, TTL
+        expiry, or a fresh cache write with zero read) are not reported as
+        alarm floods; they only refresh the baseline sample.
+        """
         input_value = int(input_tokens or 0)
         if input_value <= 0:
+            return None
+        status_value = str(cache_status or "").strip().lower()
+        if status_value == "disabled":
+            self._previous = None
             return None
         ratio = max(
             0.0, min(1.0, float(int(cached_tokens or 0)) / float(input_value))
         )
         previous = self._previous
         current_hash = str(prefix_hash)
-        self._previous = CacheSample(ratio, current_hash)
+        current_time = time.time() if now is None else float(now)
+        self._previous = CacheSample(
+            ratio,
+            current_hash,
+            float(expires_at) if expires_at is not None else None,
+        )
         if previous is None:
             return None
         drop = (previous.cache_ratio - ratio) * 100.0
         if drop <= self.drop_points:
+            return None
+        # A drop after the previous cache entry's TTL elapsed is expected
+        # (the provider evicted it), not a prefix-invalidation break.
+        if previous.expires_at is not None and current_time > previous.expires_at:
+            return None
+        # A response that reports cache creation with no read is a fresh
+        # write (often after expiry or a model switch); not a broken cache.
+        if int(cache_write_tokens or 0) > 0 and int(cached_tokens or 0) <= 0:
             return None
         same = previous.prefix_hash == current_hash
         return (

@@ -107,6 +107,7 @@ class WarningEvent:
     text: ScrubbedText
     source: str = "guard"
     level: str = "warning"
+    transient: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,7 @@ class UsageEvent:
     cache_ttl_label: ScrubbedText | None = None
     cache_ttl_api: ScrubbedText | None = None
     cache_expires_at: float | None = None
+    cache_free: bool = False
 
 
 @dataclass(frozen=True)

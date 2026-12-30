@@ -35,7 +35,7 @@ from delta_harness.ledger import db
 from delta_harness.router import API_KEY_ENV, NineRouterClient, RouterError, UsageMetrics
 from delta_harness.tools import LOCKED_TOOL_NAMES, ToolError
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 EXACT_USAGE = UsageMetrics(
@@ -211,7 +211,7 @@ def test_status_shows_config_models_and_key_presence(
     assert "DeltaHarness v0.4.0" in output
     assert "Config:" in output
     assert "Workspace:" in output
-    assert "Model aktif (executor): kenari/muse-ember-1-1" in output
+    assert "Model aktif (executor): kenari/test-executor" in output
     assert "Gateway:" in output
     assert "Ledger DB:" in output
     assert "Global usage DB:" in output
@@ -910,7 +910,7 @@ def test_run_session_resumes_session_and_reports_prefix_mismatch_cleanly(
 def test_session_defaults_locked_tools_and_close(tmp_path: Path) -> None:
     fake = FakeClient([])
     session, _, _ = make_session(tmp_path, fake)
-    assert session.active_model_id == "kenari/muse-ember-1-1"
+    assert session.active_model_id == "kenari/test-executor"
     assert session.active_role == "executor"
     assert session.locked_tool_names == LOCKED_TOOL_NAMES
     assert [
@@ -1729,7 +1729,7 @@ def test_meter_lines_exact_usage_and_idr_estimate() -> None:
     meter = MeterState(
         config=config,
         guard=guard,
-        active_model_id="kenari/muse-ember-1-1",
+        active_model_id="kenari/test-executor",
         context_limit=120_000,
         output_limit=16_000,
     )
@@ -1793,7 +1793,7 @@ def test_router_client_usage_row_cost_null_while_meter_shows_idr(
             json={
                 "id": "chatcmpl-1",
                 "object": "chat.completion",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {
                         "index": 0,
@@ -1837,7 +1837,7 @@ def test_router_client_usage_row_cost_null_while_meter_shows_idr(
     assert session.process_message(f"hello {GHP}") == "router ok"
     session.close()
 
-    assert seen[0]["model"] == "kenari/muse-ember-1-1"
+    assert seen[0]["model"] == "kenari/test-executor"
     assert GHP not in json.dumps(seen[0], ensure_ascii=False)
     conn = db.connect(usage_db)
     try:
@@ -2296,7 +2296,7 @@ def test_cli_prints_one_retry_line_with_attempt_model_and_reason(
     assert len(retry_lines) == 1
     line = retry_lines[0]
     assert "percobaan ke-2" in line
-    assert "kenari/muse-ember-1-1" in line
+    assert "kenari/test-executor" in line
     assert "503" in line
     rows = usage_rows(usage_db)
     assert len(rows) == 1
@@ -2314,7 +2314,7 @@ def test_cli_prints_one_fallback_line_with_attempt_model_and_reason(
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         calls.append(body)
-        if body["model"] == "kenari/muse-ember-1-1":
+        if body["model"] == "kenari/test-executor":
             return httpx.Response(400, json={"error": "primary down"})
         return _router_json_response(body["model"], "ok from fallback")
 
@@ -2398,8 +2398,8 @@ def test_cli_retry_and_fallback_lines_omit_error_body(tmp_path: Path) -> None:
     )
     assert code == 0
     assert [body["model"] for body in calls] == [
-        "kenari/muse-ember-1-1",
-        "kenari/muse-ember-1-1",
+        "kenari/test-executor",
+        "kenari/test-executor",
         "kenari/deepseek-v4-1-flash-1214",
     ]
     rendered = stream.getvalue()
@@ -2563,7 +2563,7 @@ def test_cli_streaming_partial_then_fallback_marks_cancelled_and_prints_once(
     )
     assert code == 0
     assert models_seen == [
-        "kenari/muse-ember-1-1",
+        "kenari/test-executor",
         "kenari/deepseek-v4-1-flash-1214",
     ]
     rendered = stream.getvalue()
@@ -2598,7 +2598,7 @@ def test_meter_estimate_cost_handles_null_or_invalid_pricing(
     meter = MeterState(
         config=config,
         guard=guard,
-        active_model_id="kenari/muse-ember-1-1",
+        active_model_id="kenari/test-executor",
         context_limit=120_000,
         output_limit=16_000,
     )

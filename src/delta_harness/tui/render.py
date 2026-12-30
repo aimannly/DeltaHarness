@@ -76,6 +76,7 @@ __all__ = [
     "normalize_theme_name",
     "parse_tool_error",
     "render_assistant_markdown",
+    "render_command_panel",
     "render_composer_header",
     "render_confirmation_body",
     "render_confirmation_detail",
@@ -457,7 +458,8 @@ def _format_cache(state: CockpitState, *, now: float | None = None) -> str:
         return f"cache {UNKNOWN}"
     pct = f"{state.cache_ratio * 100:.1f}".rstrip("0").rstrip(".")
     suffix = f" {ttl_short}" if ttl_short else ""
-    return f"cache {pct}%{suffix}"
+    free_suffix = " gratis" if getattr(state, "cache_free", False) else ""
+    return f"cache {pct}%{suffix}{free_suffix}"
 
 
 def _format_usage_status(state: CockpitState) -> str:
@@ -782,6 +784,48 @@ def _status_usage(state: CockpitState) -> tuple[str, str]:
         else (YELLOW if status in {"estimated", "partial"} else MUTED)
     )
     return f"usage: {status}", style
+
+
+def render_command_panel(state: CockpitState) -> Text:
+    """Dedicated side-panel renderer for /context, /usage, /model, /mode.
+
+    The panel coexists with the main transcript and the inspector; it never
+    replaces the cockpit layers.  When no command panel is open an empty
+    renderable is returned so the widget collapses to zero rows.
+    """
+    if not state.command_panel_open or not state.command_panel_text:
+        return Text("")
+    kind = str(state.command_panel_kind or "report")
+    color = {
+        "context": BLUE,
+        "usage": TEAL,
+        "model": CYAN,
+        "mode": PURPLE,
+        "effort": CYAN,
+    }.get(kind, BLUE)
+    title = str(state.command_panel_title or kind)
+    out = Text()
+    out.append(f" {title} ", style=f"bold {BG} on {color}")
+    out.append(f"  [{kind}]", style=MUTED)
+    out.append("  esc tutup", style=MUTED)
+    out.append("\n")
+    body = str(state.command_panel_text or "")
+    for line in body.splitlines():
+        out.append(line, style=TEXT)
+        out.append("\n")
+    return out
+
+
+def render_notice_line(state: CockpitState) -> Text:
+    """Single transient notification line (errors never flood the transcript)."""
+    text = str(state.notice_text or "").strip()
+    if not text:
+        return Text("")
+    color = RED if state.notice_level == "error" else YELLOW
+    out = Text()
+    out.append("! ", style=f"bold {color}")
+    out.append(text, style=color)
+    return out
 
 
 def render_status_bar(

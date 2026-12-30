@@ -749,7 +749,7 @@ def test_credential_url_password_never_reaches_http_or_sqlite(tmp_path: Path) ->
             200,
             json={
                 "id": "url-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {
                         "message": {"role": "assistant", "content": "ok"},
@@ -830,7 +830,7 @@ def test_credential_url_password_never_reaches_http_or_sqlite(tmp_path: Path) ->
 def make_config_for_router() -> dict:
     from delta_harness.config import load_config
 
-    config_path = Path(__file__).resolve().parents[1] / "harness.config.json"
+    config_path = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
     return load_config(config_path)
 
 

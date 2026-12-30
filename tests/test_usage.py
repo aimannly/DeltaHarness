@@ -17,7 +17,7 @@ from delta_harness.config import load_config
 from delta_harness.ledger import db
 from delta_harness.cli import run_session
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 TODAY = date(2026, 12, 24)
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 CSV_COLUMNS = [
@@ -52,7 +52,7 @@ def add_event(
     source: str = "delta_harness",
     tier: str = "executor",
     provider: str = "kenari",
-    model: str = "kenari/muse-ember-1-1",
+    model: str = "kenari/test-executor",
     input_tokens: int | None = 1000,
     cached_tokens: int | None = 400,
     cache_write_tokens: int | None = 0,
@@ -180,7 +180,7 @@ def test_usage_csv_has_required_columns_costs_and_rate(tmp_path: Path) -> None:
     assert executor["date"] == TODAY.isoformat()
     assert executor["source"] == "delta_harness"
     assert executor["provider"] == "kenari"
-    assert executor["model"] == "kenari/muse-ember-1-1"
+    assert executor["model"] == "kenari/test-executor"
     assert executor["requests"] == "1"
     assert executor["input_tokens"] == "1000"
     assert executor["cached_tokens"] == "400"
@@ -418,13 +418,13 @@ def test_pricing_rejects_null_and_invalid_values(tmp_path: Path) -> None:
     config = load_config(CONFIG_PATH)
     config["models"]["executor"]["price_hit_per_1m"] = None
     assert (
-        usage_mod.pricing_from_config(config, "kenari/muse-ember-1-1")
+        usage_mod.pricing_from_config(config, "kenari/test-executor")
         is None
     )
     config["models"]["executor"]["price_hit_per_1m"] = 95
     config["models"]["executor"]["price_out_per_1m"] = "not-a-number"
     assert (
-        usage_mod.pricing_from_config(config, "kenari/muse-ember-1-1")
+        usage_mod.pricing_from_config(config, "kenari/test-executor")
         is None
     )
 
@@ -434,7 +434,7 @@ def test_pricing_rejects_null_and_invalid_values(tmp_path: Path) -> None:
         add_event(conn, "req-pricing", day=TODAY)
         db.insert_model_pricing(
             conn,
-            model_id="kenari/muse-ember-1-1",
+            model_id="kenari/test-executor",
             provider="kenari",
             price_miss_per_1m=1500,
             price_hit_per_1m=50,  # type: ignore[arg-type]

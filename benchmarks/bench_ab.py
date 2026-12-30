@@ -47,11 +47,6 @@ VERIFIED_RATIOS: dict[str, dict[str, float]] = {
         "p_miss": 3250.0,
         "p_write": 0.0,
     },
-    "kenari/muse-ember-1-1": {
-        "p_hit": 50.0,
-        "p_miss": 1500.0,
-        "p_write": 0.0,
-    },
 }
 DEFAULT_BUFFER_TOKENS = 2000
 SCENARIOS: tuple[str, ...] = ("A", "B", "C")

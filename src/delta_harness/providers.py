@@ -25,6 +25,7 @@ Preset endpoints/formats were checked against official documentation:
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -168,6 +169,9 @@ class ProviderSpec:
     cache_ttl_label: str = "5m"
     cache_ttl_api: str = "client_assumed"
     cache_ttl_value: str | None = None
+    cache_free: bool = False
+    price_cache_read_per_1m: float | None = None
+    price_cache_write_per_1m: float | None = None
     official_hosts: tuple[str, ...] = ()
     legacy_gateway: bool = False
 
@@ -313,10 +317,17 @@ def resolve_provider(
         key = ""
         models = config.get("models") if isinstance(config, Mapping) else None
         if isinstance(models, Mapping):
-            default_role = str(
-                models.get("default_single_lane_role", "executor") or "executor"
-            )
-            for role_name in (default_role, "executor", "planner"):
+            # Prefer the default single-lane role; then planner, then any
+            # role whose binding names a configured provider.
+            ordered_roles: list[str] = [default_role, "planner", "executor"]
+            for extra_role in (
+                "worker_free",
+                "subagent",
+                "fallback",
+            ):
+                if extra_role not in ordered_roles:
+                    ordered_roles.append(extra_role)
+            for role_name in ordered_roles:
                 binding = models.get(role_name)
                 if isinstance(binding, Mapping):
                     candidate = str(binding.get("provider") or "").strip()
@@ -429,6 +440,25 @@ def resolve_provider(
         cache_label = ttl_policy.label
         cache_api = ttl_policy.api
         cache_wire_value = ttl_policy.wire_value
+    raw_cache_free = entry.get("cache_free", False)
+    if not isinstance(raw_cache_free, bool):
+        raise ConfigError(f"providers.{key}.cache_free must be a boolean")
+    cache_prices: dict[str, float | None] = {}
+    for price_key in ("price_cache_read_per_1m", "price_cache_write_per_1m"):
+        price_value = entry.get(price_key)
+        if price_value is None or price_value == "":
+            cache_prices[price_key] = None
+            continue
+        if (
+            isinstance(price_value, bool)
+            or not isinstance(price_value, (int, float))
+            or not math.isfinite(float(price_value))
+            or float(price_value) < 0
+        ):
+            raise ConfigError(
+                f"providers.{key}.{price_key} must be a non-negative number or empty"
+            )
+        cache_prices[price_key] = float(price_value)
     return ProviderSpec(
         key=str(key),
         preset=preset_name,
@@ -444,6 +474,9 @@ def resolve_provider(
         cache_ttl_label=cache_label,
         cache_ttl_api=cache_api,
         cache_ttl_value=cache_wire_value,
+        cache_free=bool(raw_cache_free),
+        price_cache_read_per_1m=cache_prices["price_cache_read_per_1m"],
+        price_cache_write_per_1m=cache_prices["price_cache_write_per_1m"],
         official_hosts=preset.official_hosts if preset else (),
     )
 

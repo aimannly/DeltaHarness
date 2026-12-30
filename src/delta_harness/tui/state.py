@@ -258,6 +258,7 @@ class CockpitState:
     cache_ttl_label: str = ""
     cache_ttl_api: str = ""
     cache_expires_at: float | None = None
+    cache_free: bool = False
     last_failed: bool = False
     last_turn_ok: bool | None = None
     turn_counter: int = 0
@@ -288,6 +289,16 @@ class CockpitState:
     receipts: list[str] = field(default_factory=list)
     context_text: str = ""
     usage_text: str = ""
+    model_text: str = ""
+    mode_text: str = ""
+    command_panel_open: bool = False
+    command_panel_kind: str = ""
+    command_panel_title: str = ""
+    command_panel_text: str = ""
+    notice_text: str = ""
+    notice_level: str = ""
+    notice_seq: int = 0
+    notice_source: str = ""
     snapshot_received: bool = False
     pinned_tokens: int | None = None
     frozen_tokens: int | None = None
@@ -633,6 +644,19 @@ class CockpitState:
         if isinstance(event, ev.WarningEvent):
             text = _text(event.text, field_name="text")
             kind = "error" if event.level == "error" else "warning"
+            transient = bool(getattr(event, "transient", False))
+            if transient:
+                duplicate = (
+                    self.notice_text == text
+                    and self.notice_source == str(event.source)
+                    and self.notice_level == kind
+                )
+                self.notice_text = text
+                self.notice_level = kind
+                self.notice_source = str(event.source)
+                self.notice_seq += 1
+                if duplicate:
+                    return self
             if "dibatalkan oleh pengguna" in text.lower() and self.turn_counter:
                 self.turn_status[self.turn_counter] = False
                 self.last_turn_ok = False
@@ -660,6 +684,12 @@ class CockpitState:
             self.cached_tokens = event.cached_tokens
             self.output_tokens = event.output_tokens
             self.context_tokens = event.input_tokens
+            if event.input_tokens is not None:
+                # Keep the status bar and inspector Kapsul total in sync: the
+                # provider-reported input tokens are the authoritative request
+                # context total for this turn, and any stale snapshot from an
+                # earlier turn must not show a different number.
+                self.inspector_total_tokens = int(event.input_tokens)
             self.context_limit = int(event.context_limit)
             self.output_limit = int(event.output_limit)
             self.turns_used = int(event.turns_used)
@@ -668,6 +698,7 @@ class CockpitState:
             self.max_tokens_per_task = int(event.max_tokens_per_task)
             self.session_cost_idr = event.session_cost_idr
             self.cost_unknown = bool(event.cost_unknown)
+            self.cache_free = bool(getattr(event, "cache_free", False))
             self.currency = _text(event.currency, field_name="currency")
             if (
                 event.input_tokens is not None
@@ -850,14 +881,25 @@ class CockpitState:
         if isinstance(event, ev.ReportEvent):
             title = _text(event.title, field_name="title")
             text = _text(event.text, field_name="text")
-            kind = "context" if event.kind == "context" else (
-                "usage" if event.kind == "usage" else "report"
+            kind = (
+                event.kind
+                if event.kind in {"context", "usage", "model", "mode", "effort"}
+                else "report"
             )
             self._add_transcript(kind, text, title=title)
             if kind == "context":
                 self.context_text = text
             elif kind == "usage":
                 self.usage_text = text
+            elif kind == "model":
+                self.model_text = text
+            elif kind == "mode":
+                self.mode_text = text
+            if kind in {"context", "usage", "model", "mode", "effort"}:
+                self.command_panel_kind = kind
+                self.command_panel_title = title
+                self.command_panel_text = text
+                self.command_panel_open = True
             self._add_markers(text)
             return self
 
@@ -870,6 +912,7 @@ class CockpitState:
             self.context_limit = int(event.context_limit)
             self.fence_tokens = int(event.fence_tokens)
             self.inspector_total_tokens = int(event.total_tokens)
+            self.context_tokens = int(event.total_tokens)
             self.budget_lines = [
                 _text(line, field_name="budget_lines") for line in event.budget_lines
             ]

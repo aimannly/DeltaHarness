@@ -22,7 +22,7 @@ from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.config import load_config
 from delta_harness.ledger import db
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 

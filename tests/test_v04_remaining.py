@@ -19,7 +19,7 @@ from delta_harness.ledger import db
 from delta_harness.router import UsageMetrics
 from delta_harness.tools import LOCKED_TOOL_NAMES, ToolError
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 EXACT_USAGE = UsageMetrics(
     input_tokens=1000,
@@ -108,7 +108,7 @@ def test_dual_lane_model_binding_swap_and_model_swap_flush(tmp_path: Path) -> No
     try:
         info = session.lane_binding_info()
         assert info["planner"]["model_id"] == "kenari/deepseek-v4-1-flash-1214"
-        assert info["executor"]["model_id"] == "kenari/muse-ember-1-1"
+        assert info["executor"]["model_id"] == "kenari/test-executor"
         executor_hash = info["executor"]["pinned_prefix_hash"]
         executor_epoch = session.conn.execute(
             "SELECT COALESCE(MAX(epoch_number), 0) FROM epoch_snapshots "
@@ -119,7 +119,7 @@ def test_dual_lane_model_binding_swap_and_model_swap_flush(tmp_path: Path) -> No
         assert session.process_command("/planner custom/planner-x") is not None
         info = session.lane_binding_info()
         assert info["planner"]["model_id"] == "custom/planner-x"
-        assert info["executor"]["model_id"] == "kenari/muse-ember-1-1"
+        assert info["executor"]["model_id"] == "kenari/test-executor"
         assert info["executor"]["pinned_prefix_hash"] == executor_hash
         assert (
             session.conn.execute(
@@ -569,7 +569,7 @@ def test_resume_restores_lane_bindings_and_pending_plan_approval(tmp_path: Path)
     try:
         info = session2.lane_binding_info()
         assert info["planner"]["model_id"] == "custom/planner-resume"
-        assert info["executor"]["model_id"] == "kenari/muse-ember-1-1"
+        assert info["executor"]["model_id"] == "kenari/test-executor"
         assert session2._active_plan is not None
         assert session2._active_plan["plan_id"] == "PLAN-01"
         assert session2._active_plan["status"] == "draft"

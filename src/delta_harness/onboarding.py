@@ -50,6 +50,7 @@ __all__ = [
     "parse_model_command_args",
     "parse_model_selection",
     "persist_model_bindings",
+    "persist_reasoning_effort",
     "prompt_connect_base_url",
     "prompt_connect_plan",
     "prompt_custom_provider",
@@ -1026,6 +1027,33 @@ def persist_model_bindings(
     return target.resolve(), data
 
 
+def persist_reasoning_effort(
+    *,
+    config_path: Path | None,
+    config_data: Mapping[str, Any],
+    role: str,
+    effort: str,
+    source: str | None = None,
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """Persist ``models.<role>.reasoning_effort`` (skip legacy gateway)."""
+    if config_path is None:
+        return None, None
+    providers = config_data.get("providers")
+    has_providers = isinstance(providers, Mapping) and bool(providers)
+    if is_legacy_gateway_config(config_data) or not has_providers:
+        return None, None
+    target, text = _target_for_config(Path(config_path), source)
+    text = set_jsonc_path(
+        text,
+        ["models", role, "reasoning_effort"],
+        effort,
+        source=str(target),
+    )
+    data = parse_jsonc(text, source=str(target))
+    write_validated_config_text(target, text)
+    return target.resolve(), data
+
+
 def parse_model_selection(
     config: Mapping[str, Any],
     raw: str,
@@ -1064,12 +1092,14 @@ def parse_model_selection(
                 raise OnboardingError("model id tidak boleh kosong")
             providers = config.get("providers")
             if isinstance(providers, Mapping) and providers:
-                if provider_name not in providers:
-                    raise OnboardingError(f"provider {provider_name!r} tidak dikenal")
-                return provider_name, model_id
-            if provider_name not in ("9router", "gateway"):
-                raise OnboardingError(f"provider {provider_name!r} tidak dikenal")
-            return "9router", model_id
+                if provider_name in providers:
+                    return provider_name, model_id
+                # A free/custom model id may itself contain ':' (e.g.
+                # ``qwen/qwen3:free``).  Only a configured provider prefix is
+                # treated as ``provider:model``; otherwise keep the full id
+                # for the active provider.
+            elif provider_name in ("9router", "gateway"):
+                return "9router", model_id
     providers = config.get("providers")
     has_providers = isinstance(providers, Mapping) and bool(providers)
     if matched is not None:

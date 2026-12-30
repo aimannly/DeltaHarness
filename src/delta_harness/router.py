@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import os
 import time
 import uuid
@@ -27,10 +28,10 @@ from typing import Any
 
 import httpx
 
-from delta_harness import cache_ttl
+from delta_harness import cache_ttl, reasoning
 from delta_harness.auth import api_key_ref_kind, ensure_host_approval
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
-from delta_harness.config import load_config
+from delta_harness.config import ConfigError, load_config
 from delta_harness.ledger import db
 from delta_harness.providers import ProviderSpec, resolve_provider
 
@@ -56,8 +57,22 @@ DEFAULT_BASE_URL = "http://localhost:20128/v1"
 DEFAULT_BUFFER_TOKENS = 2000
 DEFAULT_GATEWAY_VERSION = "0.6.3"
 DEFAULT_REQUEST_TIMEOUT_SEC = 300.0
+DEFAULT_RETRIES = 2
+DEFAULT_RETRY_BACKOFF_SEC = 0.5
 DEFAULT_WORKER_LIMITS = (120_000, 16_000)
+_RETRY_BACKOFF_CAP_SEC = 30.0
 _RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+
+def _config_retry_value(
+    config: Mapping[str, Any], key: str
+) -> Any:
+    """Return a retry setting from router/runtime/gateway config if present."""
+    for section in ("router", "runtime", "gateway"):
+        mapping = config.get(section)
+        if isinstance(mapping, Mapping) and mapping.get(key) is not None:
+            return mapping.get(key)
+    return None
 
 
 def api_key_issue(value: str | None) -> str | None:
@@ -787,20 +802,23 @@ def normalize_usage(
         total_input = max(0, int(anthropic_input)) + cached_total + cache_write_total
         raw_input = total_input
         output = anthropic_output
-        cached: int | None = cache_read_value if cache_read_value is not None else 0
-        cache_write: int | None = (
-            cache_create_value if cache_create_value is not None else 0
-        )
         buffer = max(0, int(buffer_tokens))
         buffer_applied = min(buffer, max(0, raw_input))
         clamped = 0 < raw_input < buffer
         input_tokens = max(0, raw_input - buffer_applied)
+        # Keep cache buckets within the corrected total input so the cache
+        # ratio (cached_tokens / input_tokens) can never exceed the provider
+        # reported total even when a gateway buffer is configured.
+        cached: int | None = min(cached_total, input_tokens)
+        cache_write: int | None = min(
+            cache_write_total, max(0, input_tokens - cached)
+        )
         reasoning = _first_int(
             _nested_int(raw_usage, "completion_tokens_details", "reasoning_tokens"),
             _nested_int(raw_usage, "output_tokens_details", "reasoning_tokens"),
             raw_usage.get("reasoning_tokens"),
         )
-        t_miss = max(0, input_tokens - (cached or 0) - (cache_write or 0))
+        t_miss = max(0, input_tokens - cached - cache_write)
         return UsageMetrics(
             raw_input_tokens=raw_input,
             gateway_buffer_applied=buffer_applied,
@@ -929,8 +947,8 @@ class NineRouterClient:
         session_id: str = "session-1",
         project_hash: str = "project",
         execution_mode: str = "coding",
-        max_retries: int = 2,
-        retry_backoff_sec: float = 0.0,
+        max_retries: int | None = None,
+        retry_backoff_sec: float | None = None,
         on_attempt_event: Callable[[RouterAttemptEvent], Any] | None = None,
         workspace: str | Path | None = None,
         interactive: bool = False,
@@ -947,6 +965,8 @@ class NineRouterClient:
         )
         self._gateway_version_override = gateway_version
         self._buffer_tokens_override = buffer_tokens
+        self._max_retries_override = max_retries
+        self._retry_backoff_override = retry_backoff_sec
         self._apply_config(config)
         self.usage_db_path = Path(usage_db_path) if usage_db_path is not None else None
         self.vault = vault or LocalTokenVault()
@@ -955,8 +975,6 @@ class NineRouterClient:
         self.session_id = session_id
         self.project_hash = project_hash
         self.execution_mode = execution_mode
-        self.max_retries = max(0, int(max_retries))
-        self.retry_backoff_sec = max(0.0, float(retry_backoff_sec))
         self.on_attempt_event = on_attempt_event
         workspace_value = workspace
         runtime = self.config.get("runtime", {}) or {}
@@ -1044,6 +1062,40 @@ class NineRouterClient:
                 runtime.get("gateway_prompt_buffer_tokens", DEFAULT_BUFFER_TOKENS)
             )
         self.buffer_tokens = resolved_buffer
+        raw_retries = (
+            self._max_retries_override
+            if self._max_retries_override is not None
+            else _config_retry_value(self.config, "max_retries")
+        )
+        if raw_retries is None:
+            raw_retries = DEFAULT_RETRIES
+        try:
+            if isinstance(raw_retries, bool) or int(raw_retries) < 0:
+                raise ValueError
+            resolved_retries = int(raw_retries)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                "max_retries must be a non-negative integer"
+            ) from exc
+        raw_backoff = (
+            self._retry_backoff_override
+            if self._retry_backoff_override is not None
+            else _config_retry_value(self.config, "retry_backoff_sec")
+        )
+        if raw_backoff is None:
+            raw_backoff = DEFAULT_RETRY_BACKOFF_SEC
+        try:
+            if isinstance(raw_backoff, bool):
+                raise ValueError
+            resolved_backoff = float(raw_backoff)
+            if resolved_backoff < 0 or not math.isfinite(resolved_backoff):
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                "retry_backoff_sec must be a non-negative finite number"
+            ) from exc
+        self.max_retries = resolved_retries
+        self.retry_backoff_sec = resolved_backoff
 
     def reload_config(self, config: Mapping[str, Any] | str | Path | None) -> None:
         """Reload config/bindings while preserving transports and callbacks."""
@@ -1084,6 +1136,48 @@ class NineRouterClient:
                 official_hosts=binding.official_hosts,
                 legacy_gateway=not _has_providers(self.config),
             )
+
+    def reasoning_capabilities_for_binding(
+        self, binding: ModelBinding
+    ) -> reasoning.ReasoningCapabilities:
+        spec = self._spec_for_binding(binding)
+        return reasoning.resolve_reasoning_capabilities(
+            provider_preset=spec.preset,
+            model_id=binding.model_id,
+            protocol=spec.protocol,
+            legacy_gateway=spec.legacy_gateway,
+        )
+
+    def reasoning_plan_for_binding(
+        self,
+        binding: ModelBinding,
+        reasoning_effort: str | None = None,
+    ) -> reasoning.ReasoningPlan:
+        requested = (
+            binding.reasoning_effort
+            if reasoning_effort is None
+            else reasoning_effort
+        )
+        caps = self.reasoning_capabilities_for_binding(binding)
+        return reasoning.plan_reasoning(
+            requested, caps, model_id=binding.model_id
+        )
+
+    def _apply_reasoning_fields(
+        self,
+        body: dict[str, Any],
+        binding: ModelBinding,
+        reasoning_effort: str | None,
+    ) -> None:
+        plan = self.reasoning_plan_for_binding(binding, reasoning_effort)
+        for key, value in plan.fields.items():
+            existing = body.get(key)
+            if isinstance(existing, Mapping) and isinstance(value, Mapping):
+                merged = dict(existing)
+                merged.update(value)
+                body[key] = merged
+            else:
+                body[key] = value
 
     def _buffer_for_binding(self, binding: ModelBinding) -> int:
         if self._buffer_tokens_override is not None:
@@ -1494,9 +1588,17 @@ class NineRouterClient:
             if anthropic_ttl:
                 cache_control["ttl"] = str(anthropic_ttl)
             body["cache_control"] = cache_control
+        self._apply_reasoning_fields(body, binding, reasoning_effort)
         if extra_body:
             for key, value in extra_body.items():
-                body[key] = _scrub_value(value, self.vault)
+                scrubbed = _scrub_value(value, self.vault)
+                existing = body.get(key)
+                if isinstance(existing, Mapping) and isinstance(scrubbed, Mapping):
+                    merged = dict(existing)
+                    merged.update(scrubbed)
+                    body[key] = merged
+                else:
+                    body[key] = scrubbed
         return body
 
     def _build_body(
@@ -1549,16 +1651,17 @@ class NineRouterClient:
                 body["prompt_cache_options"] = {
                     "ttl": str(binding.cache_ttl_value)
                 }
-        effective_reasoning = (
-            binding.reasoning_effort
-            if reasoning_effort is None
-            else reasoning_effort
-        )
-        if effective_reasoning:
-            body["reasoning_effort"] = effective_reasoning
+        self._apply_reasoning_fields(body, binding, reasoning_effort)
         if extra_body:
             for key, value in extra_body.items():
-                body[key] = _scrub_value(value, self.vault)
+                scrubbed = _scrub_value(value, self.vault)
+                existing = body.get(key)
+                if isinstance(existing, Mapping) and isinstance(scrubbed, Mapping):
+                    merged = dict(existing)
+                    merged.update(scrubbed)
+                    body[key] = merged
+                else:
+                    body[key] = scrubbed
         return body
 
     async def _post_non_stream(
@@ -2313,7 +2416,10 @@ class NineRouterClient:
                         )
                         if next_action == "retry":
                             delay = (
-                                self.retry_backoff_sec * (retry + 1)
+                                min(
+                                    _RETRY_BACKOFF_CAP_SEC,
+                                    self.retry_backoff_sec * (2 ** retry),
+                                )
                                 if self.retry_backoff_sec
                                 else 0.0
                             )

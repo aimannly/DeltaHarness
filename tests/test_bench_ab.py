@@ -80,27 +80,25 @@ def test_effective_cost_rejects_non_positive_p_miss(p_miss: float) -> None:
 
 def test_verified_ratio_matches_prd_cache_pricing() -> None:
     deepseek = bench.verified_ratio("kenari/deepseek-v4-1-flash-1214")
-    muse = bench.verified_ratio("kenari/muse-ember-1-1")
     assert deepseek == pytest.approx(95.0 / 3250.0)
     assert deepseek == pytest.approx(0.029231, abs=1e-6)
-    assert muse == pytest.approx(50.0 / 1500.0)
-    assert muse == pytest.approx(0.033333, abs=1e-6)
     with pytest.raises(KeyError, match="no verified cache ratio"):
         bench.verified_ratio("unknown/model")
 
 
 def test_pricing_from_config_executor_and_planner() -> None:
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    executor = bench.pricing_from_config(config, "kenari/muse-ember-1-1")
-    assert executor.p_miss == 1500.0
-    assert executor.p_hit == 50.0
+    executor = bench.pricing_from_config(config, "kenari/deepseek-v4-1-flash-1214")
+    assert executor.p_miss == 3250.0
+    assert executor.p_hit == 95.0
     assert executor.p_write == 0.0
-    assert executor.p_out == 5500.0
+    assert executor.p_out == 6000.0
     assert executor.currency == "IDR"
 
     planner = bench.pricing_from_config(config, "kenari/deepseek-v4-1-flash-1214")
     assert planner.p_miss == 3250.0
     assert planner.p_hit == 95.0
+    assert planner.p_out == 6000.0
     assert planner.p_write == 0.0
     assert planner.p_out == 6000.0
 
@@ -123,19 +121,19 @@ def test_run_benchmark_mock_three_scenarios_and_metadata() -> None:
     assert report["harness_version"] == "0.4.0"
     assert report["gateway_version"] == "0.6.3"
     assert report["gateway_buffer_tokens"] == 2000
-    assert report["model_id"] == "kenari/muse-ember-1-1"
+    assert report["model_id"] == "kenari/deepseek-v4-1-flash-1214"
     assert report["model_role"] == "executor"
     assert report["currency"] == "IDR"
     assert report["pricing_per_1m"] == {
-        "miss": 1500.0,
-        "hit": 50.0,
+        "miss": 3250.0,
+        "hit": 95.0,
         "write": 0.0,
-        "out": 5500.0,
+        "out": 6000.0,
     }
     verified = report["verified_ratio"]
-    assert verified["model_id"] == "kenari/muse-ember-1-1"
-    assert verified["p_hit"] == 50.0
-    assert verified["p_miss"] == 1500.0
+    assert verified["model_id"] == "kenari/deepseek-v4-1-flash-1214"
+    assert verified["p_hit"] == 95.0
+    assert verified["p_miss"] == 3250.0
     assert verified["ratio"] == pytest.approx(50.0 / 1500.0)
     assert report["reference_ratios"] == [0.1, 0.25]
 
@@ -148,7 +146,7 @@ def test_run_benchmark_mock_three_scenarios_and_metadata() -> None:
         assert row["harness_version"] == "0.4.0"
         assert row["gateway_version"] == "0.6.3"
         assert row["gateway_buffer_tokens"] == 2000
-        assert row["model_id"] == "kenari/muse-ember-1-1"
+        assert row["model_id"] == "kenari/deepseek-v4-1-flash-1214"
         assert row["model_role"] == "executor"
         assert row["provider"] == "kenari"
         assert row["usage_status"] == "exact"
@@ -179,7 +177,7 @@ def test_run_benchmark_mock_three_scenarios_and_metadata() -> None:
 
         # cost_estimate_idr uses miss/hit/output prices from config.
         expected_cost = (
-            t_miss * 1500.0 + t_hit * 50.0 + row["output_tokens"] * 5500.0
+            t_miss * 3250.0 + t_hit * 95.0 + row["output_tokens"] * 6000.0
         ) / 1_000_000.0
         assert row["cost_estimate_idr"] == pytest.approx(expected_cost, rel=1e-6)
 
@@ -363,8 +361,8 @@ def test_main_mock_cli_exports_files_and_prints_table(
     )
     assert code == 0
     output = capsys.readouterr().out
-    assert "run_id=cli-run mode=mock model=kenari/muse-ember-1-1" in output
-    assert "verified ratio: 50.0/1500.0 = 0.0333 (reference ratios: 0.1, 0.25)" in output
+    assert "run_id=cli-run mode=mock model=kenari/deepseek-v4-1-flash-1214" in output
+    assert "verified ratio: 95.0/3250.0 = 0.0292 (reference ratios: 0.1, 0.25)" in output
     assert "scenario variant input cached output" in output
     for scenario in ("A", "B", "C"):
         assert f"\n{scenario} {scenario} " in output

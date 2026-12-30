@@ -178,12 +178,14 @@ mempertahankan komentar JSONC.
       "id": "gpt-5.2", // contoh id; sesuaikan model yang tersedia
       "context_limit": 200000,
       "output_limit": 16000,
+      "reasoning_effort": "high", // none|low|medium|high|xhigh|max
     },
     "executor": {
       "provider": "anthropic",
       "id": "claude-sonnet-4-5", // contoh id
       "context_limit": 200000,
       "output_limit": 16000,
+      "reasoning_effort": "low", // disesuaikan ke kemampuan model/provider
       "fallback": { "provider": "openai", "id": "gpt-5.2" }, // lintas provider
     },
     "worker_free": [],
@@ -213,6 +215,15 @@ Perilaku penting:
   `provider` yang harus ada di `providers`; `fallback` boleh string atau objek
   `{provider, id}` lintas provider (fallback tidak dipakai untuk role
   `fallback`/`worker_free` bila provider tidak dapat di-resolve).
+- **Reasoning effort**: `reasoning_effort` menerima level kanonik `none`,
+  `low`, `medium`, `high`, `xhigh`, `max` (alias legacy `minimal` → `low`,
+  `auto` → default provider). `reasoning.py` menyesuaikan level per model dan
+  provider: OpenAI memakai `reasoning_effort` (mis. `max` → `xhigh` di
+  GPT-5.2+), Anthropic memakai `output_config.effort` + `thinking` adaptive/
+  disabled sesuai model, Gemini/DeepSeek/Groq/Mistral/Ollama/OpenRouter
+  memetakan level yang didukung masing-masing; provider custom/9Router/legacy
+  meneruskan semua level. Field yang tidak didukung tidak dikirim dan catatan
+  adaptasi ditampilkan oleh `/effort`.
 - **Buffer usage per provider**: 9Router memakai `gateway_prompt_buffer_tokens`
   2000 secara default (bisa dioverride per provider); provider non-9Router
   default 0. Normalisasi usage Anthropic menjumlahkan total input =
@@ -254,6 +265,22 @@ Perilaku penting:
   pernah ditulis ke file persetujuan. Request ber-API key ke `http://` non-lokal
   (selain localhost/127.0.0.1) ditolak sebelum HTTP, termasuk saat
   `allow_insecure_host_keys` aktif.
+- **Retry & backoff router**: `router.max_retries`/`runtime.max_retries`
+  (default `2`) dan `retry_backoff_sec` (default `0.5` detik) dibaca dari
+  config (`router` > `runtime` > `gateway`); jeda retry eksponensial
+  `backoff * 2**retry` dengan batas 30 detik. Nilai non-negatif divalidasi;
+  argumen constructor eksplisit tetap menang dan `reload_config` me-refresh
+  nilainya.
+- **Guard limits**: `guard.max_turns_per_task`, `max_tokens_per_task`,
+  `max_same_error`, dan `max_tokens_per_day` dapat diatur user dan divalidasi
+  sebagai integer positif di config maupun `BudgetGuard.reload_config`.
+- **Cache gratis**: provider atau binding model dapat menandai
+  `cache_free: true` (atau `price_cache_read_per_1m`/`price_cache_write_per_1m`
+  = 0); biaya cache read/write menjadi nol di meter, laporan usage, dan status
+  bar TUI menampilkan penanda `(gratis)`/`gratis`.
+- **Model free**: id model yang mengandung `:free` (mis. `qwen/qwen3:free`)
+  diterima sebagai id utuh oleh `/connect`/`/model` dan config provider
+  berbayar-nol (`price_*_per_1m: 0`, `cache_free: true`) valid.
 - **Error terminal**: key kosong/tidak ditemukan atau HTTP 401 tidak di-retry dan
   tidak fallback; pesan menyebut provider dan remediasi
   (`/connect <provider>` atau `delta-harness connect <provider>`). Error jalur
@@ -276,7 +303,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**905 passed, 4 skipped** (~6 menit; 4 skip = symlink tidak diizinkan Windows).
+**1026 passed, 4 skipped** (~7 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -342,20 +369,24 @@ uv run delta-harness --help
     model lane aktif/lintas-role; perubahan disimpan ke config aktif (JSONC
     komentar dipertahankan) dan lane yang berubah di-flush `model_swap`.
     `/planner <model>` dan `/executor <model>` juga menyimpan perubahan role.
-    `/connect [provider] [auth-name]` menjalankan alur provider → base_url
+  - `/effort [none|low|medium|high|xhigh|max]` menampilkan requested/effective/
+    wire level yang didukung untuk lane aktif, atau mengganti
+    `models.<lane>.reasoning_effort` (JSONC dipertahankan; legacy gateway hanya
+    berlaku untuk sesi) lalu memuat ulang client/binding live.
+  - `/connect [provider] [auth-name]` menjalankan alur provider → base_url
     (terisi, bisa diedit) → key tersamar → pilih model (daftar fetch/manual) →
     terapkan ke Planner+Executor; config global `~/.delta_harness/config.jsonc`
     dibuat bila proyek belum punya config, dan config legacy `gateway`
     ditawarkan migrasi dengan backup `.bak`.
     `/connect` ditolak di mode non-interaktif. CLI `model <seleksi>` juga
     menyimpan dengan flag role/all; `model` tanpa seleksi tetap menampilkan daftar.
-  - **Live reload**: setelah `/connect` atau `/model` di sesi REPL/TUI yang
-    sedang berjalan, config, binding Planner/Executor, client router (tanpa
-    mengganti transport/callback), API key (langsung didaftarkan ke vault),
-    guard/meter, dan state host yang disetujui dimuat ulang tanpa restart;
-    request HTTP berikutnya langsung memakai `base_url` dan key baru. Config
-    global `~/.delta_harness/config.jsonc` menjadi `config_path` aktif bila
-    proyek belum punya config.
+  - **Live reload**: setelah `/connect`, `/model`, atau `/effort` di sesi
+    REPL/TUI yang sedang berjalan, config, binding Planner/Executor, client
+    router (tanpa mengganti transport/callback), API key (langsung didaftarkan
+    ke vault), guard/meter, dan state host yang disetujui dimuat ulang tanpa
+    restart; request HTTP berikutnya langsung memakai `base_url`, key, dan
+    reasoning effort baru. Config global `~/.delta_harness/config.jsonc`
+    menjadi `config_path` aktif bila proyek belum punya config.
 - **Alur `/connect` yang sama di CLI, REPL, dan TUI** (`connect`/`/connect`):
   1. **Provider** — `/connect` tanpa argumen menampilkan daftar provider
      (yang sudah ada di config + semua preset + `custom`) dan **tidak pernah
@@ -619,6 +650,13 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   serta error `path_denied`/`confirmation_denied` yang jelas; rencana
   (`PLAN-XX`) dirender tepat sekali dari `PlanEvent` (tanpa duplikasi), dan
   label aksi `Approve/Revisi/Batal` hanya ada pada tombol `PlanCard`.
+- **Panel command & notifikasi transient**: `/context`, `/usage`, `/model`,
+  `/mode`, dan `/effort` menampilkan hasil di panel khusus (`#command-panel`)
+  yang koeksis dengan inspector/status bar dan dapat ditutup dengan `Esc`,
+  bukan kartu report yang membanjiri transcript. Error command atau format
+  salah tampil di baris notifikasi transient (`#notice-line`) tanpa
+  menumpuk kartu peringatan berulang; report tetap tersimpan di state untuk
+  inspector dan pencarian.
 - **Delta Inspector read-only & scrollable (Tahap A + 4)**:
   - Tab utama `Kapsul`/`Ledger`/`Receipts`/`Usage` (`Ctrl+1..4`, klik tab):
     kapsul 3-layer (baris Pinned dipecah agar tidak terlipat di panel sempit),
@@ -640,10 +678,10 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
   dengan Inspector overlay; perpindahan tier mereset overlay.
 - **Composer multiline** (`CockpitComposer`): `Enter` mengirim,
   `Shift+Enter`/`Ctrl+J`/`Ctrl+Enter` menambah baris baru. Palet `/` dan `Ctrl+P`
-  berisi 17 perintah nyata (`/context`, `/usage`, `/plan`, `/build`, `/planner`,
+  berisi 18 perintah nyata (`/context`, `/usage`, `/plan`, `/build`, `/planner`,
   `/executor`, `/swap`, `/revise`, `/cancel`, `/handoff`, `/new`, `/explore`,
-  `/learnings`, `/model`, `/mode`, `/connect`, `/exit`); `Up`/`Down` memilih, `Tab`/`Enter`
-  melengkapi, `Esc` menutup palet.
+  `/learnings`, `/model`, `/mode`, `/effort`, `/connect`, `/exit`);
+  `Up`/`Down` memilih, `Tab`/`Enter` melengkapi, `Esc` menutup palet.
 - **Status bar**: bar konteks, cache hit, estimasi biaya Rp, turn, status usage,
   plus spinner ASCII dan lama waktu saat sibuk. `Esc` membatalkan turn aktif
   tanpa menutup sesi/klien (`Turn dibatalkan oleh pengguna (Esc).`) dan prompt

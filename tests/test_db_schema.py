@@ -174,7 +174,7 @@ def test_global_usage_migration_adds_rehydration_count_to_legacy_db(
             "(request_id, project_hash, session_id, execution_mode, agent_tier, "
             "source, provider, model_id, recorded_date) "
             "VALUES ('legacy-1', 'proj', 'S-old', 'coding', 'executor', "
-            "'delta_harness', 'kenari', 'kenari/muse-ember-1-1', '2026-01-01')"
+            "'delta_harness', 'kenari', 'kenari/test-executor', '2026-01-01')"
         )
         conn.commit()
         before = [row[1] for row in conn.execute("PRAGMA table_info(llm_usage_events)")]
@@ -219,7 +219,7 @@ def test_global_usage_migration_adds_attempt_columns_to_legacy_db(
             "(request_id, project_hash, session_id, execution_mode, agent_tier, "
             "source, provider, model_id, recorded_date) "
             "VALUES ('legacy-2', 'proj', 'S-old', 'coding', 'executor', "
-            "'delta_harness', 'kenari', 'kenari/muse-ember-1-1', '2026-01-01')"
+            "'delta_harness', 'kenari', 'kenari/test-executor', '2026-01-01')"
         )
         conn.commit()
         before = [row[1] for row in conn.execute("PRAGMA table_info(llm_usage_events)")]

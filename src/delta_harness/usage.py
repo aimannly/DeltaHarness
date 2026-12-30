@@ -61,6 +61,26 @@ class ModelPricing:
     price_hit_per_1m: float
     price_write_per_1m: float
     price_out_per_1m: float
+    cache_free: bool = False
+
+
+def _cache_free_override(
+    config: Mapping[str, Any] | None,
+    provider: str | None,
+    *,
+    binding_cfg: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when cache read/write is free for the provider or binding."""
+    if isinstance(binding_cfg, Mapping) and binding_cfg.get("cache_free") is True:
+        return True
+    provider_name = str(provider or "").strip()
+    if isinstance(config, Mapping) and provider_name:
+        providers = config.get("providers")
+        if isinstance(providers, Mapping):
+            entry = providers.get(provider_name)
+            if isinstance(entry, Mapping) and entry.get("cache_free") is True:
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -184,7 +204,9 @@ def _as_float(value: Any) -> float | None:
 
 
 def pricing_from_config(
-    config: Mapping[str, Any] | None, model_id: str
+    config: Mapping[str, Any] | None,
+    model_id: str,
+    provider: str | None = None,
 ) -> ModelPricing | None:
     """Resolve a model's configured prices by its id (planner or executor)."""
     if not config:
@@ -195,6 +217,8 @@ def pricing_from_config(
         if not isinstance(role_cfg, Mapping):
             continue
         if role_cfg.get("id") != model_id:
+            continue
+        if provider and role_cfg.get("provider") and role_cfg.get("provider") != provider:
             continue
         if role_cfg.get("price_miss_per_1m") is None:
             continue
@@ -209,12 +233,57 @@ def pricing_from_config(
             or price_out is None
         ):
             continue
+        cache_free = _cache_free_override(
+            config, provider, binding_cfg=role_cfg
+        ) or (
+            role_cfg.get("price_cache_read_per_1m") == 0
+            and role_cfg.get("price_cache_write_per_1m") == 0
+            and "price_cache_read_per_1m" in role_cfg
+            and "price_cache_write_per_1m" in role_cfg
+        )
+        provider_entry: Mapping[str, Any] = {}
+        providers_cfg = config.get("providers")
+        effective_provider = str(
+            provider or role_cfg.get("provider") or ""
+        ).strip()
+        if (
+            isinstance(providers_cfg, Mapping)
+            and effective_provider
+            and isinstance(providers_cfg.get(effective_provider), Mapping)
+        ):
+            provider_entry = providers_cfg.get(effective_provider)  # type: ignore[assignment]
+        if (
+            provider_entry.get("price_cache_read_per_1m") == 0
+            and provider_entry.get("price_cache_write_per_1m") == 0
+            and "price_cache_read_per_1m" in provider_entry
+            and "price_cache_write_per_1m" in provider_entry
+        ):
+            cache_free = True
+        if cache_free:
+            price_hit = 0.0
+            price_write = 0.0
+        else:
+            for key, target in (
+                ("price_cache_read_per_1m", "hit"),
+                ("price_cache_write_per_1m", "write"),
+            ):
+                override = _as_float(
+                    role_cfg.get(key)
+                    if role_cfg.get(key) is not None
+                    else provider_entry.get(key)
+                )
+                if override is not None:
+                    if target == "hit":
+                        price_hit = override
+                    else:
+                        price_write = override
         return ModelPricing(
             currency=str(role_cfg.get("currency", "IDR") or "IDR"),
             price_miss_per_1m=price_miss,
             price_hit_per_1m=price_hit,
             price_write_per_1m=price_write,
             price_out_per_1m=price_out,
+            cache_free=bool(cache_free),
         )
     return None
 
@@ -224,6 +293,8 @@ def _pricing_from_history(
     model_id: str,
     provider: str,
     on_date: str,
+    *,
+    cache_free: bool = False,
 ) -> ModelPricing | None:
     row = conn.execute(
         "SELECT currency, price_miss_per_1m, price_hit_per_1m, "
@@ -246,12 +317,16 @@ def _pricing_from_history(
         or price_out is None
     ):
         return None
+    if cache_free:
+        price_hit = 0.0
+        price_write = 0.0
     return ModelPricing(
         currency=str(row["currency"] or "IDR"),
         price_miss_per_1m=price_miss,
         price_hit_per_1m=price_hit,
         price_write_per_1m=price_write,
         price_out_per_1m=price_out,
+        cache_free=cache_free,
     )
 
 
@@ -343,9 +418,12 @@ def build_usage_report(
         model_id = str(event.get("model_id") or "unknown")
         pricing_key = (model_id, provider, event_date)
         if pricing_key not in pricing_cache:
+            cache_free = _cache_free_override(config, provider)
             pricing_cache[pricing_key] = (
-                pricing_from_config(config, model_id)
-                or _pricing_from_history(conn, model_id, provider, event_date)
+                pricing_from_config(config, model_id, provider)
+                or _pricing_from_history(
+                    conn, model_id, provider, event_date, cache_free=cache_free
+                )
             )
         pricing = pricing_cache[pricing_key]
         cost_usd, cost_idr = _event_cost(event, pricing, rate)

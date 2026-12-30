@@ -18,7 +18,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = ROOT / "benchmarks"
-CONFIG_PATH = ROOT / "harness.config.json"
+# Fixture config: the repo-root harness.config.json belongs to the user and is
+# not a fixed test fixture (models/pricing may change), so tests use a frozen
+# copy with deterministic model ids and pricing.
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness_bench_ab.config.json"
 BENCH_PATH = BENCH_DIR / "bench_compare.py"
 
 if str(BENCH_DIR) not in sys.path:
@@ -50,7 +53,7 @@ HARNESSES = harnesses_mod.HARNESSES
 OPENCODE_VERSION = harnesses_mod.OPENCODE_VERSION
 DCP_PLUGIN_VERSION = harnesses_mod.DCP_PLUGIN_VERSION
 DCP_PLUGIN_SPEC = harnesses_mod.DCP_PLUGIN_SPEC
-EXEC_MODEL = "kenari/muse-ember-1-1"
+EXEC_MODEL = "kenari/deepseek-v4-1-flash-1214"
 
 
 def _config() -> dict[str, Any]:
@@ -673,6 +676,7 @@ def test_live_grading_restores_tampered_fixture_before_custom_test_runner(
         return _fake_test_outcome(scenario)
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=False,
         runs=1,
         scenarios=["A"],
@@ -720,6 +724,7 @@ def test_mock_report_records_fixture_tampering_fields_and_metadata(
         )
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=True,
         runs=1,
         scenarios=["A"],
@@ -896,6 +901,9 @@ def test_parse_opencode_usage_parity_with_delta_normalization(
         config, EXEC_MODEL, 3000, 500, 100
     )
     for key, value in per_request.items():
+        if value is None:
+            assert opencode[key] is None
+            continue
         assert opencode[key] == pytest.approx(value * requests, rel=1e-9, abs=1e-9)
 
 
@@ -1367,6 +1375,7 @@ def test_timed_out_runs_fail_task_for_all_harnesses_and_report_counts(
         )
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=False,
         runs=1,
         scenarios=["A"],
@@ -1466,6 +1475,7 @@ def test_mock_mode_runs_full_90_matrix_offline_and_is_never_gate(
         raise AssertionError("mock mode must not provision or invoke live harnesses")
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=True,
         run_id="mock-full",
         test_runner=fake_test_runner,
@@ -1554,6 +1564,7 @@ def test_mock_mode_redacts_secret_from_failure_output(
         )
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=True,
         runs=1,
         scenarios=["A"],
@@ -1648,6 +1659,7 @@ def test_live_run_orchestrates_isolated_workspaces_and_usage(
         )
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=False,
         runs=1,
         scenarios=["C"],
@@ -1746,6 +1758,7 @@ def test_live_run_interleaves_harnesses_per_run_and_isolates_homes(
         )
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=False,
         runs=2,
         scenarios=["A"],
@@ -1827,6 +1840,7 @@ def test_live_dcp_run_without_load_evidence_fails_and_invalidates_gate(
         )
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=False,
         runs=1,
         scenarios=["C"],
@@ -1858,6 +1872,7 @@ def test_live_run_requires_api_key_and_reports_missing_precondition(
     monkeypatch.delenv(API_KEY_ENV, raising=False)
     with pytest.raises(RuntimeError, match=API_KEY_ENV):
         bench.run_benchmark(
+            config_path=CONFIG_PATH,
             mock=False,
             runs=1,
             scenarios=["A"],
@@ -1897,6 +1912,7 @@ def test_live_run_scrubs_secret_from_error_messages(
         )
 
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=False,
         runs=1,
         scenarios=["A"],
@@ -1966,6 +1982,7 @@ def test_keep_workspaces_saves_tampered_fixture_copies_before_restore(
 
     output_dir = tmp_path / "out"
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=False,
         runs=1,
         scenarios=["A"],
@@ -2086,6 +2103,7 @@ def test_keep_workspaces_saves_workspace_scrubbed_output_and_delta_ledger(
 
     output_dir = tmp_path / "out"
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=False,
         runs=1,
         scenarios=["A"],
@@ -2160,6 +2178,7 @@ def test_default_run_without_keep_workspaces_creates_no_artifacts(
     monkeypatch.delenv(API_KEY_ENV, raising=False)
     output_dir = tmp_path / "out"
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=True,
         runs=1,
         scenarios=["A"],
@@ -2485,6 +2504,7 @@ def test_export_report_writes_json_and_csv_and_formats_table(
     tmp_path: Path,
 ) -> None:
     report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
         mock=True,
         runs=1,
         scenarios=["A"],

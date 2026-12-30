@@ -30,7 +30,7 @@ from delta_harness.router import (
     resolve_model_binding,
 )
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
 
@@ -94,7 +94,7 @@ def make_client(
 def test_role_mapping_and_default_executor() -> None:
     config = make_config()
     default = resolve_model_binding(config, "executor")
-    assert default.model_id == "kenari/muse-ember-1-1"
+    assert default.model_id == "kenari/test-executor"
     assert default.provider == "kenari"
     assert default.context_limit == 120000
     assert default.output_limit == 16000
@@ -113,7 +113,7 @@ def test_role_mapping_and_default_executor() -> None:
     assert fallback.agent_tier == "fallback"
 
     client = NineRouterClient(config, usage_db_path=None)
-    assert client.default_binding().model_id == "kenari/muse-ember-1-1"
+    assert client.default_binding().model_id == "kenari/test-executor"
 
 
 @pytest.mark.parametrize(
@@ -209,7 +209,7 @@ def test_non_streaming_cache_hit_records_usage(tmp_path: Path) -> None:
         return json_response(
             {
                 "id": "chatcmpl-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {
                         "index": 0,
@@ -246,7 +246,7 @@ def test_non_streaming_cache_hit_records_usage(tmp_path: Path) -> None:
     assert result.usage.t_miss == 6000
     assert result.usage.cost_usd_est is None
     assert result.usage.usage_status == "exact"
-    assert seen[0]["model"] == "kenari/muse-ember-1-1"
+    assert seen[0]["model"] == "kenari/test-executor"
     assert seen[0]["stream"] is False
     assert "stream_options" not in seen[0]
 
@@ -257,7 +257,7 @@ def test_non_streaming_cache_hit_records_usage(tmp_path: Path) -> None:
     assert row["source"] == "delta_harness"
     assert row["agent_tier"] == "executor"
     assert row["provider"] == "kenari"
-    assert row["model_id"] == "kenari/muse-ember-1-1"
+    assert row["model_id"] == "kenari/test-executor"
     assert row["raw_input_tokens"] == 12000
     assert row["gateway_buffer_applied"] == 2000
     assert row["gateway_version"] == "0.6.3"
@@ -276,13 +276,13 @@ def test_streaming_with_usage(tmp_path: Path) -> None:
         seen.append(json.loads(request.content.decode("utf-8")))
         return sse_response(
             [
-                {"id": "chatcmpl-s", "model": "kenari/muse-ember-1-1",
+                {"id": "chatcmpl-s", "model": "kenari/test-executor",
                  "choices": [{"index": 0, "delta": {"content": "Hel"}}]},
-                {"id": "chatcmpl-s", "model": "kenari/muse-ember-1-1",
+                {"id": "chatcmpl-s", "model": "kenari/test-executor",
                  "choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}]},
                 {
                     "id": "chatcmpl-s",
-                    "model": "kenari/muse-ember-1-1",
+                    "model": "kenari/test-executor",
                     "choices": [],
                     "usage": {
                         "prompt_tokens": 7000,
@@ -326,9 +326,9 @@ def test_streaming_without_usage_is_unknown_not_zero(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return sse_response(
             [
-                {"id": "chatcmpl-n", "model": "kenari/muse-ember-1-1",
+                {"id": "chatcmpl-n", "model": "kenari/test-executor",
                  "choices": [{"index": 0, "delta": {"content": "partial"}}]},
-                {"id": "chatcmpl-n", "model": "kenari/muse-ember-1-1",
+                {"id": "chatcmpl-n", "model": "kenari/test-executor",
                  "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
                 "[DONE]",
             ]
@@ -427,7 +427,7 @@ def test_streaming_on_delta_emits_chunks_with_tools_and_usage(tmp_path: Path) ->
         seen.append(json.loads(request.content.decode("utf-8")))
         return sse_response(
             [
-                {"id": "c-delta", "model": "kenari/muse-ember-1-1",
+                {"id": "c-delta", "model": "kenari/test-executor",
                  "choices": [{"index": 0, "delta": {"content": "Let me "}}]},
                 {"id": "c-delta", "choices": [{"index": 0, "delta": {"tool_calls": [
                     {"index": 0, "id": "call_d", "type": "function",
@@ -514,7 +514,7 @@ def test_body_uses_binding_output_limit_and_reasoning_effort(tmp_path: Path) -> 
         return json_response(
             {
                 "id": "limits-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {
                         "message": {"role": "assistant", "content": "ok"},
@@ -611,7 +611,7 @@ def test_retry_records_exactly_one_row_per_request_id(tmp_path: Path) -> None:
         return json_response(
             {
                 "id": "ok-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [{"message": {"role": "assistant", "content": "ok"},
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 6000, "completion_tokens": 100},
@@ -635,7 +635,7 @@ def test_retry_records_exactly_one_row_per_request_id(tmp_path: Path) -> None:
     failed = json.loads(rows[0]["failed_attempts_json"])
     assert len(failed) == 1
     assert failed[0]["attempt"] == 1
-    assert failed[0]["model"] == "kenari/muse-ember-1-1"
+    assert failed[0]["model"] == "kenari/test-executor"
     assert "503" in failed[0]["reason"]
 
 
@@ -651,7 +651,7 @@ def test_retry_records_tier0_and_rehydration_metrics_once(
         return json_response(
             {
                 "id": "metrics-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {
                         "message": {"role": "assistant", "content": "ok"},
@@ -683,7 +683,7 @@ def test_fallback_records_one_row_with_fallback_tier(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         models_seen.append(body["model"])
-        if body["model"] == "kenari/muse-ember-1-1":
+        if body["model"] == "kenari/test-executor":
             return httpx.Response(400, json={"error": "primary down"})
         return json_response(
             {
@@ -699,7 +699,7 @@ def test_fallback_records_one_row_with_fallback_tier(tmp_path: Path) -> None:
     result = asyncio.run(
         client.chat([{"role": "user", "content": "fallback"}], request_id="req-fallback")
     )
-    assert models_seen == ["kenari/muse-ember-1-1", "kenari/deepseek-v4-1-flash-1214"]
+    assert models_seen == ["kenari/test-executor", "kenari/deepseek-v4-1-flash-1214"]
     assert result.fallback_used is True
     assert result.model_id == "kenari/deepseek-v4-1-flash-1214"
     assert result.agent_tier == "fallback"
@@ -717,7 +717,7 @@ def test_fallback_records_one_row_with_fallback_tier(tmp_path: Path) -> None:
     assert failed == [
         {
             "attempt": 1,
-            "model": "kenari/muse-ember-1-1",
+            "model": "kenari/test-executor",
             "reason": "HTTP 400",
         }
     ]
@@ -731,7 +731,7 @@ def test_retry_and_fallback_events_include_attempt_model_and_reason(
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         models_seen.append(body["model"])
-        if body["model"] == "kenari/muse-ember-1-1":
+        if body["model"] == "kenari/test-executor":
             return httpx.Response(503, json={"error": "busy"})
         return json_response(
             {
@@ -757,12 +757,12 @@ def test_retry_and_fallback_events_include_attempt_model_and_reason(
     assert result.attempts == 3
     assert result.fallback_used is True
     assert models_seen == [
-        "kenari/muse-ember-1-1",
-        "kenari/muse-ember-1-1",
+        "kenari/test-executor",
+        "kenari/test-executor",
         "kenari/deepseek-v4-1-flash-1214",
     ]
     assert [(event.kind, event.attempt, event.model_id) for event in events] == [
-        ("retry", 2, "kenari/muse-ember-1-1"),
+        ("retry", 2, "kenari/test-executor"),
         ("fallback", 3, "kenari/deepseek-v4-1-flash-1214"),
     ]
     assert all("503" in event.reason for event in events)
@@ -773,8 +773,8 @@ def test_retry_and_fallback_events_include_attempt_model_and_reason(
     failed = json.loads(row["failed_attempts_json"])
     assert [item["attempt"] for item in failed] == [1, 2]
     assert [item["model"] for item in failed] == [
-        "kenari/muse-ember-1-1",
-        "kenari/muse-ember-1-1",
+        "kenari/test-executor",
+        "kenari/test-executor",
     ]
     assert all("503" in item["reason"] for item in failed)
 
@@ -790,7 +790,7 @@ def test_retry_and_fallback_event_reasons_omit_error_body(tmp_path: Path) -> Non
         return json_response(
             {
                 "id": "reason-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {
                         "message": {"role": "assistant", "content": "ok"},
@@ -820,7 +820,7 @@ def test_retry_and_fallback_event_reasons_omit_error_body(tmp_path: Path) -> Non
     assert failed == [
         {
             "attempt": 1,
-            "model": "kenari/muse-ember-1-1",
+            "model": "kenari/test-executor",
             "reason": "HTTP 503",
         }
     ]
@@ -851,7 +851,7 @@ def test_transport_failure_reason_is_error_class_without_message(
     assert failed == [
         {
             "attempt": 1,
-            "model": "kenari/muse-ember-1-1",
+            "model": "kenari/test-executor",
             "reason": "RouterTransportError",
         }
     ]
@@ -914,7 +914,7 @@ def test_reusing_request_id_does_not_duplicate_row(tmp_path: Path) -> None:
         return json_response(
             {
                 "id": "dup-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [{"message": {"role": "assistant", "content": "x"},
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 4000, "completion_tokens": 10},
@@ -984,7 +984,7 @@ def test_total_request_timeout_non_streaming(tmp_path: Path) -> None:
     failed = json.loads(row["failed_attempts_json"])
     assert len(failed) == 1
     assert failed[0]["attempt"] == 1
-    assert failed[0]["model"] == "kenari/muse-ember-1-1"
+    assert failed[0]["model"] == "kenari/test-executor"
     assert "timeout" in failed[0]["reason"].lower()
 
 
@@ -1052,7 +1052,7 @@ def test_api_key_read_from_os_environ_and_not_persisted(
         return json_response(
             {
                 "id": "auth-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [{"message": {"role": "assistant", "content": "ok"},
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 3000, "completion_tokens": 5},
@@ -1127,7 +1127,7 @@ def test_prompt_secret_scrubbed_before_http_and_not_in_usage_db(tmp_path: Path) 
         return json_response(
             {
                 "id": "sec-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [{"message": {"role": "assistant", "content": "ok"},
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 3000, "completion_tokens": 5},
@@ -1170,7 +1170,7 @@ def test_chat_preserves_tool_call_ids_and_scrubs_arguments_and_content(
         return json_response(
             {
                 "id": "chat-tool-ids",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {
                         "message": {"role": "assistant", "content": "ok"},
@@ -1305,7 +1305,7 @@ def test_prompt_and_cost_never_store_idr_amount(tmp_path: Path) -> None:
         return json_response(
             {
                 "id": "cost-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [{"message": {"role": "assistant", "content": "ok"},
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 50000, "completion_tokens": 1000},
@@ -1516,7 +1516,7 @@ def test_telemetry_identifiers_are_scrubbed_and_deduped(
         return json_response(
             {
                 "id": "scrub-1",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {
                         "message": {"role": "assistant", "content": "ok"},
@@ -1571,7 +1571,7 @@ def test_streaming_retry_does_not_duplicate_deltas_after_partial(
         if calls["n"] == 1:
             partial = {
                 "id": "stream-partial",
-                "model": "kenari/muse-ember-1-1",
+                "model": "kenari/test-executor",
                 "choices": [
                     {"index": 0, "delta": {"content": "partial answer"}}
                 ],
@@ -1585,7 +1585,7 @@ def test_streaming_retry_does_not_duplicate_deltas_after_partial(
             [
                 {
                     "id": "stream-final",
-                    "model": "kenari/muse-ember-1-1",
+                    "model": "kenari/test-executor",
                     "choices": [
                         {
                             "index": 0,
@@ -1596,7 +1596,7 @@ def test_streaming_retry_does_not_duplicate_deltas_after_partial(
                 },
                 {
                     "id": "stream-final",
-                    "model": "kenari/muse-ember-1-1",
+                    "model": "kenari/test-executor",
                     "choices": [],
                     "usage": {"prompt_tokens": 5000, "completion_tokens": 20},
                 },
@@ -1636,7 +1636,7 @@ def test_streaming_retry_after_immediate_failure_still_streams(
             [
                 {
                     "id": "retry-ok",
-                    "model": "kenari/muse-ember-1-1",
+                    "model": "kenari/test-executor",
                     "choices": [
                         {
                             "index": 0,

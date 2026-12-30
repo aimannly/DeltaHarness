@@ -18,7 +18,7 @@ from delta_harness.compiler.jit_rules import (
 )
 from delta_harness.config import load_config
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "harness.config.json"
+CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 
 
 def make_config(**overrides: Any) -> dict[str, Any]:
