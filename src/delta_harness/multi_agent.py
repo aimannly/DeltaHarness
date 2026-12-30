@@ -695,7 +695,7 @@ class MultiAgentOrchestrator:
             for schema in tool_schemas()
             if str(schema.get("function", {}).get("name") or "") in allowed
         ]
-        schemas.extend(
+        schemas.append(
             {
                 "type": "function",
                 "function": {
