@@ -303,7 +303,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**1026 passed, 4 skipped** (~7 menit; 4 skip = symlink tidak diizinkan Windows).
+**1056 passed, 4 skipped** (~6,5 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 
@@ -345,9 +345,11 @@ uv run delta-harness --help
   - `/mode [coding|workflow|multi-agent]` menampilkan mode aktif/daftar mode
     atau mengganti mode eksekusi. Pergantian mode memperbarui
     `sessions.active_mode`, mereset prompt/skema tool/pinned prefix kedua lane,
-    dan memicu epoch flush `mode_switch`; `/mode workflow` dan `/mode
-    multi-agent` tetap ditolak (nonaktif) selama sandbox OS/allowlist jaringan
-    atau executor tool multi-agent (FR-23) belum tersedia.
+    dan memicu epoch flush `mode_switch`; `coding` dan `multi-agent` aktif,
+    sedangkan `/mode workflow` tetap ditolak (nonaktif) sampai sandbox OS
+    tersedia. Mode `multi-agent` memakai `spawn_subagent` (worker terisolasi),
+    `blackboard_read`/`blackboard_write`, dan `merge_artifacts` (khusus
+    Supervisor).
   - `/planner [model_id]`, `/executor [model_id]`, `/swap` mengganti model per lane;
     perubahan model memicu epoch flush `model_swap` hanya pada lane yang berubah.
   - `/plan [goal]` mengaktifkan lane Planner (read-only, tool eksplorasi saja),
@@ -439,14 +441,19 @@ uv run delta-harness --help
   Flush** `mode_switch` untuk lane `planner` dan `executor` (snapshot baru
   membawa `mode_at_epoch` dan `pinned_prefix_hash` mode baru). `/mode coding`
   memulihkan toolset terkunci; tool di luar mode aktif ditolak
-  `mode_forbidden`, sedangkan tool mode non-coding yang belum punya executor
-  (mis. `spawn_subagent`, `http_request`, `transform_json`, `blackboard_*`,
-  `merge_artifacts`) gagal tertutup dengan `not_implemented`.
-  **Mode `workflow` dan `multi-agent` fail-closed**: `/mode`, `--mode`,
+  `mode_forbidden`, sedangkan tool mode workflow yang belum punya executor
+  (`http_request`, `transform_json`) tetap gagal tertutup.
+  **Mode `multi-agent` aktif** (FR-23): `spawn_subagent` menjalankan worker di
+  salinan workspace sementara terisolasi (artefak di
+  `.delta_harness/agents/<task_id>/artifacts`), `blackboard_read`/
+  `blackboard_write` memakai tabel `blackboard_entries` dengan versi dan
+  scrubbing, `merge_artifacts` hanya boleh dipanggil Supervisor (lane
+  `executor`/`supervisor`) dan menolak konflik base-hash; `file_mutex_locks`
+  berbasis SHA-256 dengan `BEGIN IMMEDIATE` mencegah dua worker menulis file
+  yang sama. **Mode `workflow` tetap fail-closed**: `/mode`, `--mode`,
   `HarnessSession(mode=...)`, dan resume sesi tersimpan ditolak dengan pesan
-  nonaktif yang menyebut sandbox/allowlist (workflow) atau executor tool yang
-  belum ada sampai FR-23 (multi-agent); tidak ada epoch flush/persistensi.
-  Mode aktif `coding` dipakai sebagai `execution_mode` telemetri.
+  nonaktif yang menyebut sandbox/allowlist; tidak ada epoch flush/persistensi.
+  Mode aktif dipakai sebagai `execution_mode` telemetri.
 - **FR-22 — Workflow Runner & Strict Schema Validator**: `workflow.py`
   menyediakan `parse_strict_json` (menolak NaN/Infinity, duplicate key, code
   fence, dan trailing comma), validator JSON Schema ketat
@@ -458,15 +465,24 @@ uv run delta-harness --help
   (`running` -> `passed`/`schema_failed`/`aborted`), dan men-diskrub output
   serta error sebagai `ScrubbedText` sebelum masuk SQLite.
   **Mode workflow berstatus nonaktif/fail-closed** karena prasyarat sandbox OS
-  dan allowlist jaringan ditunda: `/mode workflow`, `--mode workflow`, dan
+  ditunda: `/mode workflow`, `--mode workflow`, dan
   `HarnessSession(mode="workflow")` ditolak dengan pesan yang menyebut sandbox
   serta allowlist tanpa menjalankan tool/request apa pun. `WorkflowRunner` juga
   menolak berjalan dengan status runtime default; hanya status runtime yang
   eksplisit menyatakan sandbox + allowlist siap yang dapat menjalankannya.
-- **CLI/REPL/TUI**: `uv run delta-harness --mode <coding|workflow>`; mode
-  `coding` disimpan di `sessions.active_mode` dan dipulihkan saat resume. Slash
-  `/mode` tersedia di REPL, CLI, dan palet TUI. CLI `--mode workflow` dan
-  `--mode multi-agent` keluar dengan kode 1 dan pesan nonaktif yang jelas.
+- **CLI/REPL/TUI**: `uv run delta-harness --mode <coding|workflow|multi-agent>`;
+  mode aktif disimpan di `sessions.active_mode` dan dipulihkan saat resume. Slash
+  `/mode` tersedia di REPL, CLI, dan palet TUI. CLI `--mode workflow` keluar
+  dengan kode 1 dan pesan nonaktif yang jelas; `--mode multi-agent` dapat dipilih.
+- **Multi-Agent (FR-23, `v0.6`)**: worker hanya mendapat tool file read-only/edit
+  aman + blackboard (tanpa shell/web/delete/merge); menulis file target memakai
+  lock mutex sehingga worker kedua ditolak `file_locked`. Merge memeriksa
+  `base_sha256` terhadap workspace utama, mendukung `fail_on_conflict` (default)
+  dan `last_write_wins`, serta menolak path terproteksi/symlink. Artefak dan
+  status task tersimpan di `agent_tasks`; merge setelah resume memuat artefak dari
+  `.delta_harness/agents/<id>/artifacts`. Tes offline mencakup blackboard,
+  lock konkuren multithread, konflik merge, integrasi sesi, dan bukti Gate v0.6
+  (dua worker paralel tanpa konflik + biaya token per task vs single-agent).
 
 ## Baca/tulis hemat & JIT (`v0.3`)
 
@@ -503,15 +519,17 @@ uv run delta-harness --help
   Registry File Ledger dibersihkan lewat `forget_path`.
 - **`websearch` / `webfetch`**: pencarian web (default endpoint HTML DuckDuckGo,
   bisa diatur lewat `tools.websearch.endpoint`) dan pengambilan konten publik
-  `http(s)`. Karena belum ada sandbox jaringan/allowlist, keduanya **selalu**
-  meminta konfirmasi manual **sebelum aktivitas jaringan apa pun** (termasuk
-  resolve DNS); tanpa persetujuan tidak ada DNS atau HTTP yang dijalankan.
-  Query/URL/respons discrub vault; URL lokal/privat/
-  link-local dan hasil DNS privat ditolak (SSRF guard), redirect divalidasi ulang
-  (maks 3), ukuran/waktu dibatasi, HTML dikonversi ke teks, dan output besar
-  menjadi receipt `RCPT-XX`. Catatan: resolusi DNS validasi dan koneksi HTTP
-  masih terpisah sehingga perlindungan DNS rebinding belum sempurna; jangan
-  gunakan untuk URL yang tidak dipercaya tanpa allowlist jaringan.
+  `http(s)`. Keduanya **selalu** meminta konfirmasi manual **sebelum aktivitas
+  jaringan apa pun** (termasuk resolve DNS); tanpa persetujuan tidak ada DNS atau
+  HTTP yang dijalankan. Query/URL/respons discrub vault; URL lokal/privat/
+  link-local dan hasil DNS non-publik ditolak (SSRF guard), redirect divalidasi
+  ulang allowlist (maks 3), ukuran/waktu dibatasi, HTML dikonversi ke teks, dan
+  output besar menjadi receipt `RCPT-XX`. Allowlist jaringan opsional
+  (`tools.network_allowlist`, `tools.web.allowlist`/`network_allowlist`,
+  `tools.websearch`/`webfetch.allowlist`, `runtime.network_allowlist`, wildcard
+  `*.domain`); kosong berarti publik-only. DNS di-resolve sekali per hop dan
+  koneksi di-pin ke IP tervalidasi lewat network backend httpcore dengan
+  hostname/SNI asli dipertahankan (menutup celah DNS rebinding).
 - **Repo Map L0**: ringkasan deterministik isi workspace (export/class/signature,
   heading Markdown, key JSON) yang discrub vault, mengecualikan pola
   `watcher_ignore` dan `guard.deny_paths`, disimpan di `epoch_snapshots.repo_map_l0`, dan tampil
@@ -721,38 +739,45 @@ Fitur ini opsional dan tidak mengubah REPL maupun mode `--prompt`/non-interaktif
     sesi (worker lama ditutup, sesi baru di-resume/di-mount); `Ctrl+M`
     menampilkan binding model dari config dan mengganti model lane aktif lewat
     `/model`.
-- **Belum ada**: fitur di luar Tahap A–C/FR-32 (mis. FR-23/FR-25) dan
-  eksekusi sandbox OS/allowlist jaringan untuk mode workflow. Pengujian TUI
-  memakai Pilot/headless dengan mock transport.
+- **Belum ada**: fitur di luar Tahap A–C/FR-32 (mis. License Gate/FR-25) dan
+  eksekusi sandbox OS untuk mode workflow. FR-23 multi-agent sudah aktif di luar
+  TUI. Pengujian TUI memakai Pilot/headless dengan mock transport.
 
 ## Belum diimplementasikan / batasan
 
-- **FR-25 — License Gate & BYOK Isolation**: berstatus **Ditunda** di PRD dan
-  memang tidak diimplementasikan; isolasi BYOK/API key yang ada tetap berlaku.
-- **Sandbox OS, allowlist jaringan, dan eksekusi `workflow`**: ditunda pada
-  fase ini. FR-21 (`/mode`) dan FR-22 (Workflow Runner + strict validator)
-  sudah tersedia, tetapi mode `workflow` tetap nonaktif/fail-closed sampai
-  sandbox OS dan allowlist jaringan tersedia; `http_request` dan tool mode
-  non-coding lain belum dieksekusi (`not_implemented`). Tool coding
-  `websearch`/`webfetch` sudah dapat dipakai dengan konfirmasi manual, tetapi
-  belum memakai allowlist jaringan maupun pinning DNS-ke-IP.
-- **FR-23 (v0.6) — Multi-Agent Blackboard & File Mutex Lock** belum ada; mode
-  `multi-agent` belum dapat dipilih (`/mode multi-agent`, `--mode multi-agent`,
-  constructor, dan resume ditolak fail-closed) karena tool
-  `spawn_subagent`/`blackboard_*`/`merge_artifacts` belum memiliki executor
-  (katalog schema tetap ada untuk persiapan FR-23).
+- **FR-25 — License Gate (BYOK Isolation sudah diimplementasikan)**:
+  License Gate berstatus **Ditunda** di PRD; **BYOK Isolation** sudah
+  diimplementasikan dan diuji: kunci env/auth/literal pengguna didaftarkan ke
+  vault per sesi, tidak dikirim ke provider lain saat fallback, tidak dicetak ke
+  ledger/export/telemetry/usage CSV/status/info/TUI event, dan dibersihkan dari
+  environment subprocess shell. Key global non-resmi tetap wajib persetujuan host.
+- **Sandbox OS dan eksekusi `workflow`**: ditunda pada fase ini. FR-21 (`/mode`)
+  dan FR-22 (Workflow Runner + strict validator) sudah tersedia dan diuji
+  offline, tetapi mode `workflow` tetap nonaktif/fail-closed sampai sandbox OS
+  tersedia; `http_request` dan `transform_json` tetap `not_implemented` tanpa
+  sandbox. Tool coding `websearch`/`webfetch` sudah memakai konfirmasi manual,
+  allowlist jaringan opsional, dan DNS pinning.
+- **FR-23 (v0.6) — Multi-Agent Blackboard & File Mutex Lock** sudah
+  diimplementasikan dan diuji offline (blackboard berversi + scrubbing, file
+  mutex SHA-256 `BEGIN IMMEDIATE`, worker terisolasi, merge hanya Supervisor
+  dengan cek base-hash). Mode `multi-agent` dapat dipilih lewat `/mode`,
+  `--mode`, constructor, dan resume. Gate v0.6 live belum dijalankan; bukti
+  offline mencakup paralel tanpa konflik dan pelaporan biaya token per tugas.
   Fitur `v0.5` yang sudah dikerjakan: konfigurasi/provider/onboarding (`A`:
   `/connect`, model fetch + pemilihan, persistensi `/model`/`/planner`/
   `/executor`, live reload sesi berjalan, migrasi legacy `.bak`, config global,
   error terminal/401, keamanan host/HTTP/biaya kecil), **FR-21/FR-22** (`/mode`,
   mode switch `mode_switch`, Workflow Runner + strict validator fail-closed), serta
   **Delta Cockpit TUI Tahap A + B + C** (termasuk modal model `/connect`).
-- Auto-learnings mengevict rule berdasarkan umur inactivity; deteksi perubahan
-  versi dependency belum diotomatiskan.
+- Auto-learnings mengevict rule berdasarkan umur inactivity **dan** perubahan
+  versi dependency (`dep_constraint`, mis. `httpx>=0.27`) lewat
+  `evict_changed_dependencies`.
 - Provider/preset multi-provider diuji dengan mock transport; pengujian live
-  memakai API key asli tiap provider belum dilakukan.
-- Gate benchmark live `v0.1`–`v0.4` belum tercatat lolos; benchmark mock selalu
-  `gate_valid=false`.
+  memakai API key asli tiap provider belum dilakukan. Tier `worker_free` sudah
+  diuji offline untuk normalisasi `cached_tokens` dan laporan usage.
+- Gate benchmark live `v0.1`–`v0.6` belum tercatat lolos; benchmark mock selalu
+  `gate_valid=false`. Matriks Gate v0.4 A–D (120 run) dan helper bukti handoff /
+  usage report sudah diuji lewat data live-semu offline.
 
 ## Benchmark A/B/C
 
@@ -779,13 +804,18 @@ koreksi buffer `2000`, `completion_tokens`, `cached_tokens`,
 uv run python benchmarks/bench_compare.py --mock
 ```
 
-Benchmark default menjalankan matriks **10 run × 3 skenario × 3 harness = 90 run**:
-Skenario A (bug fix satu file), B (refactor lintas file 3–5 file), dan C
-(debugging log kegagalan >500 baris) pada DeltaHarness, OpenCode `2.6.4` polos
+Benchmark default menjalankan matriks **10 run × 4 skenario × 3 harness = 120 run**:
+Skenario A (bug fix satu file), B (refactor lintas file 3–5 file), C (debugging
+log kegagalan >500 baris), dan D (handoff lintas sesi: fase 1 memperbaiki
+pricing, `/handoff`, sesi baru melanjutkan shipping dari `AGENTS_CHECKPOINT.md`
+dan `AGENT_LEARNINGS.md`) pada DeltaHarness, OpenCode `2.6.4` polos
 (`@opencode/cli@2.6.4`), serta OpenCode `2.6.4` + plugin
 `@tarquinen/opencode-dcp@3.2.2`. Setiap run live mendapat repo fixture terisolasi,
 menjalankan harness nyata ke 9Router, lalu mengeksekusi suite `pytest` asli repo
 tersebut untuk menentukan `task_pass_rate` (`pass_rate_source=real_pytest`).
+Skenario D Delta memakai `benchmarks/scenario_d_driver.py` (dua sesi + `/handoff`
+via `worker_free`); baris Delta D mencatat `handoff_checked` (checkpoint 5 blok)
+dan `usage_report_matches_telemetry` (laporan FR-14 == telemetri mentah).
 
 `--mock` adalah smoke test offline: menerapkan solusi referensi fixture dan tetap
 menjalankan `pytest` asli, tetapi tidak memanggil harness live/9Router dan tidak
@@ -821,14 +851,19 @@ Dengan `--keep-workspaces`, salinan file yang diubah/ditambah agent di area
 fixture disimpan ke `<run-dir>/tampered/` (path relatif dipertahankan) sebelum
 dipulihkan/dihapus agar bisa diaudit.
 
-Gate v0.1 hanya sah untuk matriks live lengkap 10×3×3 dengan semua baris
+Gate v0.1 hanya sah untuk matriks live lengkap 10×3×3 (A–C) dengan semua baris
 mengeksekusi pytest asli. Kriteria: penurunan biaya input efektif `E` Skenario C
 DeltaHarness vs OpenCode polos minimal **30%** pada rasio terverifikasi dan kedua
 rasio acuan (`0.1`/`0.25`), jumlah kegagalan task DeltaHarness maksimal 1 lebih
 banyak dari OpenCode polos per 30 run, serta hasil OpenCode + DCP wajib dilaporkan
-(`opencode_dcp_comparison`). Laporan JSON + CSV memuat `gate_valid`,
-`gate_passed`, `gate_blockers`, agregat per harness/skenario/sel, dan field biaya
-efektif `E` tiap run.
+(`opencode_dcp_comparison`). Gate v0.4 memakai matriks live lengkap 10×4×3
+(A–D, 120 run) dan menambah kriteria *Task Pass Rate* A–D (termasuk Skenario D
+Delta dengan bukti checkpoint handoff) serta laporan usage Delta sama dengan
+telemetri mentah. Laporan JSON + CSV memuat `gate_version`, `gate_versions`
+(v0.1 untuk A–C dan v0.4 untuk A–D bila tersedia), `gate_valid`, `gate_passed`,
+`gate_blockers`, agregat per harness/skenario/sel, dan field biaya efektif `E`
+tiap run. Gate v0.1 pada laporan A–C tetap dihitung seperti sebelumnya; laporan
+A–D default dievaluasi sebagai Gate v0.4.
 
 Setiap run OpenCode + DCP mendapat `.opencode/dcp.jsonc` (`enabled=true`,
 `debug=true`, `autoUpdate=false`) agar log inisialisasi/pruning tersedia tanpa
@@ -847,7 +882,7 @@ hanya kode toolchain pinned di `node_modules` yang dipakai bersama. Dengan begit
 cache lokal/session/log/session state tidak terbawa antar-run, sementara rotasi
 urutan menyeimbangkan efek cache sisi provider akibat posisi eksekusi.
 
-Smoke test live Windows untuk 1 run/sel (3 skenario × 3 harness = 9 run; bukan
+Smoke test live Windows untuk 1 run/sel (4 skenario × 3 harness = 12 run; bukan
 Gate karena `runs_per_cell=1`, jadi exit code 1 memang diharapkan):
 
 ```powershell
@@ -880,9 +915,12 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
   backend `rg` maupun fallback Python. Path terproteksi (`AGENTS.md`,
   `SECURITY.md`, `.git/**`, file CI, `package.json`, `pyproject.toml`, dll.)
   butuh konfirmasi manual.
-- **Key provider**: `auth.json` global hanya-baca-pengguna (best-effort) dan
-  terikat `base_url`; key yang ter-resolve tidak masuk prompt/SQLite/export/log
-  dan dibersihkan dari environment subprocess shell.
+- **Key provider (BYOK Isolation)**: `auth.json` global hanya-baca-pengguna
+  (best-effort) dan terikat `base_url`; key env/auth/literal milik pengguna
+  didaftarkan ke vault per sesi, tidak pernah dikirim ke provider lain saat
+  fallback, tidak masuk prompt/SQLite/export/log/telemetry/usage CSV/TUI event,
+  dan dibersihkan dari environment subprocess shell. Tidak ada fallback key
+  bersama/bundled; host non-resmi tetap wajib persetujuan manual.
 - **Local Token Vault**: secret diganti placeholder `[SEC_XX]` sebelum keluar ke
   model, konsol streaming, atau SQLite. Deteksi mencakup prefix umum, credential
   URL, keyword assignment (nilai ber-kutip/bertanda baca, prefix env/underscore,
@@ -928,5 +966,5 @@ Pastikan 9Router hidup di `http://localhost:20128/v1`; provisioning OpenCode
 | `src/delta_harness/cli.py` | CLI/TUI single-lane, resume sesi, Meter Token, `/usage`, `/context`, export |
 | `src/delta_harness/tui/` | Delta Cockpit Textual opsional: events, adapter, reducer, palette, render, keymap, search, app (Tahap A + B + C) |
 | `benchmarks/bench_ab.py` | Benchmark A/B/C (mock & live) |
-| `benchmarks/bench_compare.py` | Benchmark 3-harness × 3 skenario (mock & live, Gate v0.1) |
+| `benchmarks/bench_compare.py` | Benchmark 3-harness × 4 skenario A–D (mock & live, Gate v0.1/v0.4, Skenario D handoff) |
 | `benchmarks/compare_*.py` | Fixture + pytest asli, adapter/provisioning OpenCode 2.6.4/DCP 3.2.2, agregasi & Gate |

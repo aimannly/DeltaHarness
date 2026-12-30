@@ -967,9 +967,10 @@ class NineRouterClient:
         self._buffer_tokens_override = buffer_tokens
         self._max_retries_override = max_retries
         self._retry_backoff_override = retry_backoff_sec
+        self._known_keys: set[str] = set()
+        self.vault = vault or LocalTokenVault()
         self._apply_config(config)
         self.usage_db_path = Path(usage_db_path) if usage_db_path is not None else None
-        self.vault = vault or LocalTokenVault()
         self._client = client
         self._transport = transport
         self.session_id = session_id
@@ -988,8 +989,37 @@ class NineRouterClient:
         self._auth_store_override = auth_store_path_override
         self._allow_insecure_host_keys = bool(allow_insecure_host_keys)
         self._usage_db_initialized = False
-        self._known_keys: set[str] = set()
         self._binding_buffer_overrides: dict[str, int] = {}
+        self._register_configured_provider_keys()
+
+    def _register_configured_provider_keys(self) -> None:
+        """Pre-register all user-owned provider keys for error/telemetry scrubbing."""
+        try:
+            from delta_harness.auth import register_config_secrets
+
+            register_config_secrets(self.config, self.vault)
+            providers = self.config.get("providers")
+            if isinstance(providers, Mapping) and providers:
+                from delta_harness.auth import resolve_api_key_ref
+                from delta_harness.providers import resolve_provider
+
+                for name in providers:
+                    try:
+                        spec = resolve_provider(self.config, str(name))
+                        value = resolve_api_key_ref(
+                            spec.api_key_ref, base_url=spec.base_url
+                        )
+                    except Exception:
+                        continue
+                    if value:
+                        self._known_keys.add(value)
+            else:
+                legacy = os.environ.get(API_KEY_ENV)
+                if legacy and legacy.strip():
+                    self._known_keys.add(legacy.strip())
+                    self._known_keys.add(legacy)
+        except Exception:
+            pass
 
     def _apply_config(self, config: Mapping[str, Any] | str | Path | None) -> None:
         """Refresh every config-derived field without touching live transports."""
@@ -1100,6 +1130,7 @@ class NineRouterClient:
     def reload_config(self, config: Mapping[str, Any] | str | Path | None) -> None:
         """Reload config/bindings while preserving transports and callbacks."""
         self._apply_config(config)
+        self._register_configured_provider_keys()
 
     # --- Public helpers ---------------------------------------------------
 

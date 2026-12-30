@@ -75,16 +75,16 @@ class ModeUnavailableError(RuntimeError):
 
 def multi_agent_runtime_ready() -> bool:
     """Return whether multi-agent tools have real executors (FR-23)."""
-    # spawn_subagent/blackboard_*/merge_artifacts have no execution backend
-    # yet; fail closed until FR-23 lands.
-    return False
+    # FR-23 executors (spawn_subagent/blackboard_*/merge_artifacts) and the
+    # SHA-256 file mutex lock are implemented in ``delta_harness.multi_agent``.
+    return True
 
 
 def multi_agent_unavailable_message() -> str:
     return (
         "Mode multi-agent nonaktif: tool multi-agent "
         "(spawn_subagent/blackboard_read/blackboard_write/merge_artifacts) "
-        "belum memiliki executor (menunggu FR-23)."
+        "belum memiliki executor (FR-23)."
     )
 
 
@@ -153,8 +153,9 @@ def _extra_tool_schema(name: str) -> dict[str, Any]:
         return {
             "name": "spawn_subagent",
             "description": (
-                "Delegate a scoped task to a subagent. Execution is not yet "
-                "available until the multi-agent blackboard lands (FR-23)."
+                "Delegate a scoped task to a worker subagent. The worker runs "
+                "in an isolated context, may write only inside its workspace "
+                "sandbox, and returns a handoff artifact for the Supervisor."
             ),
             "parameters": {
                 "type": "object",
@@ -187,6 +188,7 @@ def _extra_tool_schema(name: str) -> dict[str, Any]:
                 "properties": {
                     "key": {"type": "string"},
                     "value": {},
+                    "expected_version": {"type": "integer"},
                 },
                 "required": ["key", "value"],
                 "additionalProperties": False,
@@ -195,7 +197,11 @@ def _extra_tool_schema(name: str) -> dict[str, Any]:
     if name == "merge_artifacts":
         return {
             "name": "merge_artifacts",
-            "description": "Merge completed subagent artifacts into the workspace.",
+            "description": (
+                "Merge a completed worker subagent's artifacts into the main "
+                "workspace. Only the Supervisor may call this; conflicting "
+                "worker edits are rejected."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

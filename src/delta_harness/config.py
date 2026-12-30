@@ -1017,6 +1017,47 @@ def _validate_config(data: dict[str, Any], *, path: Path) -> None:
             not isinstance(theme, str) or theme.strip().lower() not in {"dark", "light"}
         ):
             raise ConfigError(f"{source}: tui.theme must be 'dark' or 'light'")
+    tools_section = data.get("tools")
+    if isinstance(tools_section, dict):
+        from delta_harness.providers import normalize_allowlist_entries
+
+        def _validate_allow(key: str, value: Any, label: str) -> None:
+            if value is not None:
+                try:
+                    normalize_allowlist_entries(value, label)
+                except ConfigError as exc:
+                    raise ConfigError(f"{source}: {exc}") from exc
+
+        _validate_allow(
+            "network_allowlist",
+            tools_section.get("network_allowlist"),
+            "tools.network_allowlist",
+        )
+        web_section = tools_section.get("web")
+        if web_section is not None:
+            if not isinstance(web_section, dict):
+                raise ConfigError(f"{source}: tools.web must be an object")
+            for key in ("allowlist", "network_allowlist"):
+                _validate_allow(key, web_section.get(key), f"tools.web.{key}")
+        for tool_name in ("websearch", "webfetch"):
+            tool_section = tools_section.get(tool_name)
+            if isinstance(tool_section, dict):
+                for key in ("allowlist", "network_allowlist"):
+                    _validate_allow(
+                        key, tool_section.get(key), f"tools.{tool_name}.{key}"
+                    )
+            elif tool_section is not None and tool_name == "websearch":
+                raise ConfigError(f"{source}: tools.websearch must be an object")
+    runtime_section = data.get("runtime")
+    if isinstance(runtime_section, dict) and runtime_section.get("network_allowlist") is not None:
+        from delta_harness.providers import normalize_allowlist_entries
+
+        try:
+            normalize_allowlist_entries(
+                runtime_section.get("network_allowlist"), "runtime.network_allowlist"
+            )
+        except ConfigError as exc:
+            raise ConfigError(f"{source}: {exc}") from exc
     if providers is not None:
         from delta_harness.providers import validate_providers_config
 

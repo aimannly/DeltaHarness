@@ -186,6 +186,17 @@ CREATE TABLE IF NOT EXISTS file_mutex_locks (
     FOREIGN KEY (locked_by_task_id) REFERENCES agent_tasks(task_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS blackboard_entries (
+    session_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_scrubbed TEXT NOT NULL,
+    written_by_task_id TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (session_id, key),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS workflow_steps (
     step_run_id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -206,3 +217,4 @@ CREATE INDEX IF NOT EXISTS idx_learnings_status_hits ON agent_learnings(tier_sta
 CREATE INDEX IF NOT EXISTS idx_file_ledger_session ON file_ledger(session_id, in_active_context);
 CREATE INDEX IF NOT EXISTS idx_receipts_session ON action_receipts(session_id, epoch_number);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_blackboard_session ON blackboard_entries(session_id);

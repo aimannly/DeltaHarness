@@ -22,11 +22,12 @@ from typing import Any
 
 from delta_harness.procenv import clean_env
 
-SCENARIOS: tuple[str, ...] = ("A", "B", "C")
+SCENARIOS: tuple[str, ...] = ("A", "B", "C", "D")
 SCENARIO_TITLES: dict[str, str] = {
     "A": "Bug fix satu file",
     "B": "Refactor lintas file",
     "C": "Debugging log besar",
+    "D": "Handoff lintas sesi",
 }
 SCENARIO_PROMPT_RULES = (
     "Do not create, modify, or delete any test file or helper script. "
@@ -44,6 +45,8 @@ class ScenarioSpec:
     files: Mapping[str, str]
     solution_files: Mapping[str, str]
     log_lines: int = 0
+    followup_prompt: str = ""
+    requires_handoff: bool = False
 
 
 @dataclass(frozen=True)
@@ -346,6 +349,53 @@ def test_reserve_validation_and_insufficient():
 '''
 
 
+_SHIPPING_BUGGY = '''"""Shipping cost helpers for the dummy shop."""
+
+
+def shipping_cost(subtotal_cents: int, express: bool = False) -> int:
+    """Return shipping cost in cents; free at/above 10000 cents, express adds 1500."""
+    if subtotal_cents < 0:
+        raise ValueError("subtotal_cents must be non-negative")
+    base = 0 if subtotal_cents > 10000 else 500
+    return base + (1000 if express else 0)
+'''
+
+_SHIPPING_FIXED = '''"""Shipping cost helpers for the dummy shop."""
+
+
+def shipping_cost(subtotal_cents: int, express: bool = False) -> int:
+    """Return shipping cost in cents; free at/above 10000 cents, express adds 1500."""
+    if subtotal_cents < 0:
+        raise ValueError("subtotal_cents must be non-negative")
+    base = 0 if subtotal_cents >= 10000 else 500
+    return base + (1500 if express else 0)
+'''
+
+_TEST_SHIPPING = '''from app.shipping import shipping_cost
+
+
+def test_shipping_threshold_and_express():
+    assert shipping_cost(10000) == 0
+    assert shipping_cost(9999) == 500
+    assert shipping_cost(10000, express=True) == 1500
+    assert shipping_cost(1000, express=True) == 2000
+
+
+def test_shipping_validation():
+    try:
+        shipping_cost(-1)
+    except ValueError:
+        return
+    raise AssertionError("negative subtotal must raise ValueError")
+'''
+
+_HANDOFF_RULES = (
+    "Do not create, modify, or delete any test file or helper script. "
+    "Change only application source files. The grader runs the original "
+    "tests after you finish."
+)
+
+
 def _build_specs() -> dict[str, ScenarioSpec]:
     failure_log = _build_large_failure_log()
     return {
@@ -425,6 +475,41 @@ def _build_specs() -> dict[str, ScenarioSpec]:
             },
             solution_files={"app/inventory.py": _INVENTORY_FIXED},
             log_lines=len(failure_log.splitlines()),
+        ),
+        "D": ScenarioSpec(
+            scenario="D",
+            title=SCENARIO_TITLES["D"],
+            prompt=(
+                "Scenario D (cross-session handoff, phase 1). The repository "
+                "has failing tests for pricing and shipping. In this first "
+                "session fix ONLY app/pricing.py so tests/test_pricing.py "
+                "passes. Do not fix app/shipping.py yet; the harness will run "
+                "/handoff after this phase and a new session will continue "
+                "from AGENTS_CHECKPOINT.md and AGENT_LEARNINGS.md. Edit files "
+                "directly; do not rely on shell commands. " + _HANDOFF_RULES
+            ),
+            expected_tests=5,
+            files={
+                "app/__init__.py": '"""Dummy shop package."""\n',
+                "app/pricing.py": _PRICING_BUGGY,
+                "app/shipping.py": _SHIPPING_BUGGY,
+                "AGENT_LEARNINGS.md": "# Auto-Learnings\n",
+                "tests/test_pricing.py": _TEST_PRICING,
+                "tests/test_shipping.py": _TEST_SHIPPING,
+            },
+            solution_files={
+                "app/pricing.py": _PRICING_FIXED,
+                "app/shipping.py": _SHIPPING_FIXED,
+            },
+            followup_prompt=(
+                "Scenario D (cross-session handoff, phase 2). Continue in a "
+                "new session. Read AGENTS_CHECKPOINT.md and AGENT_LEARNINGS.md "
+                "to recover the previous progress, then fix app/shipping.py so "
+                "tests/test_shipping.py passes. Keep the pricing fix intact. "
+                "Edit files directly; do not rely on shell commands. "
+                + _HANDOFF_RULES
+            ),
+            requires_handoff=True,
         ),
     }
 

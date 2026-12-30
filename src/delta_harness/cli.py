@@ -694,6 +694,8 @@ def execute_tool_call(
     epoch_number: int = 1,
     lane: str = "executor",
     mode: str = "coding",
+    task_id: str | None = None,
+    client: Any = None,
 ) -> str:
     """Dispatch one mode-scoped tool call; raises ToolError on failure."""
     raw_name = str(name)
@@ -711,9 +713,109 @@ def execute_tool_call(
                 f"tool {name!r} is not available in {normalized_mode} mode",
                 code="mode_forbidden",
             )
+        if normalized_mode == "multi-agent":
+            if name == "blackboard_read":
+                from delta_harness.multi_agent import blackboard_read
+
+                return blackboard_read(
+                    str(arguments.get("key") or ""),
+                    conn=conn,
+                    session_id=session_id,
+                    vault=vault,
+                    config=config,
+                    workspace=workspace,
+                    lane=lane,
+                    epoch_number=epoch_number,
+                )
+            if name == "blackboard_write":
+                raw_expected = arguments.get("expected_version")
+                if raw_expected is not None and (
+                    isinstance(raw_expected, bool)
+                    or not isinstance(raw_expected, int)
+                ):
+                    raise ToolError(
+                        "expected_version must be an integer",
+                        code="invalid_arguments",
+                    )
+                from delta_harness.multi_agent import blackboard_write
+
+                return blackboard_write(
+                    str(arguments.get("key") or ""),
+                    arguments.get("value"),
+                    conn=conn,
+                    session_id=session_id,
+                    vault=vault,
+                    written_by_task_id=(
+                        str(arguments.get("written_by_task_id") or "")
+                        or task_id
+                        or None
+                    ),
+                    expected_version=raw_expected,
+                    config=config,
+                    workspace=workspace,
+                    lane=lane,
+                    epoch_number=epoch_number,
+                )
+            if name == "spawn_subagent":
+                task_text = _arg_str(arguments, "task")
+                assert task_text is not None
+                agent_name = _arg_str(arguments, "agent", required=False) or "worker"
+                raw_context = arguments.get("context")
+                if raw_context is not None and not isinstance(raw_context, Mapping):
+                    raise ToolError(
+                        "context must be an object", code="invalid_arguments"
+                    )
+                from delta_harness.multi_agent import spawn_subagent
+
+                return spawn_subagent(
+                    task_text,
+                    agent=agent_name,
+                    context=dict(raw_context or {}),
+                    conn=conn,
+                    session_id=session_id,
+                    workspace=workspace,
+                    vault=vault,
+                    config=config,
+                    client=client,
+                    path_guard=path_guard,
+                    task_id=task_id,
+                    lane=lane,
+                )
+            if name == "merge_artifacts":
+                task_id_arg = _arg_str(arguments, "task_id")
+                assert task_id_arg is not None
+                strategy = _arg_str(arguments, "strategy", required=False) or "fail_on_conflict"
+                from delta_harness.multi_agent import merge_artifacts
+
+                return merge_artifacts(
+                    task_id_arg,
+                    strategy=strategy,
+                    conn=conn,
+                    session_id=session_id,
+                    workspace=workspace,
+                    vault=vault,
+                    config=config,
+                    path_guard=path_guard,
+                    lane=lane,
+                )
+        if normalized_mode == "multi-agent" and name in {
+            "inspect_receipt",
+            "rehydrate_ref",
+        }:
+            pass  # shared read-only tools handled by the locked dispatch below
+        else:
+            raise ToolError(
+                f"tool {name!r} is not implemented in {normalized_mode} mode",
+                code="not_implemented",
+            )
+    if (
+        normalized_mode == "coding"
+        and name in modes.MULTI_AGENT_TOOL_NAMES
+        and name not in LOCKED_TOOL_NAMES
+    ):
         raise ToolError(
-            f"tool {name!r} is not implemented in {normalized_mode} mode",
-            code="not_implemented",
+            f"tool {name!r} is not available in coding mode",
+            code="mode_forbidden",
         )
     if name not in LOCKED_TOOL_NAMES:
         raise ToolError(f"unknown or unlocked tool: {name}", code="unknown_tool")
@@ -1348,6 +1450,7 @@ class HarnessSession:
             )
             try:
                 self.memory_store.evict_stale()
+                self.memory_store.evict_changed_dependencies()
                 self.memory_store.graduate_tier0()
             except Exception:
                 pass
@@ -1630,36 +1733,10 @@ class HarnessSession:
         self, vault: LocalTokenVault | None = None
     ) -> None:
         """Register resolved provider API keys in the vault (never logged)."""
-        from delta_harness.auth import resolve_api_key_ref
+        from delta_harness.auth import register_config_secrets
 
         target_vault = vault if vault is not None else self.vault
-
-        def register(ref: Any, base_url: str) -> None:
-            try:
-                value = resolve_api_key_ref(ref, base_url=base_url)
-            except Exception:
-                return
-            if value:
-                try:
-                    target_vault.register_secret(value)
-                except Exception:
-                    pass
-
-        providers = self.config.get("providers")
-        if isinstance(providers, Mapping) and providers:
-            for name in providers:
-                try:
-                    spec = resolve_provider(self.config, str(name))
-                except Exception:
-                    continue
-                register(spec.api_key_ref, spec.base_url)
-        else:
-            legacy = os.environ.get(API_KEY_ENV)
-            if legacy and legacy.strip():
-                try:
-                    target_vault.register_secret(legacy.strip())
-                except Exception:
-                    pass
+        register_config_secrets(self.config, target_vault)
 
     def _register_provider_secrets_everywhere(self) -> None:
         self._register_provider_secrets()
@@ -2584,7 +2661,8 @@ class HarnessSession:
                     )
                 else:
                     suffix = (
-                        " [toolset tersedia; subagent executor belum diimplementasikan]"
+                        " [aktif: spawn_subagent, blackboard_read/write, "
+                        "merge_artifacts (Supervisor)]"
                     )
             lines.append(f"  {marker} {name} - {detail}{suffix}")
         lines.append("Pakai /mode <coding|workflow|multi-agent> untuk berganti.")
@@ -2697,8 +2775,9 @@ class HarnessSession:
         )
         if normalized == "multi-agent":
             message += (
-                " Catatan: toolset multi-agent terisolasi dan belum "
-                "mengeksekusi subagent (menunggu FR-23)."
+                " Toolset multi-agent aktif: spawn_subagent (worker terisolasi), "
+                "blackboard_read/blackboard_write, dan merge_artifacts (khusus "
+                "Supervisor) siap dipakai."
             )
         return message
 
@@ -3598,6 +3677,11 @@ class HarnessSession:
             return f"Learnings graduated_tier0: {', '.join(ids) or '-'}"
         if action in {"evict"}:
             ids = self.memory_store.evict_stale()
+            ids.extend(
+                item
+                for item in self.memory_store.evict_changed_dependencies()
+                if item not in ids
+            )
             self._refresh_jit_store()
             return f"Learnings archived: {', '.join(ids) or '-'}"
         pending = self.memory_store.pending()
@@ -4624,7 +4708,86 @@ class HarnessSession:
                 return normalize_error(signature)
         return None
 
-    def _process_tool_calls(self, tool_calls: list[dict[str, Any]]) -> None:
+    async def _execute_multi_agent_tool_async(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        current_epoch: int,
+    ) -> str:
+        from delta_harness.multi_agent import MultiAgentOrchestrator
+
+        orchestrator = getattr(self, "_multi_agent_orchestrator", None)
+        if orchestrator is None:
+            orchestrator = MultiAgentOrchestrator(
+                conn=self.conn,
+                session_id=self.session_id,
+                workspace=self.workspace,
+                vault=self.vault,
+                config=self.config,
+                client=self.client,
+                path_guard=self.path_guard,
+                task_id=self.task_id,
+                parent_task_id=self.task_id,
+                role=self.lane,
+            )
+            self._multi_agent_orchestrator = orchestrator
+        else:
+            orchestrator.client = self.client
+            orchestrator.task_id = self.task_id
+            orchestrator.role = self.lane
+        if name == "spawn_subagent":
+            task_text = _arg_str(arguments, "task")
+            assert task_text is not None
+            agent_name = _arg_str(arguments, "agent", required=False) or "worker"
+            raw_context = arguments.get("context")
+            if raw_context is not None and not isinstance(raw_context, Mapping):
+                raise ToolError(
+                    "context must be an object", code="invalid_arguments"
+                )
+            record = await orchestrator.spawn_subagent(
+                task_text, agent=agent_name, context=dict(raw_context or {})
+            )
+            # Wait for the worker inside this turn: process_message runs one
+            # asyncio loop per user turn, so background tasks from a previous
+            # loop would be cancelled.  Artifacts are persisted for a later
+            # merge_artifacts call.
+            final = await orchestrator.wait(record["task_id"])
+            return json.dumps(
+                {
+                    "task_id": final.get("task_id", record["task_id"]),
+                    "status": final.get("status", record["status"]),
+                    "assigned_agent": final.get(
+                        "assigned_agent", record["assigned_agent"]
+                    ),
+                    "artifacts": sorted(
+                        (final.get("artifacts") or record.get("artifacts") or {}).keys()
+                    ),
+                    "summary": final.get("summary", ""),
+                    "error": final.get("error"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        if name == "merge_artifacts":
+            task_id_arg = _arg_str(arguments, "task_id")
+            assert task_id_arg is not None
+            strategy = (
+                _arg_str(arguments, "strategy", required=False)
+                or "fail_on_conflict"
+            )
+            # Workers spawned via the sync execute_tool_call path (and workers
+            # persisted before a resume) are not in this orchestrator's
+            # in-memory task map; their artifacts live in agent_tasks/disk and
+            # are loaded lazily by merge().
+            await orchestrator.wait(task_id_arg)
+            result = orchestrator.merge(task_id_arg, strategy=strategy)
+            return json.dumps(result, ensure_ascii=False, sort_keys=True)
+        raise ToolError(
+            f"tool {name!r} is not implemented in multi-agent mode",
+            code="not_implemented",
+        )
+
+    async def _process_tool_calls(self, tool_calls: list[dict[str, Any]]) -> None:
         current_epoch = self._current_epoch()
         with collect_precompile_metrics() as precompile_metrics:
             for call in tool_calls:
@@ -4681,20 +4844,30 @@ class HarnessSession:
                                 raise ToolError(
                                     warnings[0], code="tier0_learning"
                                 )
-                        result = execute_tool_call(
-                            name,
-                            arguments,
-                            path_guard=self.path_guard,
-                            vault=self.vault,
-                            conn=self.conn,
-                            session_id=self.session_id,
-                            config=self.config,
-                            workspace=self.workspace,
-                            confirm_fn=self.confirm_fn,
-                            epoch_number=current_epoch,
-                            lane=self.lane,
-                            mode=self.active_mode,
-                        )
+                        if (
+                            self.active_mode == "multi-agent"
+                            and name in {"spawn_subagent", "merge_artifacts"}
+                        ):
+                            result = await self._execute_multi_agent_tool_async(
+                                name, arguments, current_epoch
+                            )
+                        else:
+                            result = execute_tool_call(
+                                name,
+                                arguments,
+                                path_guard=self.path_guard,
+                                vault=self.vault,
+                                conn=self.conn,
+                                session_id=self.session_id,
+                                config=self.config,
+                                workspace=self.workspace,
+                                confirm_fn=self.confirm_fn,
+                                epoch_number=current_epoch,
+                                lane=self.lane,
+                                mode=self.active_mode,
+                                task_id=self.task_id,
+                                client=self.client,
+                            )
                         text = self.vault.scrub(str(result)).text
                         tool_succeeded = True
                     except ToolError as exc:
@@ -5037,7 +5210,9 @@ class HarnessSession:
                 tool_calls_json=calls_scrubbed,
                 token_estimate=max(1, len(content_scrubbed.text) // 4),
             )
-            self._process_tool_calls(normalized_calls)
+            tool_outcome = self._process_tool_calls(normalized_calls)
+            if inspect.isawaitable(tool_outcome):
+                await tool_outcome
 
     def process_message(self, user_message: str) -> str:
         return asyncio.run(self.handle_user_message(user_message))
@@ -5224,7 +5399,11 @@ def _print_status(
     lines.extend(
         literal_key_warnings(cfg, config_path=path, workspace=resolved.workspace)
     )
-    console.print("\n".join(lines))
+    from delta_harness.auth import register_config_secrets
+
+    status_vault = LocalTokenVault()
+    register_config_secrets(cfg, status_vault)
+    console.print(status_vault.redact_registered("\n".join(lines)))
 
 
 @app.command("status")
@@ -5798,7 +5977,13 @@ def export_command(
     finally:
         conn.close()
 
-    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    from delta_harness.auth import register_config_secrets
+
+    vault = LocalTokenVault()
+    register_config_secrets(cfg, vault)
+    text = vault.redact_registered(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    )
     if output is not None:
         out_path = Path(output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -5908,7 +6093,10 @@ def usage_command(
     finally:
         conn.close()
 
+    from delta_harness.auth import register_config_secrets
+
     vault = LocalTokenVault()
+    register_config_secrets(cfg, vault)
     text = (
         usage_mod.format_usage_csv(report, vault=vault)
         if csv_output
@@ -6160,7 +6348,10 @@ def _root(
     mode: Optional[str] = typer.Option(
         None,
         "--mode",
-        help="Execution mode: coding or workflow (multi-agent nonaktif sampai FR-23).",
+        help=(
+            "Execution mode: coding or multi-agent "
+            "(workflow menunggu sandbox OS)."
+        ),
     ),
 ) -> None:
     """Start the DeltaHarness session."""

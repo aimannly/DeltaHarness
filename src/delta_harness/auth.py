@@ -29,6 +29,7 @@ __all__ = [
     "normalize_base_url",
     "resolve_auth_entry",
     "resolve_api_key_ref",
+    "register_config_secrets",
     "save_auth_credential",
     "approve_host",
 ]
@@ -204,6 +205,52 @@ def api_key_ref_kind(api_key_ref: Any) -> str:
     if text.startswith("{auth:") and text.endswith("}"):
         return "auth"
     return "literal" if text else "none"
+
+
+def register_config_secrets(
+    config: Mapping[str, Any] | None,
+    vault: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Register every user-owned provider key resolvable from *config* in *vault*.
+
+    BYOK Isolation: resolved secrets only live in memory on the vault so every
+    prompt/error/telemetry/export path that passes through that vault redacts
+    them.  Values are never returned, logged or written to SQLite here.  Missing
+    or unreadable references are ignored (best-effort scrubbing).
+    """
+    if not isinstance(config, Mapping) or vault is None:
+        return []
+    from delta_harness.providers import resolve_provider
+
+    providers = config.get("providers")
+    registered: list[str] = []
+    if isinstance(providers, Mapping) and providers:
+        for name in providers:
+            try:
+                spec = resolve_provider(config, str(name))
+                value = resolve_api_key_ref(
+                    spec.api_key_ref, base_url=spec.base_url, env=env
+                )
+            except Exception:
+                continue
+            if value:
+                try:
+                    vault.register_secret(value)
+                    registered.append(str(name))
+                except Exception:
+                    pass
+    else:
+        environ = env if env is not None else os.environ
+        legacy = environ.get("NINE_ROUTER_API_KEY")
+        if legacy and legacy.strip():
+            try:
+                vault.register_secret(legacy.strip())
+                registered.append("9router")
+            except Exception:
+                pass
+    return registered
 
 
 # --- Host approvals (global, bound to project+provider+origin) -------------

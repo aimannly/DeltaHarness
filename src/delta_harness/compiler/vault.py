@@ -1069,6 +1069,17 @@ class LocalTokenVault:
             self._next_id = max_id + 1
         return self._next_id
 
+    def redact_registered(self, text: str) -> str:
+        """Replace only registered secret values, leaving heuristics untouched.
+
+        Used for structured exports that must preserve hashes/content hashes.
+        """
+        raw = str(text)
+        for secret in sorted(self._secrets.values(), key=len, reverse=True):
+            if secret:
+                raw = raw.replace(secret, self._placeholders.get(secret, "[REDACTED]"))
+        return raw
+
     def scrub_env(self, env: Mapping[str, str]) -> dict[str, str]:
         """Return a copy of *env* without any registered secret values."""
         if not self._secrets:

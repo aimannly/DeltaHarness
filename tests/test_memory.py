@@ -15,6 +15,8 @@ from delta_harness.compiler.memory import (
     MemoryStore,
     bound_checkpoint_text,
     classify_learning,
+    dependency_version_changed,
+    parse_dependency_constraint,
     render_checkpoint_blocks,
     write_checkpoint_file,
 )
@@ -321,6 +323,90 @@ def test_learnings_view_requires_explicit_approval(tmp_path: Path) -> None:
     )
     assert prompts and "AGENT_LEARNINGS.md" in prompts[0]
     assert "view test" in content.text
+
+
+def test_dependency_version_change_parsing_and_eviction(tmp_path: Path) -> None:
+    assert parse_dependency_constraint("httpx>=0.27, <1.0 | hits:3") == (
+        "httpx",
+        [(">=", "0.27"), ("<", "1.0")],
+    )
+    assert parse_dependency_constraint("dep:PyTest>=9.0") == (
+        "pytest",
+        [(">=", "9.0")],
+    )
+    assert parse_dependency_constraint("httpx") == ("httpx", [])
+    assert parse_dependency_constraint("bad constraint!") is None
+
+    assert dependency_version_changed("httpx>=0.27", {"httpx": "0.27.0"}) is False
+    assert dependency_version_changed("httpx>=0.27,<1.0", {"httpx": "0.28.1"}) is False
+    assert dependency_version_changed("httpx>=0.27", {"httpx": "0.26.9"}) is True
+    assert dependency_version_changed("httpx>=0.27,<1.0", {"httpx": "1.0.0"}) is True
+    assert dependency_version_changed("httpx~=0.27", {"httpx": "0.27.5"}) is False
+    assert dependency_version_changed("httpx~=0.27", {"httpx": "0.28.0"}) is False
+    assert dependency_version_changed("httpx~=0.27.0", {"httpx": "0.28.0"}) is True
+    assert dependency_version_changed("httpx~=0.27.0", {"httpx": "0.27.9"}) is False
+    assert dependency_version_changed("httpx==0.27.*", {"httpx": "0.27.4"}) is False
+    assert dependency_version_changed("httpx==0.27.*", {"httpx": "0.28.0"}) is True
+    assert dependency_version_changed("unknown-package>=1.0", {}) is False
+    assert dependency_version_changed("not a constraint", {}) is False
+
+    store = make_store(tmp_path)
+    dep_row = store.record_hit(
+        "AssertionError: httpx timeout",
+        dep_constraint="httpx>=0.27",
+    )
+    dep_row = store.record_hit(
+        "AssertionError: httpx timeout",
+        dep_constraint="httpx>=0.27",
+    )
+    store.approve(str(dep_row["learning_id"]))
+    plain_row = store.record_hit("AssertionError: unrelated rule")
+    store.approve(str(plain_row["learning_id"]))
+    hot_path = tmp_path / "ws" / "AGENT_LEARNINGS.md"
+    assert "httpx timeout" in hot_path.read_text(encoding="utf-8")
+
+    # Still matching version: nothing archived.
+    assert (
+        store.evict_changed_dependencies(versions={"httpx": "0.27.2"}) == []
+    )
+    # Unknown package: fail-open, keep active.
+    assert (
+        store.evict_changed_dependencies(versions={"other": "1.0"}) == []
+    )
+    archived = store.evict_changed_dependencies(versions={"httpx": "0.26.0"})
+    assert archived == [str(dep_row["learning_id"])]
+    statuses = {
+        row["learning_id"]: row["tier_status"]
+        for row in store.conn.execute(
+            "SELECT learning_id, tier_status FROM agent_learnings"
+        )
+    }
+    assert statuses[str(dep_row["learning_id"])] == "archived"
+    assert statuses[str(plain_row["learning_id"])] == "hot_md"
+    hot_text = hot_path.read_text(encoding="utf-8")
+    assert "httpx timeout" not in hot_text
+    assert "unrelated rule" in hot_text
+
+    # Rule-line fallback when dep_constraint column is NULL still detects dep.
+    store.conn.execute("DELETE FROM agent_learnings")
+    store.conn.commit()
+    fallback = store.record_hit(
+        "AssertionError: fallback rule",
+        dep_constraint="pytest>=9.0",
+    )
+    fallback = store.record_hit(
+        "AssertionError: fallback rule",
+        dep_constraint="pytest>=9.0",
+    )
+    store.approve(str(fallback["learning_id"]))
+    store.conn.execute(
+        "UPDATE agent_learnings SET dep_constraint = NULL WHERE learning_id = ?",
+        (str(fallback["learning_id"]),),
+    )
+    store.conn.commit()
+    assert store.evict_dependency_changes(versions={"pytest": "8.0"}) == [
+        str(fallback["learning_id"])
+    ]
 
 
 def test_memory_roi_guard_downgrades_top_k_above_three_percent() -> None:

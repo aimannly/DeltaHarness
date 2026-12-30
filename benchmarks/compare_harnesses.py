@@ -296,6 +296,24 @@ def build_delta_command(
     ]
 
 
+def build_delta_scenario_d_command(
+    config_path: str | Path,
+    workspace: str | Path,
+    model_id: str,
+) -> list[str]:
+    """Command for Scenario D: two sessions with /handoff via worker_free."""
+    return [
+        sys.executable,
+        str(BENCH_DIR / "scenario_d_driver.py"),
+        "--config",
+        str(config_path),
+        "--workspace",
+        str(workspace),
+        "--model",
+        model_id,
+    ]
+
+
 def build_opencode_command(
     binary: str | Path, prompt: str, model_id: str
 ) -> list[str]:
@@ -680,14 +698,24 @@ def run_harness(
     timeout_sec: float = 600.0,
     opencode_toolchain: OpencodeToolchain | None = None,
     tools_dir: str | Path | None = None,
+    scenario: str | None = None,
+    followup_prompt: str | None = None,
 ) -> HarnessOutcome:
     root = Path(workspace).resolve()
     started = time.perf_counter()
     try:
         if harness == HARNESS_DELTA:
             _, config_path, _ = build_delta_config(config, root)
-            command = build_delta_command(config_path, prompt, model_id)
+            if str(scenario or "").upper() == "D":
+                command = build_delta_scenario_d_command(
+                    config_path, root, model_id
+                )
+            else:
+                command = build_delta_command(config_path, prompt, model_id)
             env = _live_process_env()
+            if str(scenario or "").upper() == "D":
+                env["DELTA_BENCH_PROMPT1"] = prompt
+                env["DELTA_BENCH_PROMPT2"] = str(followup_prompt or prompt)
             src = str(SRC)
             existing_pythonpath = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = (
@@ -708,9 +736,19 @@ def run_harness(
             config_path = write_opencode_config(
                 root, config, model_id, harness, plugin_dir=plugin_dir
             )
-            command = build_opencode_command(
-                opencode_toolchain.binary, prompt, model_id
-            )
+            if str(scenario or "").upper() == "D":
+                combined = (
+                    f"{prompt}\n\nAfter finishing this phase, summarize the "
+                    "progress and continue in a fresh session from that summary.\n\n"
+                    f"{str(followup_prompt or prompt)}"
+                )
+                command = build_opencode_command(
+                    opencode_toolchain.binary, combined, model_id
+                )
+            else:
+                command = build_opencode_command(
+                    opencode_toolchain.binary, prompt, model_id
+                )
             env = _opencode_command_env(root, config_path, tools_dir)
         else:
             raise ValueError(f"unknown harness: {harness!r}")

@@ -64,7 +64,7 @@ def _full_rows(
     config: dict[str, Any],
     *,
     runs: int = 10,
-    scenarios: tuple[str, ...] = ("A", "B", "C"),
+    scenarios: tuple[str, ...] = scenarios_mod.SCENARIOS,
     harnesses: tuple[str, ...] = HARNESSES,
     mode: str = "live",
     failing: set[tuple[str, str, int]] | None = None,
@@ -75,7 +75,7 @@ def _full_rows(
         HARNESS_OPENCODE_PLAIN: (12000, 2000, 400),
         HARNESS_OPENCODE_DCP: (8000, 1500, 300),
     }
-    tests_by_scenario = {"A": 3, "B": 4, "C": 3}
+    tests_by_scenario = {"A": 3, "B": 4, "C": 3, "D": 5}
     rows: list[dict[str, Any]] = []
     for scenario in scenarios:
         tests_total = tests_by_scenario[scenario]
@@ -121,6 +121,16 @@ def _full_rows(
                         "test_pass_rate": tests_passed / tests_total,
                         "task_passed": passed,
                         "task_pass_rate": 1.0 if passed else 0.0,
+                        "fixture_tampered": False,
+                        "fixture_tamper_details": [],
+                        "handoff_checked": (
+                            True
+                            if scenario == "D" and harness == HARNESS_DELTA
+                            else None
+                        ),
+                        "usage_report_matches_telemetry": (
+                            True if mode == "live" else None
+                        ),
                         "usage_status": "exact",
                         "input_tokens": input_tokens,
                         "cached_tokens": cached_tokens,
@@ -141,7 +151,7 @@ def _build_matrix_report(
     *,
     runs: int = 10,
     mode: str = "live",
-    scenarios: tuple[str, ...] = ("A", "B", "C"),
+    scenarios: tuple[str, ...] = scenarios_mod.SCENARIOS,
     harnesses: tuple[str, ...] = HARNESSES,
 ) -> dict[str, Any]:
     return report_mod.build_report(
@@ -440,8 +450,8 @@ def test_live_toolchain_preflight_rejects_wrong_versions(tmp_path: Path) -> None
 
 
 def test_fixture_scenarios_materialize_and_apply_solutions(tmp_path: Path) -> None:
-    assert set(scenarios_mod.SCENARIO_SPECS) == {"A", "B", "C"}
-    for scenario, expected_tests in (("A", 3), ("B", 4), ("C", 3)):
+    assert set(scenarios_mod.SCENARIO_SPECS) == {"A", "B", "C", "D"}
+    for scenario, expected_tests in (("A", 3), ("B", 4), ("C", 3), ("D", 5)):
         spec = scenarios_mod.get_scenario_spec(scenario)
         assert spec.expected_tests == expected_tests
         workspace = scenarios_mod.materialize_scenario(
@@ -452,6 +462,12 @@ def test_fixture_scenarios_materialize_and_apply_solutions(tmp_path: Path) -> No
         if scenario == "B":
             assert len(spec.solution_files) == 4
             assert "shop/formatting.py" in spec.solution_files
+        elif scenario == "D":
+            assert len(spec.solution_files) == 2
+            assert spec.followup_prompt
+            assert spec.requires_handoff is True
+            assert (workspace / "AGENT_LEARNINGS.md").is_file()
+            assert "AGENTS_CHECKPOINT.md" not in spec.files
         else:
             assert len(spec.solution_files) == 1
         if scenario == "C":
@@ -476,10 +492,16 @@ def test_fixture_scenario_prompts_include_identical_test_file_rules() -> None:
         "Change only application source files. The grader runs the original "
         "tests after you finish."
     )
-    for scenario in ("A", "B", "C"):
+    for scenario in ("A", "B", "C", "D"):
         prompt = scenarios_mod.get_scenario_spec(scenario).prompt
         assert prompt.count(rule) == 1
         assert prompt.endswith(rule)
+        spec = scenarios_mod.get_scenario_spec(scenario)
+        if scenario == "D":
+            assert spec.followup_prompt.count(rule) == 1
+            assert spec.followup_prompt.endswith(rule)
+            assert "AGENTS_CHECKPOINT.md" in spec.followup_prompt
+            assert "AGENT_LEARNINGS.md" in spec.followup_prompt
 
 
 def test_run_fixture_tests_executes_real_pytest_and_detects_fix(
@@ -506,6 +528,23 @@ def test_run_fixture_tests_executes_real_pytest_and_detects_fix(
     assert after.task_passed is True
     assert after.test_pass_rate == pytest.approx(1.0)
     assert "3 passed" in after.output_tail
+
+
+def test_run_fixture_tests_scenario_d_has_five_tests_and_solution_passes(
+    tmp_path: Path,
+) -> None:
+    workspace = scenarios_mod.materialize_scenario("D", tmp_path / "handoff")
+    before = scenarios_mod.run_fixture_tests(workspace, scenario="D")
+    assert before.executed is True
+    assert before.tests_total == 5
+    assert before.tests_failed == 2
+    assert before.task_passed is False
+    scenarios_mod.apply_mock_solution("D", workspace)
+    after = scenarios_mod.run_fixture_tests(workspace, scenario="D")
+    assert after.returncode == 0
+    assert after.tests_total == 5
+    assert after.tests_passed == 5
+    assert after.task_passed is True
 
 
 def test_fixture_integrity_restores_tests_and_config_and_removes_added_files(
@@ -1317,6 +1356,129 @@ def test_run_harness_opencode_plain_and_dcp_commands(
     assert dcp_home.name.endswith("-opencode-home")
 
 
+def test_run_harness_scenario_d_drives_two_sessions_and_opencode_combined_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config()
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+    tools_dir = tmp_path / "tools"
+    plugin_dir = tools_dir / "node_modules" / "@tarquinen" / "opencode-dcp"
+    plugin_dir.mkdir(parents=True)
+    toolchain = harnesses_mod.OpencodeToolchain(
+        binary=tools_dir / "opencode.exe",
+        version=OPENCODE_VERSION,
+        plugin_version=DCP_PLUGIN_VERSION,
+        plugin_dir=plugin_dir,
+    )
+    followup = "continue in a new session"
+    captured: list[dict[str, Any]] = []
+
+    def fake_run(cmd, *, cwd=None, env=None, timeout=None):
+        captured.append(
+            {"cmd": list(cmd), "cwd": cwd, "env": dict(env or {}), "timeout": timeout}
+        )
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr(harnesses_mod, "_run_process", fake_run)
+
+    delta_ws = tmp_path / "delta-d"
+    delta_ws.mkdir()
+    outcome = harnesses_mod.run_harness(
+        HARNESS_DELTA,
+        delta_ws,
+        "phase one",
+        config=config,
+        model_id=EXEC_MODEL,
+        scenario="D",
+        followup_prompt=followup,
+    )
+    assert outcome.executed is True and outcome.returncode == 0
+    assert captured[0]["cmd"] == harnesses_mod.build_delta_scenario_d_command(
+        delta_ws / "harness.config.json", delta_ws.resolve(), EXEC_MODEL
+    )
+    assert captured[0]["cmd"][1].endswith("scenario_d_driver.py")
+    assert captured[0]["env"]["DELTA_BENCH_PROMPT1"] == "phase one"
+    assert captured[0]["env"]["DELTA_BENCH_PROMPT2"] == followup
+
+    opencode_ws = tmp_path / "opencode-d"
+    opencode_ws.mkdir()
+    outcome2 = harnesses_mod.run_harness(
+        HARNESS_OPENCODE_PLAIN,
+        opencode_ws,
+        "phase one",
+        config=config,
+        model_id=EXEC_MODEL,
+        opencode_toolchain=toolchain,
+        tools_dir=tools_dir,
+        scenario="D",
+        followup_prompt=followup,
+    )
+    assert outcome2.executed is True and outcome2.returncode == 0
+    last_arg = captured[1]["cmd"][-1]
+    assert "phase one" in last_arg
+    assert followup in last_arg
+    assert "fresh session" in last_arg
+
+
+def test_scenario_d_driver_runs_handoff_between_two_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scenario_d_driver as driver_mod
+
+    events: list[str] = []
+    created: list[str] = []
+
+    class _FakeSession:
+        last_turn_failed = False
+
+        def __init__(self, *, session_id: str = "", **_kwargs: Any) -> None:
+            self.session_id = session_id
+            created.append(session_id)
+            events.append(f"init:{session_id}")
+
+        def process_message(self, prompt: str) -> str:
+            events.append(f"message:{self.session_id}:{prompt}")
+            return "ok"
+
+        def process_handoff(self) -> str:
+            events.append(f"handoff:{self.session_id}")
+            checkpoint = tmp_path / "driver-ws" / "AGENTS_CHECKPOINT.md"
+            checkpoint.write_text("## Goal Aktif\n- fixed pricing\n", encoding="utf-8")
+            return "handoff written"
+
+        def close(self) -> None:
+            events.append(f"close:{self.session_id}")
+
+    monkeypatch.setattr(driver_mod, "HarnessSession", _FakeSession)
+    monkeypatch.setattr(driver_mod, "load_config", lambda path: {"ok": True})
+    driver_ws = tmp_path / "driver-ws"
+    driver_ws.mkdir()
+    monkeypatch.setenv("DELTA_BENCH_PROMPT1", "phase one")
+    monkeypatch.setenv("DELTA_BENCH_PROMPT2", "phase two")
+    code = driver_mod.main(
+        [
+            "--config",
+            str(tmp_path / "cfg.json"),
+            "--workspace",
+            str(driver_ws),
+            "--model",
+            EXEC_MODEL,
+        ]
+    )
+    assert code == 0
+    assert created == ["S-bench-d-phase1", "S-bench-d-phase2"]
+    assert events == [
+        "init:S-bench-d-phase1",
+        "message:S-bench-d-phase1:phase one",
+        "handoff:S-bench-d-phase1",
+        "close:S-bench-d-phase1",
+        "init:S-bench-d-phase2",
+        "message:S-bench-d-phase2:phase two",
+        "close:S-bench-d-phase2",
+    ]
+    assert (driver_ws / "AGENTS_CHECKPOINT.md").is_file()
+
+
 def test_run_harness_timeout_returns_structured_outcome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1458,7 +1620,7 @@ def test_report_normalizes_timed_out_rows_to_task_failed(
 # --- Mock mode (offline, non-Gate) ------------------------------------------
 
 
-def test_mock_mode_runs_full_90_matrix_offline_and_is_never_gate(
+def test_mock_mode_runs_full_120_matrix_offline_and_is_never_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv(API_KEY_ENV, raising=False)
@@ -1482,7 +1644,7 @@ def test_mock_mode_runs_full_90_matrix_offline_and_is_never_gate(
         harness_runner=forbidden,
         toolchain_resolver=forbidden,
     )
-    assert calls == ["A", "B", "C"]
+    assert calls == ["A", "B", "C", "D"]
     assert report["run_id"] == "mock-full"
     assert report["mode"] == "mock"
     assert report["gate_valid"] is False
@@ -1491,15 +1653,15 @@ def test_mock_mode_runs_full_90_matrix_offline_and_is_never_gate(
     assert any("mock mode is smoke-only" in item for item in report["gate_blockers"])
     spec = report["spec"]
     assert spec["runs_per_cell"] == 10
-    assert spec["scenarios"] == ["A", "B", "C"]
+    assert spec["scenarios"] == ["A", "B", "C", "D"]
     assert spec["harnesses"] == list(HARNESSES)
-    assert spec["total_expected_runs"] == 90
+    assert spec["total_expected_runs"] == 120
     assert spec["pass_rate_source"] == "real_pytest"
     assert spec["opencode_version"] == "2.6.4"
     assert spec["dcp_plugin"] == "@tarquinen/opencode-dcp@3.2.2"
 
     rows = report["results"]
-    assert len(rows) == 90
+    assert len(rows) == 120
     assert all(row["mode"] == "mock" for row in rows)
     assert all(row["harness_executed"] is False for row in rows)
     assert all(row["harness_returncode"] is None for row in rows)
@@ -1517,31 +1679,34 @@ def test_mock_mode_runs_full_90_matrix_offline_and_is_never_gate(
         "runs": 0,
     }
     assert report["dcp_summary"] == {
-        "runs": 30,
+        "runs": 40,
         "plugin_loaded_runs": 0,
         "plugin_not_loaded_runs": 0,
-        "plugin_status_unknown_runs": 30,
+        "plugin_status_unknown_runs": 40,
         "pruned_runs": 0,
         "not_pruned_runs": 0,
-        "prune_status_unknown_runs": 30,
+        "prune_status_unknown_runs": 40,
         "prune_tokens_est_total": 0,
     }
     table = report_mod.format_table(report)
-    assert "dcp_evidence: plugin_loaded_runs=0/30" in table
-    assert "plugin_status_unknown=30" in table
-    assert "prune_status_unknown=30" in table
+    assert "dcp_evidence: plugin_loaded_runs=0/40" in table
+    assert "plugin_status_unknown=40" in table
+    assert "prune_status_unknown=40" in table
     aggregate = report["aggregate"]
-    assert aggregate["runs"] == 90
+    assert aggregate["runs"] == 120
     assert aggregate["runs_executed"] == 0
-    assert aggregate["tests_executed_runs"] == 90
+    assert aggregate["tests_executed_runs"] == 120
     assert aggregate["runs"] == aggregate["expected_runs"]
     for harness in HARNESSES:
-        assert aggregate["by_harness"][harness]["runs"] == 30
-        for scenario in ("A", "B", "C"):
+        assert aggregate["by_harness"][harness]["runs"] == 40
+        for scenario in ("A", "B", "C", "D"):
             cell = aggregate["by_cell"][f"{harness}:{scenario}"]
             assert cell["runs"] == 10
             assert cell["tests_executed_runs"] == 10
             assert cell["task_pass_rate"] == pytest.approx(1.0)
+    assert report["gate_version"] == "v0.4"
+    assert report["gate"]["gate_version"] == "v0.4"
+    assert report["gate_versions"]["v0.1"]["gate_valid"] is False
 
 
 def test_mock_mode_redacts_secret_from_failure_output(
@@ -1702,6 +1867,128 @@ def test_live_run_orchestrates_isolated_workspaces_and_usage(
     assert rows[HARNESS_OPENCODE_DCP]["dcp_pruned"] is False
     assert rows[HARNESS_OPENCODE_PLAIN]["dcp_plugin_loaded"] is None
     assert rows[HARNESS_DELTA]["dcp_pruned"] is None
+
+
+def test_live_run_scenario_d_records_handoff_and_usage_report_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import date
+
+    from delta_harness.compiler.memory import render_checkpoint_blocks
+    from delta_harness.ledger import db
+
+    monkeypatch.setenv(API_KEY_ENV, "unit-test-router-token")
+    config = _config()
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def fake_harness_runner(
+        harness,
+        workspace,
+        prompt,
+        *,
+        config,
+        model_id,
+        timeout_sec,
+        opencode_toolchain,
+        tools_dir,
+        **kwargs: Any,
+    ):
+        seen_kwargs.append({"harness": harness, **kwargs})
+        ws = Path(workspace)
+        if harness == HARNESS_DELTA:
+            usage_db = ws / ".delta_harness" / "global_usage.db"
+            db.init_global_usage_db(usage_db)
+            conn = db.connect(usage_db)
+            try:
+                db.insert_usage_event(
+                    conn,
+                    request_id="req-live-d",
+                    project_hash="proj",
+                    session_id="S-live-d",
+                    execution_mode="coding",
+                    agent_tier="executor",
+                    provider="kenari",
+                    model_id=model_id,
+                    input_tokens=2000,
+                    cached_tokens=500,
+                    output_tokens=80,
+                    usage_status="exact",
+                    recorded_date=date.today().isoformat(),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            (ws / "AGENTS_CHECKPOINT.md").write_text(
+                render_checkpoint_blocks(
+                    goal="continue",
+                    done=["phase 1"],
+                    blockers=[],
+                    files=["app/pricing.py"],
+                    next_step="phase 2",
+                ),
+                encoding="utf-8",
+            )
+            stdout = ""
+        else:
+            stdout = json.dumps(
+                {
+                    "type": "step_finish",
+                    "part": {
+                        "type": "step_finish",
+                        "tokens": {
+                            "input": 3000,
+                            "output": 50,
+                            "cache": {"read": 200, "write": 0},
+                        },
+                    },
+                }
+            )
+        return harnesses_mod.HarnessOutcome(
+            executed=True,
+            returncode=0,
+            timed_out=False,
+            duration_ms=15,
+            stdout=stdout,
+            stderr="",
+        )
+
+    def fake_toolchain_resolver(tools_dir, *, opencode_bin=None, npm_bin=None):
+        plugin_dir = (
+            Path(tools_dir) / "node_modules" / "@tarquinen" / "opencode-dcp"
+        )
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        return harnesses_mod.OpencodeToolchain(
+            binary=Path(tools_dir) / "opencode.exe",
+            version=OPENCODE_VERSION,
+            plugin_version=DCP_PLUGIN_VERSION,
+            plugin_dir=plugin_dir,
+        )
+
+    report = bench.run_benchmark(
+        config_path=CONFIG_PATH,
+        mock=False,
+        runs=1,
+        scenarios=["D"],
+        run_id="live-d",
+        timeout_sec=30.0,
+        tools_dir=tmp_path / "tools",
+        harness_runner=fake_harness_runner,
+        test_runner=lambda workspace, *, scenario=None, **kwargs: _fake_test_outcome(
+            scenario
+        ),
+        toolchain_resolver=fake_toolchain_resolver,
+    )
+    assert len(report["results"]) == 3
+    rows = {row["harness"]: row for row in report["results"]}
+    delta = rows[HARNESS_DELTA]
+    assert delta["handoff_checked"] is True
+    assert delta["usage_report_matches_telemetry"] is True
+    assert delta["input_tokens"] == 2000
+    assert rows[HARNESS_OPENCODE_PLAIN]["handoff_checked"] is None
+    assert rows[HARNESS_OPENCODE_PLAIN]["usage_report_matches_telemetry"] is None
+    for item in seen_kwargs:
+        assert item["scenario"] == "D"
+        assert item["followup_prompt"] == scenarios_mod.get_scenario_spec("D").followup_prompt
 
 
 def test_live_run_interleaves_harnesses_per_run_and_isolates_homes(
@@ -2265,10 +2552,154 @@ def test_main_mock_cli_keep_workspaces_persists_artifacts(
     assert workspace.is_dir()
 
 
-def test_gate_valid_full_live_matrix_with_real_semantics() -> None:
+def test_scenario_d_handoff_and_usage_report_evidence_helpers(
+    tmp_path: Path,
+) -> None:
+    from datetime import date
+
+    from delta_harness.compiler.memory import render_checkpoint_blocks
+    from delta_harness.ledger import db
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    assert bench._delta_handoff_evidence(workspace, "C") is None
+    assert bench._delta_handoff_evidence(workspace, "D") is False
+    workspace_checkpoint = workspace / "AGENTS_CHECKPOINT.md"
+    workspace_checkpoint.write_text(
+        render_checkpoint_blocks(
+            goal="Selesaikan Skenario D",
+            done=["fix pricing"],
+            blockers=[],
+            files=["app/pricing.py"],
+            next_step="fix shipping",
+        ),
+        encoding="utf-8",
+    )
+    assert bench._delta_handoff_evidence(workspace, "D") is True
+    workspace_checkpoint.write_text("## Goal Aktif\n- incomplete\n", encoding="utf-8")
+    assert bench._delta_handoff_evidence(workspace, "D") is False
+
+    usage_db = tmp_path / "usage.db"
+    db.init_global_usage_db(usage_db)
+    conn = db.connect(usage_db)
+    try:
+        db.insert_usage_event(
+            conn,
+            request_id="req-d-1",
+            project_hash="proj",
+            session_id="S-d",
+            execution_mode="coding",
+            agent_tier="executor",
+            provider="kenari",
+            model_id=EXEC_MODEL,
+            input_tokens=1000,
+            cached_tokens=200,
+            output_tokens=50,
+            usage_status="exact",
+            recorded_date=date.today().isoformat(),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    config = _config()
+    matching = {
+        "usage_status": "exact",
+        "input_tokens": 1000,
+        "cached_tokens": 200,
+        "output_tokens": 50,
+    }
+    assert bench._usage_report_matches_telemetry(usage_db, config, matching) is True
+    mismatch = dict(matching, input_tokens=999)
+    assert bench._usage_report_matches_telemetry(usage_db, config, mismatch) is False
+    assert (
+        bench._usage_report_matches_telemetry(
+            usage_db, config, {"usage_status": "mock_synthetic"}
+        )
+        is None
+    )
+    assert (
+        bench._usage_report_matches_telemetry(
+            tmp_path / "missing.db", config, matching
+        )
+        is False
+    )
+
+
+def test_gate_v04_full_matrix_passes_and_requires_d_handoff_and_usage_match() -> None:
     config = _config()
     rows = _full_rows(config, runs=10)
     report = _build_matrix_report(config, rows, runs=10)
+    assert report["gate_version"] == "v0.4"
+    assert report["gate"]["gate_version"] == "v0.4"
+    assert report["gate"]["gate_valid"] is True
+    assert report["gate"]["gate_passed"] is True
+    assert report["gate"]["status"] == "passed"
+    assert "v0.1" in report["gate_versions"]
+    assert report["gate_versions"]["v0.1"]["gate_valid"] is True
+    assert report["gate_versions"]["v0.1"]["gate_version"] == "v0.1"
+    criteria = report["gate"]["criteria"]
+    assert criteria["task_pass_rate_a_to_d"]["passed"] is True
+    assert criteria["task_pass_rate_a_to_d"]["scenario_D_handoff_checked"] is True
+    assert criteria["usage_report_matches_telemetry"]["passed"] is True
+    by_scenario = criteria["task_pass_rate_a_to_d"]["by_scenario"]
+    assert set(by_scenario) == {"A", "B", "C", "D"}
+    assert by_scenario["D"]["runs"] == 30
+    assert by_scenario["D"]["task_failed"] == 0
+
+    # Missing handoff evidence for Delta D invalidates Gate v0.4.
+    no_handoff_rows = [dict(row) for row in rows]
+    for row in no_handoff_rows:
+        if row["scenario"] == "D" and row["harness"] == HARNESS_DELTA:
+            row["handoff_checked"] = False
+            break
+    no_handoff = _build_matrix_report(config, no_handoff_rows, runs=10)
+    assert no_handoff["gate_valid"] is False
+    assert any(
+        "scenario D handoff evidence is missing" in item
+        for item in no_handoff["gate_blockers"]
+    )
+    assert no_handoff["gate_versions"]["v0.1"]["gate_valid"] is True
+
+    # Usage report mismatch invalidates Gate v0.4.
+    mismatch_rows = [dict(row) for row in rows]
+    for row in mismatch_rows:
+        if row["harness"] == HARNESS_DELTA and row["scenario"] == "A":
+            row["usage_report_matches_telemetry"] = False
+            break
+    mismatch = _build_matrix_report(config, mismatch_rows, runs=10)
+    assert mismatch["gate_valid"] is False
+    assert any(
+        "usage report totals do not match raw telemetry" in item
+        for item in mismatch["gate_blockers"]
+    )
+
+    # Legacy Gate v0.1 can still evaluate the A-C subset of an A-D report.
+    legacy = report_mod.evaluate_gate(report, gate_version="v0.1")
+    assert legacy["gate_version"] == "v0.1"
+    assert legacy["gate_valid"] is True
+    assert legacy["gate_passed"] is True
+
+    # A v0.4 report with D not required as cost winner still must have D rows.
+    subset = _build_matrix_report(
+        config,
+        _full_rows(config, runs=10, scenarios=("A", "B", "C")),
+        runs=10,
+        scenarios=("A", "B", "C"),
+    )
+    subset_v04 = report_mod.evaluate_gate(subset, gate_version="v0.4")
+    assert subset_v04["gate_valid"] is False
+    assert any(
+        "scenarios must be" in item for item in subset_v04["blockers"]
+    )
+
+
+def test_gate_valid_full_live_matrix_with_real_semantics() -> None:
+    config = _config()
+    legacy_scenarios = ("A", "B", "C")
+    rows = _full_rows(config, runs=10, scenarios=legacy_scenarios)
+    report = _build_matrix_report(
+        config, rows, runs=10, scenarios=legacy_scenarios
+    )
     assert report["gate_valid"] is True
     assert report["gate_passed"] is True
     assert report["gate_status"] == "passed"
@@ -2324,7 +2755,8 @@ def test_gate_valid_full_live_matrix_with_real_semantics() -> None:
 
 def test_gate_rejects_dcp_rows_without_load_or_prune_evidence() -> None:
     config = _config()
-    unloaded_rows = _full_rows(config, runs=10)
+    legacy_scenarios = ("A", "B", "C")
+    unloaded_rows = _full_rows(config, runs=10, scenarios=legacy_scenarios)
     unloaded_row = next(
         row
         for row in unloaded_rows
@@ -2333,7 +2765,9 @@ def test_gate_rejects_dcp_rows_without_load_or_prune_evidence() -> None:
         and row["run_index"] == 1
     )
     unloaded_row["dcp_plugin_loaded"] = False
-    unloaded_report = _build_matrix_report(config, unloaded_rows, runs=10)
+    unloaded_report = _build_matrix_report(
+        config, unloaded_rows, runs=10, scenarios=legacy_scenarios
+    )
     assert unloaded_report["gate_valid"] is False
     assert unloaded_report["gate_status"] == "invalid"
     assert unloaded_report["gate"]["gate_valid"] is False
@@ -2342,7 +2776,7 @@ def test_gate_rejects_dcp_rows_without_load_or_prune_evidence() -> None:
         for item in unloaded_report["gate_blockers"]
     )
 
-    unknown_rows = _full_rows(config, runs=10)
+    unknown_rows = _full_rows(config, runs=10, scenarios=legacy_scenarios)
     unknown_row = next(
         row
         for row in unknown_rows
@@ -2351,7 +2785,9 @@ def test_gate_rejects_dcp_rows_without_load_or_prune_evidence() -> None:
         and row["run_index"] == 2
     )
     unknown_row["dcp_pruned"] = None
-    unknown_report = _build_matrix_report(config, unknown_rows, runs=10)
+    unknown_report = _build_matrix_report(
+        config, unknown_rows, runs=10, scenarios=legacy_scenarios
+    )
     assert unknown_report["gate_valid"] is False
     assert unknown_report["gate_status"] == "invalid"
     assert any(
@@ -2451,8 +2887,8 @@ def test_gate_rejects_mock_and_incomplete_live_matrices() -> None:
     dropped = _build_matrix_report(config, full[:-1], runs=10)
     assert dropped["gate_valid"] is False
     blockers = " ".join(dropped["gate_blockers"])
-    assert "expected 90 result rows, got 89" in blockers
-    assert "cell opencode_dcp:C expected 10 runs, got 9" in blockers
+    assert "expected 120 result rows, got 119" in blockers
+    assert "cell opencode_dcp:D expected 10 runs, got 9" in blockers
 
     mixed = [dict(row) for row in full]
     mixed[0]["mode"] = "mock"
@@ -2482,6 +2918,21 @@ def test_gate_rejects_mock_and_incomplete_live_matrices() -> None:
     assert missing_scenario["gate_valid"] is False
     assert any(
         "scenarios must be" in item for item in missing_scenario["gate_blockers"]
+    )
+
+    # Subset of A-C is valid as legacy Gate v0.1, but not as Gate v0.4
+    # (which requires Scenario D).
+    missing_d = _build_matrix_report(
+        config,
+        _full_rows(config, runs=10, scenarios=("A", "B", "C")),
+        runs=10,
+        scenarios=("A", "B", "C"),
+    )
+    missing_d["gate_version"] = "v0.4"
+    missing_d_v04 = report_mod.evaluate_gate(missing_d, gate_version="v0.4")
+    assert missing_d_v04["gate_valid"] is False
+    assert any(
+        "scenarios must be" in item for item in missing_d_v04["blockers"]
     )
 
     subset_harnesses = (HARNESS_DELTA, HARNESS_OPENCODE_PLAIN)

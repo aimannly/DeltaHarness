@@ -1,9 +1,20 @@
 """Read-only web tools: websearch and webfetch with bounded, scrubbed output.
 
-Because DeltaHarness has no OS sandbox or network allowlist yet, both tools
-require explicit manual confirmation, scrub secrets from queries/URLs/responses,
-reject local/private/link-local destinations (SSRF guard), revalidate redirects,
-and bound response size/time.
+Both tools always require explicit manual confirmation *before* any DNS or HTTP
+activity.  In addition to the SSRF guard (public IP literals only, DNS results
+validated as public) the connection itself is pinned to the validated IP:
+
+* ``validate_web_url`` resolves the host once, rejects any non-public answer,
+  and returns the validated URL.
+* ``_PinnedTransport`` builds an ``httpx`` sync transport whose ``httpcore``
+  network backend opens TCP to one of the already validated addresses while
+  keeping the original hostname for the HTTP ``Host`` header and TLS SNI/cert
+  verification.  The OS resolver is never consulted again for that request,
+  closing the DNS-rebinding window between validation and connect.
+* An optional network allowlist (``tools.web.allowlist`` /
+  ``tools.network_allowlist`` / ``runtime.network_allowlist`` or per-tool
+  ``tools.websearch.allowlist`` / ``tools.webfetch.allowlist``) restricts which
+  hosts may be contacted at all.  It never weakens manual confirmation.
 """
 
 from __future__ import annotations
@@ -19,9 +30,11 @@ from html.parser import HTMLParser
 from typing import Any, Iterator
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
+import httpcore
 import httpx
 
 from delta_harness.compiler.vault import LocalTokenVault
+from delta_harness.providers import host_matches_allowlist, web_network_allowlist
 from delta_harness.tools.base import (
     ConfirmFn,
     ToolError,
@@ -30,7 +43,12 @@ from delta_harness.tools.base import (
     require_confirmation,
 )
 
-__all__ = ["websearch", "webfetch", "validate_web_url"]
+__all__ = [
+    "validate_web_url",
+    "validate_web_allowlist",
+    "webfetch",
+    "websearch",
+]
 
 DEFAULT_SEARCH_ENDPOINT = "https://html.duckduckgo.com/html/"
 DEFAULT_TIMEOUT_SEC = 15
@@ -97,13 +115,10 @@ def _normalized_resolver_addresses(result: Any) -> list[str]:
     return addresses
 
 
-def validate_web_url(
+def _validate_web_url_parts(
     url: str,
-    *,
-    resolver: Resolver | None = None,
-    transport: httpx.BaseTransport | None = None,
-) -> str:
-    """Validate an outbound http(s) URL and reject local/private SSRF targets."""
+) -> tuple[str, Any, str, int | None, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
+    """Validate URL syntax/host and return literal IP if the host is an IP."""
     raw = str(url or "").strip()
     if not raw:
         raise ToolError("URL must not be empty", code="invalid_arguments")
@@ -142,19 +157,30 @@ def validate_web_url(
         literal_ip = ipaddress.ip_address(host)
     except ValueError:
         literal_ip = None
+    if literal_ip is not None and not _is_public_address(str(literal_ip)):
+        raise ToolError(
+            f"non-public IP address is not allowed: {host}",
+            code="url_not_allowed",
+        )
+    return raw, parsed, host, port, literal_ip
+
+
+def validate_web_url(
+    url: str,
+    *,
+    resolver: Resolver | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> str:
+    """Validate an outbound http(s) URL and reject local/private SSRF targets."""
+    raw, parsed, host, port, literal_ip = _validate_web_url_parts(url)
     if literal_ip is not None:
-        if not _is_public_address(str(literal_ip)):
-            raise ToolError(
-                f"non-public IP address is not allowed: {host}",
-                code="url_not_allowed",
-            )
         return raw
     if transport is not None and resolver is None:
         # Dependency-injected transports are used by offline tests; literal
         # IP/hostname checks above still apply, and live calls use real DNS.
         return raw
     effective_resolver = resolver or _default_resolver
-    effective_port = port or (443 if scheme == "https" else 80)
+    effective_port = port or (443 if parsed.scheme.lower() == "https" else 80)
     addresses = _normalized_resolver_addresses(
         effective_resolver(host, effective_port)
     )
@@ -171,23 +197,217 @@ def validate_web_url(
     return raw
 
 
+class _PinnedNetworkBackend(httpcore.NetworkBackend):
+    """httpcore backend that connects only to pre-validated IP addresses.
+
+    The hostname is kept for the HTTP ``Host`` header and TLS SNI/certificate
+    verification; only the TCP destination is pinned.  Any other host (for
+    example a redirect target that bypassed validation) fails closed.
+    """
+
+    def __init__(self, pinned: Mapping[str, tuple[str, ...]]) -> None:
+        self._pinned = {
+            str(host).lower(): tuple(addresses)
+            for host, addresses in pinned.items()
+            if addresses
+        }
+        self.connected: list[tuple[str, str, int]] = []
+        self._base = httpcore.SyncBackend()
+
+    def _addresses_for(self, host: str, port: int) -> tuple[str, ...]:
+        normalized = str(host or "").lower().rstrip(".")
+        addresses = self._pinned.get(normalized)
+        if not addresses:
+            raise httpcore.ConnectError(
+                f"host {normalized!r} has no pinned address for port {port}"
+            )
+        for address in addresses:
+            if not _is_public_address(address):
+                raise httpcore.ConnectError(
+                    f"pinned address for {normalized!r} is not public"
+                )
+        return addresses
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        addresses = self._addresses_for(host, port)
+        last_error: Exception | None = None
+        for address in addresses:
+            try:
+                stream = self._base.connect_tcp(
+                    address,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_error = exc
+                continue
+            self.connected.append((str(host), address, int(port)))
+            return stream
+        raise httpcore.ConnectError(
+            f"cannot connect to pinned address for {host!r}: {last_error}"
+        )
+
+    def connect_unix_socket(self, *args: Any, **kwargs: Any) -> httpcore.NetworkStream:
+        raise httpcore.ConnectError("unix sockets are not allowed for web tools")
+
+    def sleep(self, seconds: float) -> None:
+        self._base.sleep(seconds)
+
+
+class _PinnedTransport(httpx.BaseTransport):
+    """Synchronous httpx transport backed by a pinned-IP httpcore pool."""
+
+    def __init__(
+        self,
+        pinned: Mapping[str, tuple[str, ...]],
+        *,
+        timeout_sec: int,
+    ) -> None:
+        self.backend = _PinnedNetworkBackend(pinned)
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=httpx.create_ssl_context(),
+            network_backend=self.backend,
+        )
+        self._timeout = float(timeout_sec)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        core_request = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=url.raw_scheme,
+                host=url.raw_host,
+                port=url.port,
+                target=url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions={
+                "timeout": {
+                    "connect": self._timeout,
+                    "read": self._timeout,
+                    "write": self._timeout,
+                    "pool": self._timeout,
+                }
+            },
+        )
+        try:
+            response = self._pool.handle_request(core_request)
+        except httpcore.TimeoutException as exc:
+            raise httpx.ReadTimeout(str(exc), request=request) from exc
+        except httpcore.NetworkError as exc:
+            raise httpx.ConnectError(str(exc), request=request) from exc
+        except httpcore.HTTPError as exc:
+            raise httpx.TransportError(str(exc), request=request) from exc
+        return httpx.Response(
+            status_code=response.status,
+            headers=response.headers,
+            stream=httpx.ByteStream(response.read()),
+            extensions=response.extensions,
+            request=request,
+        )
+
+    def close(self) -> None:
+        self._pool.close()
+
+
+def validate_web_allowlist(
+    url: str,
+    config: Mapping[str, Any] | None,
+    *,
+    tool: str | None = None,
+) -> list[str]:
+    """Enforce the optional web network allowlist for *url* (empty = public).
+
+    Manual confirmation is still required regardless; the allowlist only
+    narrows which hosts may be contacted.
+    """
+    allowlist = web_network_allowlist(config, tool=tool)
+    if not allowlist:
+        return []
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ToolError("URL must include a hostname", code="invalid_arguments")
+    if not host_matches_allowlist(host, allowlist):
+        raise ToolError(
+            f"host {host!r} is not in the web network allowlist",
+            code="url_not_allowed",
+        )
+    return allowlist
+
+
+def _resolve_validated_addresses(
+    url: str,
+    *,
+    resolver: Resolver | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Return ``(validated_url, public_ip_addresses)`` for *url*.
+
+    DNS is resolved exactly once here; the returned addresses are then pinned
+    into the HTTP connection so a rebinding resolver cannot redirect it.
+    """
+    validated, parsed, host, port, literal = _validate_web_url_parts(url)
+    if literal is not None:
+        return validated, (str(literal),)
+    if transport is not None and resolver is None:
+        # Offline tests inject a mock transport; no real DNS is consulted and
+        # there is no network socket to pin.
+        return validated, ()
+    effective_resolver = resolver or _default_resolver
+    effective_port = port or (443 if parsed.scheme.lower() == "https" else 80)
+    addresses = _normalized_resolver_addresses(effective_resolver(host, effective_port))
+    if not addresses:
+        raise ToolError(
+            f"host {host!r} resolved to no addresses", code="network_error"
+        )
+    if not all(_is_public_address(address) for address in addresses):
+        raise ToolError(
+            f"host {host!r} resolves to a non-public address",
+            code="url_not_allowed",
+        )
+    return validated, tuple(addresses)
+
+
 @contextmanager
 def _http_client(
     *,
     timeout_sec: int,
     transport: httpx.BaseTransport | None = None,
     client: httpx.Client | None = None,
+    pinned: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Iterator[httpx.Client]:
     if client is not None:
         yield client
         return
-    with httpx.Client(
-        timeout=float(timeout_sec),
-        transport=transport,
-        follow_redirects=False,
-        headers={"User-Agent": _USER_AGENT},
-    ) as created:
-        yield created
+    if transport is None and pinned:
+        owned_transport: httpx.BaseTransport | None = _PinnedTransport(
+            pinned, timeout_sec=timeout_sec
+        )
+    else:
+        owned_transport = transport
+    try:
+        with httpx.Client(
+            timeout=float(timeout_sec),
+            transport=owned_transport,
+            follow_redirects=False,
+            trust_env=False,
+            headers={"User-Agent": _USER_AGENT},
+        ) as created:
+            yield created
+    finally:
+        if isinstance(owned_transport, _PinnedTransport):
+            owned_transport.close()
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -397,12 +617,22 @@ def websearch(
         f"  endpoint: {search_url}",
         confirm_fn,
     )
-    validate_web_url(search_url, resolver=resolver, transport=transport)
+    validate_web_allowlist(search_url, config, tool="websearch")
+    validated_url, addresses = _resolve_validated_addresses(
+        search_url, resolver=resolver, transport=transport
+    )
+    parsed_endpoint = urlparse(validated_url)
+    pinned = {
+        (parsed_endpoint.hostname or "").lower(): addresses
+    } if addresses else None
     try:
         with _http_client(
-            timeout_sec=timeout, transport=transport, client=client
+            timeout_sec=timeout,
+            transport=transport,
+            client=client,
+            pinned=pinned,
         ) as http:
-            response = http.get(search_url, params={"q": scrubbed_query})
+            response = http.get(validated_url, params={"q": scrubbed_query})
     except httpx.HTTPError as exc:
         raise ToolError(
             f"web search failed: {vault.scrub(str(exc)).text}"[:500],
@@ -506,36 +736,42 @@ def webfetch(
         f"  max_bytes: {max_bytes}",
         confirm_fn,
     )
-    current = validate_web_url(
-        scrubbed_url, resolver=resolver, transport=transport
-    )
+    current = scrubbed_url
     visited: set[str] = set()
     response: httpx.Response | None = None
     try:
-        with _http_client(
-            timeout_sec=timeout, transport=transport, client=client
-        ) as http:
-            for redirect_index in range(MAX_REDIRECTS + 1):
-                validate_web_url(current, resolver=resolver, transport=transport)
+        for redirect_index in range(MAX_REDIRECTS + 1):
+            validate_web_allowlist(current, config, tool="webfetch")
+            current, addresses = _resolve_validated_addresses(
+                current, resolver=resolver, transport=transport
+            )
+            parsed_current = urlparse(current)
+            pinned = {
+                (parsed_current.hostname or "").lower(): addresses
+            } if addresses else None
+            with _http_client(
+                timeout_sec=timeout,
+                transport=transport,
+                client=client,
+                pinned=pinned,
+            ) as http:
                 response = http.get(current)
-                if response.status_code not in {301, 302, 303, 307, 308}:
-                    break
-                location = response.headers.get("location")
-                if not location:
-                    raise ToolError(
-                        "redirect response has no Location header",
-                        code="http_error",
-                    )
-                if redirect_index >= MAX_REDIRECTS:
-                    raise ToolError("too many redirects", code="http_error")
-                next_url = urljoin(current, location)
-                next_url = validate_web_url(
-                    next_url, resolver=resolver, transport=transport
+            if response.status_code not in {301, 302, 303, 307, 308}:
+                break
+            location = response.headers.get("location")
+            if not location:
+                raise ToolError(
+                    "redirect response has no Location header",
+                    code="http_error",
                 )
-                visited.add(current)
-                if next_url in visited:
-                    raise ToolError("redirect loop detected", code="http_error")
-                current = next_url
+            if redirect_index >= MAX_REDIRECTS:
+                raise ToolError("too many redirects", code="http_error")
+            next_url = urljoin(current, location)
+            validate_web_allowlist(next_url, config, tool="webfetch")
+            visited.add(current)
+            if next_url in visited:
+                raise ToolError("redirect loop detected", code="http_error")
+            current = next_url
     except httpx.HTTPError as exc:
         raise ToolError(
             f"web fetch failed: {vault.scrub(str(exc)).text}"[:500],

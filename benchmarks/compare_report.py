@@ -22,10 +22,12 @@ from compare_harnesses import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-SCENARIOS: tuple[str, ...] = ("A", "B", "C")
+SCENARIOS: tuple[str, ...] = ("A", "B", "C", "D")
 GATE_RUNS = 10
 GATE_COST_REDUCTION_MIN = 0.30
 GATE_FAILURE_SLACK = 1  # Gate v0.1: at most 1 more failure than plain per 30 runs
+GATE_VERSIONS: tuple[str, ...] = ("v0.1", "v0.2", "v0.3", "v0.4")
+GATE_V0_4_MIN_RUNS = 10  # Gate v0.4 matrix: 4 scenarios x 10 runs x 3 harnesses
 
 ROW_FIELDS: tuple[str, ...] = (
     "run_id",
@@ -65,6 +67,8 @@ ROW_FIELDS: tuple[str, ...] = (
     "effective_cost_ref_0.1",
     "effective_cost_ref_0.25",
     "cost_estimate_idr",
+    "handoff_checked",
+    "usage_report_matches_telemetry",
     "run_dir",
     "workspace_path",
     "harness_stdout_path",
@@ -240,13 +244,15 @@ def _cost_reductions_for_baseline(
     return result
 
 
-def evaluate_gate(report: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate and evaluate the PRD v0.1 Gate gates for Skenario A-C."""
-    mode = str(report.get("mode", ""))
-    spec = report.get("spec", {}) or {}
-    rows = list(report.get("results") or [])
+def _gate_blockers_for(
+    *,
+    mode: str,
+    spec: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    scenarios: Sequence[str],
+    harnesses: Sequence[str],
+) -> tuple[list[str], int]:
     blockers: list[str] = []
-
     if mode == "mock":
         blockers.append(
             "mock mode is smoke-only (applies reference solutions, no live harness); "
@@ -256,18 +262,24 @@ def evaluate_gate(report: Mapping[str, Any]) -> dict[str, Any]:
         blockers.append(f"unsupported mode: {mode!r}")
 
     runs = int(spec.get("runs_per_cell", 0) or 0)
-    scenarios = list(spec.get("scenarios") or [])
-    harnesses = list(spec.get("harnesses") or [])
+    required_scenarios = tuple(scenarios)
+    required_harnesses = tuple(harnesses)
     if mode == "live":
         if runs < GATE_RUNS:
             blockers.append(
-                f"runs_per_cell={runs} < required {GATE_RUNS} (10 runs x 3 x 3)"
+                f"runs_per_cell={runs} < required {GATE_RUNS} "
+                f"(10 runs x {len(required_scenarios)} x {len(required_harnesses)})"
             )
-        if set(scenarios) != set(SCENARIOS):
-            blockers.append(f"scenarios must be {list(SCENARIOS)}, got {scenarios}")
+        if set(spec.get("scenarios") or []) != set(required_scenarios):
+            blockers.append(
+                f"scenarios must be {list(required_scenarios)}, "
+                f"got {list(spec.get('scenarios') or [])}"
+            )
         if set(harnesses) != set(HARNESSES):
-            blockers.append(f"harnesses must be {list(HARNESSES)}, got {harnesses}")
-        expected = runs * len(SCENARIOS) * len(HARNESSES)
+            blockers.append(
+                f"harnesses must be {list(HARNESSES)}, got {list(harnesses)}"
+            )
+        expected = runs * len(required_scenarios) * len(HARNESSES)
         if len(rows) != expected:
             blockers.append(f"expected {expected} result rows, got {len(rows)}")
         if any(row.get("mode") != "live" for row in rows):
@@ -275,7 +287,7 @@ def evaluate_gate(report: Mapping[str, Any]) -> dict[str, Any]:
         if any(not bool(row.get("tests_executed")) for row in rows):
             blockers.append("every run must execute the real fixture pytest suite")
         for harness in HARNESSES:
-            for scenario in SCENARIOS:
+            for scenario in required_scenarios:
                 cell_rows = [
                     row
                     for row in rows
@@ -309,11 +321,94 @@ def evaluate_gate(report: Mapping[str, Any]) -> dict[str, Any]:
                 "DCP pruning status is missing for: "
                 + ", ".join(missing_prune_status)
             )
+    return blockers, runs
+
+
+def _resolve_gate_version(
+    report: Mapping[str, Any],
+    scenarios: Sequence[str],
+) -> str:
+    requested = str(report.get("gate_version") or "").strip().lower()
+    if requested in GATE_VERSIONS:
+        return requested
+    if "D" in {str(item).upper() for item in scenarios}:
+        return "v0.4"
+    return "v0.1"
+
+
+def evaluate_gate(
+    report: Mapping[str, Any], *, gate_version: str | None = None
+) -> dict[str, Any]:
+    """Validate and evaluate the PRD Gate criteria for Skenario A-D.
+
+    ``gate_version`` defaults to the report's ``gate_version`` field, then to
+    ``v0.4`` when Skenario D is present, otherwise ``v0.1`` (legacy A-C matrix).
+    """
+    mode = str(report.get("mode", ""))
+    spec = dict(report.get("spec", {}) or {})
+    rows = list(report.get("results") or [])
+    scenarios = list(spec.get("scenarios") or [])
+    harnesses = list(spec.get("harnesses") or [])
+    version = (
+        str(gate_version).strip().lower()
+        if gate_version is not None
+        else _resolve_gate_version(report, scenarios)
+    )
+    if version not in GATE_VERSIONS:
+        version = "v0.1"
+    required_scenarios = (
+        SCENARIOS if version == "v0.4" else SCENARIOS[:3]
+    )
+    if version == "v0.1" and "D" in {str(item).upper() for item in scenarios}:
+        # Gate v0.1 evaluates the legacy A-C matrix; filter D rows from an
+        # extended A-D report so old Gate results stay comparable.  Reports
+        # that never contained D still fail the A-C scenario validation.
+        rows = [row for row in rows if row.get("scenario") != "D"]
+        spec = dict(spec)
+        spec["scenarios"] = list(SCENARIOS[:3])
+        spec["total_expected_runs"] = (
+            int(spec.get("runs_per_cell", 0) or 0)
+            * len(SCENARIOS[:3])
+            * len(harnesses)
+        )
+        scenarios = list(SCENARIOS[:3])
+    blockers, runs = _gate_blockers_for(
+        mode=mode,
+        spec=spec,
+        rows=rows,
+        scenarios=required_scenarios,
+        harnesses=harnesses,
+    )
+
+    if version == "v0.4" and mode == "live":
+        missing_d = [
+            f"{row.get('harness')}:D#{row.get('run_index')}"
+            for row in rows
+            if row.get("harness") == HARNESS_DELTA
+            and row.get("scenario") == "D"
+            and not bool(row.get("handoff_checked"))
+        ]
+        if missing_d:
+            blockers.append(
+                "scenario D handoff evidence is missing for: "
+                + ", ".join(missing_d)
+            )
+        usage_mismatch = [
+            f"{row.get('harness')}:{row.get('scenario')}#{row.get('run_index')}"
+            for row in rows
+            if row.get("harness") == HARNESS_DELTA
+            and row.get("usage_report_matches_telemetry") is False
+        ]
+        if usage_mismatch:
+            blockers.append(
+                "usage report totals do not match raw telemetry for: "
+                + ", ".join(usage_mismatch)
+            )
 
     gate_valid = not blockers and mode == "live"
     if not gate_valid:
         return {
-            "gate_version": "v0.1",
+            "gate_version": version,
             "gate_valid": False,
             "gate_passed": False,
             "status": "mock_not_gate" if mode == "mock" else "invalid",
@@ -410,31 +505,79 @@ def evaluate_gate(report: Mapping[str, Any]) -> dict[str, Any]:
             rows, HARNESS_OPENCODE_DCP
         ),
     }
-    gate_passed = bool(task_ok and cost_ok and gate_valid)
+    criteria: dict[str, Any] = {
+        "task_pass_rate": {
+            "passed": task_ok,
+            "delta_failures": delta_failures,
+            "opencode_plain_failures": plain_failures,
+            "allowed_delta_failures": allowed_failures,
+            "failure_slack": GATE_FAILURE_SLACK,
+        },
+        "scenario_C_cost_reduction": {
+            "passed": cost_ok,
+            "required_reduction": GATE_COST_REDUCTION_MIN,
+            "reduction_by_ratio": reductions,
+            "incomplete_cost_rows": incomplete_cost_rows,
+        },
+    }
+    if version == "v0.4":
+        by_scenario = {
+            scenario: _stats(
+                [row for row in rows if row.get("scenario") == scenario]
+            )
+            for scenario in required_scenarios
+        }
+        delta_scenario_d = _stats(
+            [
+                row
+                for row in rows
+                if row.get("scenario") == "D"
+                and row.get("harness") == HARNESS_DELTA
+            ]
+        )
+        d_ok = bool(delta_scenario_d["runs"]) and (
+            delta_scenario_d["task_failed"] <= GATE_FAILURE_SLACK
+        )
+        handoff_rows = [
+            row
+            for row in rows
+            if row.get("scenario") == "D" and row.get("harness") == HARNESS_DELTA
+        ]
+        handoff_ok = all(
+            bool(row.get("handoff_checked")) for row in handoff_rows
+        )
+        usage_ok = not any(
+            row.get("harness") == HARNESS_DELTA
+            and row.get("usage_report_matches_telemetry") is False
+            for row in rows
+        )
+        criteria["task_pass_rate_a_to_d"] = {
+            "passed": bool(d_ok and handoff_ok),
+            "by_scenario": {
+                scenario: {
+                    "runs": by_scenario[scenario]["runs"],
+                    "task_failed": by_scenario[scenario]["task_failed"],
+                    "task_pass_rate": by_scenario[scenario]["task_pass_rate"],
+                }
+                for scenario in required_scenarios
+            },
+            "scenario_D_delta_failures": delta_scenario_d["task_failed"],
+            "scenario_D_handoff_checked": handoff_ok,
+        }
+        criteria["usage_report_matches_telemetry"] = {"passed": usage_ok}
+        gate_passed = bool(task_ok and cost_ok and gate_valid and d_ok and handoff_ok and usage_ok)
+    else:
+        gate_passed = bool(task_ok and cost_ok and gate_valid)
     if not gate_passed and not blockers:
         blockers.append("gate criteria not met")
     return {
-        "gate_version": "v0.1",
+        "gate_version": version,
         "gate_valid": True,
         "gate_passed": gate_passed,
         "status": "passed" if gate_passed else "failed",
         "blockers": blockers,
         "gate_runs_required": GATE_RUNS,
-        "criteria": {
-            "task_pass_rate": {
-                "passed": task_ok,
-                "delta_failures": delta_failures,
-                "opencode_plain_failures": plain_failures,
-                "allowed_delta_failures": allowed_failures,
-                "failure_slack": GATE_FAILURE_SLACK,
-            },
-            "scenario_C_cost_reduction": {
-                "passed": cost_ok,
-                "required_reduction": GATE_COST_REDUCTION_MIN,
-                "reduction_by_ratio": reductions,
-                "incomplete_cost_rows": incomplete_cost_rows,
-            },
-        },
+        "criteria": criteria,
         "opencode_dcp_comparison": dcp_comparison,
     }
 
@@ -557,8 +700,15 @@ def build_report(
             for harness in harnesses
         },
     }
+    gate_versions: dict[str, Any] = {}
+    if {"A", "B", "C"} <= {str(item).upper() for item in scenarios}:
+        gate_versions["v0.1"] = evaluate_gate(report, gate_version="v0.1")
+    if "D" in {str(item).upper() for item in scenarios}:
+        gate_versions["v0.4"] = evaluate_gate(report, gate_version="v0.4")
     gate = evaluate_gate(report)
+    report["gate_version"] = gate["gate_version"]
     report["gate"] = gate
+    report["gate_versions"] = gate_versions
     report["gate_valid"] = bool(gate["gate_valid"])
     report["gate_passed"] = bool(gate["gate_passed"])
     report["gate_status"] = gate["status"]

@@ -31,6 +31,7 @@ EXPECTED_LEDGER_TABLES = {
     "action_receipts",
     "agent_tasks",
     "file_mutex_locks",
+    "blackboard_entries",
     "workflow_steps",
     "lane_bindings",
 }
@@ -133,6 +134,7 @@ def test_ledger_schema_can_be_created_twice(tmp_path) -> None:
             "idx_receipts_session",
             "idx_agent_tasks_status",
             "idx_lane_bindings_session",
+            "idx_blackboard_session",
         } <= indexes
     finally:
         conn.close()

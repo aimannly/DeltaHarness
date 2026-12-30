@@ -826,6 +826,235 @@ def insert_agent_task(
     )
 
 
+def upsert_blackboard_entry(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    key: str,
+    value_scrubbed: ScrubbedText,
+    written_by_task_id: str | None = None,
+    expected_version: int | None = None,
+) -> int:
+    """Write one scrubbed blackboard value and return its new version."""
+    clean_key = str(key or "").strip()
+    if not clean_key:
+        raise ValueError("blackboard key must not be empty")
+    if len(clean_key) > 128 or any(ch.isspace() or ord(ch) < 32 for ch in clean_key):
+        raise ValueError("blackboard key must be a compact identifier (<=128 chars)")
+    value_text = _scrubbed(value_scrubbed, "value_scrubbed")
+    with immediate_transaction(conn):
+        row = conn.execute(
+            "SELECT version FROM blackboard_entries WHERE session_id = ? AND key = ?",
+            (session_id, clean_key),
+        ).fetchone()
+        if row is None:
+            if expected_version is not None and int(expected_version) > 0:
+                raise ValueError("blackboard version conflict")
+            version = 1
+            conn.execute(
+                "INSERT INTO blackboard_entries "
+                "(session_id, key, value_scrubbed, written_by_task_id, version) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (session_id, clean_key, value_text, written_by_task_id, version),
+            )
+        else:
+            current_version = int(row["version"] or 1)
+            if expected_version is not None and current_version != int(expected_version):
+                raise ValueError(
+                    f"blackboard version conflict: expected {expected_version}, "
+                    f"current {current_version}"
+                )
+            version = current_version + 1
+            conn.execute(
+                "UPDATE blackboard_entries SET value_scrubbed = ?, "
+                "written_by_task_id = ?, version = ?, "
+                "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                "WHERE session_id = ? AND key = ?",
+                (
+                    value_text,
+                    written_by_task_id,
+                    version,
+                    session_id,
+                    clean_key,
+                ),
+            )
+    return version
+
+
+def read_blackboard_entry(
+    conn: sqlite3.Connection, *, session_id: str, key: str
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM blackboard_entries WHERE session_id = ? AND key = ?",
+        (session_id, str(key or "").strip()),
+    ).fetchone()
+    if row is None:
+        return None
+    return wrap_scrubbed_row(row, _BLACKBOARD_SCRUBBED_FIELDS)
+
+
+def list_blackboard_entries(
+    conn: sqlite3.Connection, *, session_id: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM blackboard_entries WHERE session_id = ? ORDER BY key ASC",
+        (session_id,),
+    ).fetchall()
+    return [wrap_scrubbed_row(row, _BLACKBOARD_SCRUBBED_FIELDS) for row in rows]
+
+
+def _utc_timestamp(value: datetime | None = None) -> str:
+    current = value or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def acquire_file_lock(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    canonical_path: ScrubbedText,
+    locked_by_task_id: str,
+    base_sha256: str,
+    ttl_seconds: int = 300,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Acquire the SHA-256 file mutex lock inside ``BEGIN IMMEDIATE``.
+
+    Raises :class:`sqlite3.OperationalError`-compatible ``ValueError`` conflict
+    via :class:`FileLockConflict` when another live task holds the lock.
+    Expired locks are reclaimed atomically in the same transaction.
+    """
+    path_text = _scrubbed(canonical_path, "canonical_path")
+    task_id = str(locked_by_task_id or "").strip()
+    if not task_id:
+        raise ValueError("locked_by_task_id is required")
+    base = str(base_sha256 or "")
+    ttl = max(1, int(ttl_seconds))
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    expires = _utc_timestamp(current + timedelta_seconds(ttl))
+    now_text = _utc_timestamp(current)
+    with immediate_transaction(conn):
+        conn.execute(
+            "DELETE FROM file_mutex_locks WHERE expires_at <= ?", (now_text,)
+        )
+        row = conn.execute(
+            "SELECT * FROM file_mutex_locks WHERE canonical_path = ?",
+            (path_text,),
+        ).fetchone()
+        if row is not None and str(row["locked_by_task_id"]) != task_id:
+            raise FileLockConflict(
+                f"file {path_text} is locked by task {row['locked_by_task_id']}",
+                canonical_path=path_text,
+                locked_by_task_id=str(row["locked_by_task_id"]),
+                expires_at=str(row["expires_at"]),
+            )
+        if row is None:
+            conn.execute(
+                "INSERT INTO file_mutex_locks "
+                "(canonical_path, session_id, locked_by_task_id, base_sha256, "
+                "acquired_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (path_text, session_id, task_id, base, now_text, expires),
+            )
+        else:
+            conn.execute(
+                "UPDATE file_mutex_locks SET base_sha256 = ?, expires_at = ? "
+                "WHERE canonical_path = ? AND locked_by_task_id = ?",
+                (base, expires, path_text, task_id),
+            )
+        locked = conn.execute(
+            "SELECT * FROM file_mutex_locks WHERE canonical_path = ?",
+            (path_text,),
+        ).fetchone()
+    return dict(locked) if locked is not None else {}
+
+
+def release_file_lock(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    canonical_path: ScrubbedText | str,
+    locked_by_task_id: str,
+) -> bool:
+    path_text = (
+        canonical_path.text
+        if isinstance(canonical_path, ScrubbedText)
+        else str(canonical_path)
+    )
+    with immediate_transaction(conn):
+        cursor = conn.execute(
+            "DELETE FROM file_mutex_locks WHERE canonical_path = ? "
+            "AND session_id = ? AND locked_by_task_id = ?",
+            (path_text, session_id, str(locked_by_task_id)),
+        )
+    return bool(cursor.rowcount)
+
+
+def release_locks_for_task(
+    conn: sqlite3.Connection, *, session_id: str, locked_by_task_id: str
+) -> int:
+    with immediate_transaction(conn):
+        cursor = conn.execute(
+            "DELETE FROM file_mutex_locks WHERE session_id = ? "
+            "AND locked_by_task_id = ?",
+            (session_id, str(locked_by_task_id)),
+        )
+    return int(cursor.rowcount or 0)
+
+
+def list_file_locks(
+    conn: sqlite3.Connection, *, session_id: str | None = None
+) -> list[dict[str, Any]]:
+    if session_id is None:
+        rows = conn.execute(
+            "SELECT * FROM file_mutex_locks ORDER BY canonical_path ASC"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM file_mutex_locks WHERE session_id = ? "
+            "ORDER BY canonical_path ASC",
+            (session_id,),
+        ).fetchall()
+    return [wrap_scrubbed_row(row, _MUTEX_SCRUBBED_FIELDS) for row in rows]
+
+
+def cleanup_expired_file_locks(
+    conn: sqlite3.Connection, *, now: datetime | None = None
+) -> int:
+    now_text = _utc_timestamp(now)
+    with immediate_transaction(conn):
+        cursor = conn.execute(
+            "DELETE FROM file_mutex_locks WHERE expires_at <= ?", (now_text,)
+        )
+    return int(cursor.rowcount or 0)
+
+
+def timedelta_seconds(seconds: int):
+    from datetime import timedelta as _timedelta
+
+    return _timedelta(seconds=int(seconds))
+
+
+class FileLockConflict(RuntimeError):
+    """Raised when a file mutex lock is held by another live task."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        canonical_path: str = "",
+        locked_by_task_id: str = "",
+        expires_at: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.canonical_path = canonical_path
+        self.locked_by_task_id = locked_by_task_id
+        self.expires_at = expires_at
+
+
 # --- Window queries and complete session resume -----------------------------
 
 _EPOCH_SCRUBBED_FIELDS = ("repo_map_l0", "handoff_summary")
@@ -851,6 +1080,7 @@ _AGENT_TASK_SCRUBBED_FIELDS = (
 )
 _WORKFLOW_SCRUBBED_FIELDS = ("output_json", "validation_errors")
 _MUTEX_SCRUBBED_FIELDS = ("canonical_path",)
+_BLACKBOARD_SCRUBBED_FIELDS = ("value_scrubbed",)
 
 
 def query_included_in_window(
@@ -916,6 +1146,7 @@ _SECRET_SCAN_TABLES: tuple[
     ("action_receipts", "session_id", _RECEIPT_SCRUBBED_FIELDS),
     ("agent_learnings", None, _LEARNING_SCRUBBED_FIELDS),
     ("agent_tasks", "session_id", _AGENT_TASK_SCRUBBED_FIELDS),
+    ("blackboard_entries", "session_id", _BLACKBOARD_SCRUBBED_FIELDS),
     ("epoch_snapshots", "session_id", _EPOCH_SCRUBBED_FIELDS),
     ("execution_transcript", "session_id", _TRANSCRIPT_SCRUBBED_FIELDS),
     ("file_blobs", "session_id", _BLOB_SCRUBBED_FIELDS),
@@ -992,6 +1223,7 @@ class ResumedSession:
     file_mutex_locks: list[dict[str, Any]]
     workflow_steps: list[dict[str, Any]]
     lane_bindings: list[dict[str, Any]] = field(default_factory=list)
+    blackboard_entries: list[dict[str, Any]] = field(default_factory=list)
 
 
 def resume_session(
@@ -1110,6 +1342,14 @@ def resume_session(
                 (session_id,),
             )
         ],
+        blackboard_entries=[
+            wrap_scrubbed_row(row, _BLACKBOARD_SCRUBBED_FIELDS)
+            for row in rows(
+                "SELECT * FROM blackboard_entries WHERE session_id = ? "
+                "ORDER BY key ASC",
+                (session_id,),
+            )
+        ],
     )
 
 
@@ -1211,6 +1451,29 @@ def export_audit(
         "turns_by_lane": turns_by_lane,
         "files": [dict(row) for row in file_rows],
         "receipts": [dict(row) for row in receipt_rows],
+        "blackboard": (
+            [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT key, value_scrubbed, written_by_task_id, version, "
+                    "updated_at FROM blackboard_entries "
+                    "WHERE session_id = ? ORDER BY key ASC",
+                    (session_id,),
+                ).fetchall()
+            ]
+            if session_id is not None
+            else []
+        ),
+        "file_locks": [
+            dict(row)
+            for row in conn.execute(
+                "SELECT canonical_path, session_id, locked_by_task_id, "
+                "base_sha256, acquired_at, expires_at FROM file_mutex_locks "
+                + ("WHERE session_id = ? " if session_id is not None else "")
+                + "ORDER BY canonical_path ASC",
+                (session_id,) if session_id is not None else (),
+            ).fetchall()
+        ],
     }
 
 

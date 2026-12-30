@@ -26,6 +26,7 @@ Preset endpoints/formats were checked against official documentation:
 from __future__ import annotations
 
 import math
+import ipaddress
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -41,12 +42,16 @@ __all__ = [
     "ProviderSpec",
     "all_binding_options",
     "binding_provider_name",
+    "configured_key_env_names",
+    "host_matches_allowlist",
     "is_official_or_local_host",
+    "normalize_allowlist_entries",
     "provider_base_url",
     "resolve_all_bindings",
     "resolve_provider",
     "resolve_provider_preset",
     "validate_providers_config",
+    "web_network_allowlist",
 ]
 
 ANTHROPIC_DEFAULT_VERSION = "2023-06-01"
@@ -218,6 +223,130 @@ def is_official_or_local_host(
         if normalized == candidate or normalized.endswith("." + candidate):
             return True
     return False
+
+
+def host_matches_allowlist(host: str, patterns: list[str] | tuple[str, ...]) -> bool:
+    """Return whether *host* matches an explicit web network allowlist.
+
+    Patterns are exact hostnames or ``*.example.com`` wildcards (which also
+    match the apex ``example.com``).  Matching is case-insensitive and ignores
+    a trailing dot.
+    """
+    normalized = str(host or "").strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    try:
+        normalized = str(ipaddress.ip_address(normalized.strip("[]")))
+    except ValueError:
+        pass
+    for raw in patterns:
+        pattern = str(raw or "").strip().lower().rstrip(".")
+        if not pattern:
+            continue
+        if pattern.startswith("*."):
+            base = pattern[2:]
+            if base and (normalized == base or normalized.endswith("." + base)):
+                return True
+        else:
+            try:
+                pattern = str(ipaddress.ip_address(pattern.strip("[]")))
+            except ValueError:
+                pass
+            if normalized == pattern:
+                return True
+    return False
+
+
+def normalize_allowlist_entries(
+    entries: Any, label: str = "allowlist"
+) -> list[str]:
+    """Validate and normalize a web host allowlist (list of host patterns)."""
+    if entries is None:
+        return []
+    if isinstance(entries, str):
+        entries = [entries]
+    if not isinstance(entries, (list, tuple)):
+        raise ConfigError(f"{label} must be a list of host patterns")
+    cleaned: list[str] = []
+    for item in entries:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{label} entries must be non-empty strings")
+        pattern = item.strip().lower().rstrip(".")
+        if any(ch.isspace() for ch in pattern) or "://" in pattern or "/" in pattern:
+            raise ConfigError(
+                f"{label} entry {item!r} must be a bare host pattern (no scheme/path)"
+            )
+        if pattern == "*":
+            raise ConfigError(f"{label} must not use wildcard '*'")
+        if pattern.startswith("*."):
+            base = pattern[2:]
+            host_part = base
+        elif "*" in pattern:
+            raise ConfigError(
+                f"{label} entry {item!r} must be exact or '*.domain' wildcard"
+            )
+        else:
+            host_part = pattern
+        try:
+            parsed_ip = ipaddress.ip_address(host_part.strip("[]"))
+            is_ip = True
+        except ValueError:
+            parsed_ip = None
+            is_ip = False
+        if is_ip:
+            if pattern.startswith("*."):
+                raise ConfigError(
+                    f"{label} entry {item!r} must not use a wildcard with an IP address"
+                )
+            pattern = str(parsed_ip)
+        else:
+            if not re.fullmatch(r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host_part):
+                raise ConfigError(f"{label} entry {item!r} is not a valid hostname")
+        if pattern not in cleaned:
+            cleaned.append(pattern)
+    return cleaned
+
+
+def web_network_allowlist(config: Mapping[str, Any] | None, tool: str | None = None) -> list[str]:
+    """Collect explicit web allowlist patterns from config (empty = public-only)."""
+    if not isinstance(config, Mapping):
+        return []
+    entries: list[str] = []
+    tools = config.get("tools")
+    if isinstance(tools, Mapping):
+        web = tools.get("web")
+        if isinstance(web, Mapping):
+            for key in ("allowlist", "network_allowlist"):
+                value = web.get(key)
+                if value is not None:
+                    entries.extend(normalize_allowlist_entries(value, f"tools.web.{key}"))
+        value = tools.get("network_allowlist")
+        if value is not None:
+            entries.extend(normalize_allowlist_entries(value, "tools.network_allowlist"))
+        if tool:
+            tool_name = tool.strip().lower()
+            section = tools.get(tool_name)
+            if isinstance(section, Mapping):
+                for key in ("allowlist", "network_allowlist"):
+                    value = section.get(key)
+                    if value is not None:
+                        entries.extend(
+                            normalize_allowlist_entries(
+                                value, f"tools.{tool_name}.{key}"
+                            )
+                        )
+    runtime = config.get("runtime")
+    if isinstance(runtime, Mapping):
+        value = runtime.get("network_allowlist")
+        if value is not None:
+            entries.extend(
+                normalize_allowlist_entries(value, "runtime.network_allowlist")
+            )
+    result: list[str] = []
+    for item in entries:
+        if item not in result:
+            result.append(item)
+    return result
 
 
 def resolve_provider_preset(name: str) -> ProviderPreset | None:

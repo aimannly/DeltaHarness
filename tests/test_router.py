@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import time
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -267,6 +268,84 @@ def test_non_streaming_cache_hit_records_usage(tmp_path: Path) -> None:
     assert row["reasoning_tokens"] == 75
     assert row["usage_status"] == "exact"
     assert row["cost_usd_est"] is None
+
+
+def test_worker_free_tier_handles_cached_tokens_normalization_and_usage_report(
+    tmp_path: Path,
+) -> None:
+    from delta_harness.ledger import db
+    from delta_harness.usage import build_usage_report, format_usage_csv
+
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return json_response(
+            {
+                "id": "chatcmpl-worker-free",
+                "model": "deepseek-v4.1-flash-free",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "worker ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5000,
+                    "completion_tokens": 120,
+                    "total_tokens": 5120,
+                    "prompt_tokens_details": {"cached_tokens": 1800},
+                },
+            }
+        )
+
+    client, db_path = make_client(tmp_path, handler)
+    result = asyncio.run(
+        client.chat(
+            [{"role": "user", "content": "do worker task"}],
+            role="worker_free",
+            request_id="req-worker-free",
+            session_id="S-worker-free",
+        )
+    )
+    assert result.content == "worker ok"
+    # Fixture gateway applies the 2000-token gateway buffer; cached tokens pass
+    # through and clamp to the corrected input.
+    assert result.usage.raw_input_tokens == 5000
+    assert result.usage.gateway_buffer_applied == 2000
+    assert result.usage.input_tokens == 3000
+    assert result.usage.cached_tokens == 1800
+    assert result.usage.output_tokens == 120
+    assert result.usage.t_miss == 1200
+    assert result.usage.usage_status == "exact"
+    assert seen[0]["model"] == "deepseek-v4.1-flash-free"
+
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["agent_tier"] == "worker_free"
+    assert row["provider"] == "9router"
+    assert row["input_tokens"] == 3000
+    assert row["cached_tokens"] == 1800
+    assert row["output_tokens"] == 120
+
+    conn = db.connect(db_path)
+    try:
+        report = build_usage_report(
+            conn, days=1, today=date.today(), config=make_config()
+        )
+    finally:
+        conn.close()
+    worker_rows = [item for item in report.rows if item.agent_tier == "worker_free"]
+    assert worker_rows
+    assert worker_rows[0].requests == 1
+    assert worker_rows[0].input_tokens == 3000
+    assert worker_rows[0].cached_tokens == 1800
+    assert worker_rows[0].output_tokens == 120
+    csv_text = format_usage_csv(report)
+    assert "worker_free" in csv_text
+    assert ",1800," in csv_text
 
 
 def test_streaming_with_usage(tmp_path: Path) -> None:

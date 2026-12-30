@@ -9,6 +9,7 @@ the five compact blocks required by the PRD.
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import os
 import re
 import sqlite3
@@ -32,6 +33,8 @@ __all__ = [
     "MemoryStore",
     "bound_checkpoint_text",
     "classify_learning",
+    "dependency_version_changed",
+    "parse_dependency_constraint",
     "render_checkpoint_blocks",
     "write_checkpoint_file",
 ]
@@ -84,6 +87,167 @@ def classify_learning(
     ):
         return "tool_usage"
     return default if default in _VALID_CATEGORIES else "code_error"
+
+
+_DEPENDENCY_CONSTRAINT_RE = re.compile(
+    r"^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]*)\s*(?P<spec>.*?)\s*$"
+)
+_SPECIFIER_RE = re.compile(
+    r"(?P<op>===|==|!=|~=|>=|<=|>|<)\s*(?P<version>[0-9A-Za-z.*+!-]+)"
+)
+
+
+def parse_dependency_constraint(
+    constraint: str | None,
+) -> tuple[str, list[tuple[str, str]]] | None:
+    """Parse ``dep_constraint`` such as ``httpx>=0.27,<1.0``.
+
+    Returns ``(normalized_package_name, [(operator, version), ...])`` or
+    ``None`` when the value is missing/invalid.  Package names are normalized
+    per PEP 503 (lowercase, runs of ``-_.`` collapsed to ``-``).
+    """
+    text = str(constraint or "").strip()
+    if not text:
+        return None
+    if text.lower().startswith("dep:"):
+        text = text[4:].strip()
+    # Allow the rule-line form ``dep:httpx>=0.27 | hits:3``.
+    text = text.split("|", 1)[0].strip()
+    match = _DEPENDENCY_CONSTRAINT_RE.match(text)
+    if match is None:
+        return None
+    name = re.sub(r"[-_.]+", "-", match.group("name").lower())
+    spec_text = match.group("spec").strip()
+    if not spec_text:
+        return name, []
+    specifiers: list[tuple[str, str]] = []
+    consumed = 0
+    for item in spec_text.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        spe_match = _SPECIFIER_RE.fullmatch(part)
+        if spe_match is None:
+            return None
+        specifiers.append((spe_match.group("op"), spe_match.group("version")))
+        consumed += 1
+    if consumed == 0 and spec_text:
+        return None
+    return name, specifiers
+
+
+def _version_key(version: str) -> tuple[Any, ...]:
+    text = str(version or "").strip().lower()
+    text = text.split("+", 1)[0]
+    # Split stable pre-release suffixes so 0.27a1 sorts before 0.27.
+    main, _, rest = text.partition("-")
+    parts: list[Any] = []
+    for token in re.split(r"[._-]", main):
+        if token.isdigit():
+            parts.append((0, int(token), ""))
+        else:
+            match = re.match(r"^(\d+)(.*)$", token)
+            if match:
+                parts.append((0, int(match.group(1)), ""))
+                suffix = match.group(2)
+                if suffix:
+                    parts.append((1, 0, suffix))
+            elif token:
+                parts.append((1, 0, token))
+    while parts and parts[-1] == (0, 0, ""):
+        parts.pop()
+    if rest:
+        parts.append((1, 0, rest))
+    return tuple(parts)
+
+
+def _compare_versions(left: str, right: str) -> int:
+    a = _version_key(left)
+    b = _version_key(right)
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0
+
+
+def _version_matches_specifier(
+    version: str, operator: str, expected: str
+) -> bool:
+    if expected.endswith(".*") and operator in {"==", "!="}:
+        prefix = expected[:-2]
+        matches = str(version) == prefix or str(version).startswith(prefix + ".")
+        return matches if operator == "==" else not matches
+    cmp = _compare_versions(version, expected)
+    if operator in {"==", "==="}:
+        return cmp == 0
+    if operator == "!=":
+        return cmp != 0
+    if operator == ">=":
+        return cmp >= 0
+    if operator == "<=":
+        return cmp <= 0
+    if operator == ">":
+        return cmp > 0
+    if operator == "<":
+        return cmp < 0
+    if operator == "~=":
+        # Compatible release: >= expected and same prefix up to the
+        # second-to-last numeric component of the expected version.
+        if cmp < 0:
+            return False
+        numeric = [p for p in re.split(r"[.]", expected) if p.isdigit()]
+        if len(numeric) < 2:
+            return cmp >= 0
+        prefix_parts = numeric[:-1]
+        actual = [p for p in re.split(r"[.]", str(version)) if p.isdigit()]
+        return actual[: len(prefix_parts)] == prefix_parts
+    return False
+
+
+def dependency_version_changed(
+    constraint: str | None,
+    versions: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when the current dependency version no longer matches.
+
+    ``constraint`` is a stored ``dep_constraint`` (for example
+    ``httpx>=0.27``).  When the package is unknown/unavailable this returns
+    False (fail-open for eviction, never drops a rule without evidence).
+    """
+    parsed = parse_dependency_constraint(constraint)
+    if parsed is None:
+        return False
+    name, specifiers = parsed
+    if not specifiers:
+        return False
+    version_map: Mapping[str, str]
+    if versions is not None:
+        version_map = {
+            re.sub(r"[-_.]+", "-", str(key).lower()): str(value)
+            for key, value in versions.items()
+        }
+    else:
+        version_map = {}
+        try:
+            version_map[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            # Also try the literal name if normalization changed it.
+            try:
+                version_map[name] = importlib.metadata.version(
+                    str(constraint).split("dep:", 1)[-1].strip().split(">", 1)[0]
+                )
+            except Exception:
+                return False
+        except Exception:
+            return False
+    current = version_map.get(name)
+    if current is None:
+        return False
+    return not all(
+        _version_matches_specifier(current, operator, expected)
+        for operator, expected in specifiers
+    )
 
 
 def _lang_for_path(source_path: str | None) -> str:
@@ -668,6 +832,50 @@ class MemoryStore:
             if commit:
                 self.conn.commit()
         return archived
+
+    def evict_changed_dependencies(
+        self,
+        *,
+        versions: Mapping[str, str] | None = None,
+        commit: bool = True,
+    ) -> list[str]:
+        """Archive active rules whose dependency version no longer matches.
+
+        FR-27: a rule tied to ``dep:httpx>=0.27`` is moved to ``archived`` when
+        the currently installed dependency version violates that constraint
+        (e.g. a downgrade or an incompatible upgrade).  Rules without a
+        dependency constraint or whose package cannot be resolved stay active.
+        """
+        rows = self.conn.execute(
+            "SELECT learning_id, dep_constraint, rule_line_scrubbed "
+            "FROM agent_learnings "
+            "WHERE tier_status IN ('hot_md', 'proposed') "
+            "AND (dep_constraint IS NOT NULL OR rule_line_scrubbed LIKE '% dep:%') "
+            "ORDER BY learning_id ASC"
+        ).fetchall()
+        archived: list[str] = []
+        for row in rows:
+            constraint = row["dep_constraint"]
+            if not constraint:
+                rule_text = str(row["rule_line_scrubbed"] or "")
+                match = re.search(r"(?:^|\|)\s*dep:([^|]+)", rule_text)
+                constraint = match.group(1).strip() if match else None
+            if not constraint:
+                continue
+            if dependency_version_changed(constraint, versions):
+                learning_id = str(row["learning_id"])
+                db.update_agent_learning(
+                    self.conn, learning_id, tier_status="archived"
+                )
+                archived.append(learning_id)
+        if archived:
+            self.write_hot_view_if_exists()
+            if commit:
+                self.conn.commit()
+        return archived
+
+    # Alias with the alternate wording used in some integrations/tests.
+    evict_dependency_changes = evict_changed_dependencies
 
     # --- Compiled hot view -------------------------------------------------
 

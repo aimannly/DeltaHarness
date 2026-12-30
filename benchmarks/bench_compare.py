@@ -369,6 +369,8 @@ def _base_row(
         "effective_cost_ref_0.1": None,
         "effective_cost_ref_0.25": None,
         "cost_estimate_idr": None,
+        "handoff_checked": None,
+        "usage_report_matches_telemetry": None,
         "run_dir": None,
         "workspace_path": None,
         "harness_stdout_path": None,
@@ -460,7 +462,7 @@ def _mock_usage(
     model_id: str,
 ) -> dict[str, Any]:
     """Deterministic synthetic telemetry for the non-Gate mock smoke path."""
-    scenario_scale = {"A": 1.0, "B": 1.35, "C": 1.75}.get(scenario, 1.0)
+    scenario_scale = {"A": 1.0, "B": 1.35, "C": 1.75, "D": 1.5}.get(scenario, 1.0)
     base = {
         HARNESS_DELTA: (1800, 900, 160),
         HARNESS_OPENCODE_PLAIN: (6200, 600, 250),
@@ -605,6 +607,60 @@ def _compose_error(
     return _redact_secret_text("; ".join(errors), vault)
 
 
+def _delta_handoff_evidence(workspace: Path, scenario: str) -> bool | None:
+    """Verify Scenario D produced a bounded 5-block AGENTS_CHECKPOINT.md."""
+    if str(scenario).upper() != "D":
+        return None
+    from delta_harness.compiler.memory import CHECKPOINT_HEADINGS
+
+    checkpoint = workspace / "AGENTS_CHECKPOINT.md"
+    if not checkpoint.is_file():
+        return False
+    try:
+        text = checkpoint.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return all(f"## {heading}" in text for heading in CHECKPOINT_HEADINGS)
+
+
+def _usage_report_matches_telemetry(
+    usage_db_path: Path,
+    config: Mapping[str, Any],
+    usage: Mapping[str, Any],
+) -> bool | None:
+    """Return whether FR-14 usage report totals equal raw telemetry sums."""
+    if usage.get("usage_status") not in ("exact", "estimated"):
+        return None
+    if not usage_db_path.is_file():
+        return False
+    try:
+        from datetime import date as _date
+
+        from delta_harness import usage as usage_mod
+
+        conn = sqlite3.connect(usage_db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            report = usage_mod.build_usage_report(
+                conn,
+                days=1,
+                today=_date.today(),
+                config=config,
+            )
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    total_in = sum(int(row.input_tokens or 0) for row in report.rows)
+    total_cached = sum(int(row.cached_tokens or 0) for row in report.rows)
+    total_out = sum(int(row.output_tokens or 0) for row in report.rows)
+    return (
+        total_in == int(usage.get("input_tokens") or 0)
+        and total_cached == int(usage.get("cached_tokens") or 0)
+        and total_out == int(usage.get("output_tokens") or 0)
+    )
+
+
 def _run_live_rows(
     scenarios: Sequence[str],
     harnesses: Sequence[str],
@@ -644,6 +700,12 @@ def _run_live_rows(
                         run_index=run_index,
                         mode="live",
                     )
+                    runner_kwargs: dict[str, Any] = {}
+                    if str(scenario).upper() == "D":
+                        runner_kwargs["scenario"] = scenario
+                        runner_kwargs["followup_prompt"] = (
+                            spec.followup_prompt or None
+                        )
                     outcome = harness_runner(
                         harness,
                         workspace,
@@ -653,6 +715,7 @@ def _run_live_rows(
                         timeout_sec=timeout_sec,
                         opencode_toolchain=toolchain,
                         tools_dir=tools_dir,
+                        **runner_kwargs,
                     )
                     row["harness_executed"] = bool(outcome.executed)
                     row["harness_returncode"] = outcome.returncode
@@ -664,6 +727,16 @@ def _run_live_rows(
                             workspace / ".delta_harness" / "global_usage.db",
                             config,
                             model_id,
+                        )
+                        row["handoff_checked"] = _delta_handoff_evidence(
+                            workspace, scenario
+                        )
+                        row["usage_report_matches_telemetry"] = (
+                            _usage_report_matches_telemetry(
+                                workspace / ".delta_harness" / "global_usage.db",
+                                config,
+                                usage,
+                            )
                         )
                     else:
                         usage = parse_opencode_usage(outcome.stdout, config, model_id)
@@ -1024,7 +1097,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         type=str.upper,
         choices=list(SCENARIOS),
-        help="Scenario(s) to run (default: A, B, C).",
+        help="Scenario(s) to run (default: A, B, C, D).",
     )
     parser.add_argument(
         "--harness",
