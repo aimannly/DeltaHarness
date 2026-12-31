@@ -13,6 +13,7 @@ remain responsible for committing/transaction boundaries.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
@@ -344,6 +345,7 @@ def plan_approval_hash(
     plan_sha256: str,
     approved_by: str,
     approved_at: str,
+    secret: str | None = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -357,6 +359,12 @@ def plan_approval_hash(
         ensure_ascii=False,
         sort_keys=True,
     )
+    if secret is not None:
+        return hmac.new(
+            str(secret).encode("utf-8"),
+            payload.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -385,11 +393,14 @@ def approve_plan_artifact(
     plan_sha256: str,
     approved_by: str,
     approved_at: str,
+    approval_secret: str | None = None,
 ) -> str:
     """Record explicit approval provenance + content-hash binding.
 
-    The approval hash is an internal tamper-evidence marker for local audit,
-    not a cryptographic user signature.
+    When ``approval_secret`` is supplied (the live session secret), the hash
+    is an HMAC binding that cannot be recomputed from SQLite contents alone.
+    Without it the legacy deterministic audit hash is retained for direct DB
+    helper callers.
     """
     approval_hash = plan_approval_hash(
         session_id=session_id,
@@ -398,6 +409,7 @@ def approve_plan_artifact(
         plan_sha256=plan_sha256,
         approved_by=approved_by,
         approved_at=approved_at,
+        secret=approval_secret,
     )
     conn.execute(
         "UPDATE plan_artifacts SET status = 'approved', plan_sha256 = ?, "

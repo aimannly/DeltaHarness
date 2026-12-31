@@ -7,6 +7,8 @@ Free text that leaves the process (HTTP, SQLite, artifacts) must be wrapped in
 
 from __future__ import annotations
 
+import base64
+import bisect
 import hashlib
 import json
 import math
@@ -130,6 +132,11 @@ _PREFIX_MARKERS: tuple[tuple[str, ...], ...] = (
     ("sk-",),
     ("AKIA",),
     ("eyJ",),
+)
+_PREFIX_ANY_MARKER_RE = re.compile(
+    "|".join(
+        re.escape(marker) for markers in _PREFIX_MARKERS for marker in markers
+    )
 )
 
 _CREDENTIAL_URL_RE = re.compile(
@@ -299,32 +306,133 @@ _KEYWORD_SPACE_STEMS = (
 _HEX_CANDIDATE_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{16,}(?![0-9A-Za-z])"
 )
+_HEX_RUN_RE = re.compile(
+    r"(?<![0-9A-Za-z])(?:0[xX])?"
+    r"(?:[0-9A-Fa-f]{2}(?:[ \t\r\n:_-]*[0-9A-Fa-f]{2}){7,})"
+    r"(?![0-9A-Za-z])"
+)
+_NUMERIC_ENTITY_RE = re.compile(r"&#(?:[xX][0-9A-Fa-f]+|[0-9]+);?")
+_SAFE_UUID_RE = re.compile(
+    r"(?<![0-9A-Fa-f])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9A-Fa-f])"
+)
+_SAFE_SHA40_RE = re.compile(
+    r"(?<![0-9A-Za-z])[0-9a-fA-F]{40}(?![0-9A-Za-z])"
+)
+_SAFE_TIMESTAMP_RE = re.compile(
+    r"(?<![0-9A-Za-z])\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}"
+    r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?(?![0-9A-Za-z])"
+)
+_REFERENCE_SPAN_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\$\{[^}\r\n]+\}"),
+    re.compile(r"\{\{[^}\r\n]+\}\}"),
+    re.compile(r"\{[A-Za-z_][A-Za-z0-9_.-]*:[^}\r\n]+\}"),
+    re.compile(r"(?<![A-Za-z0-9_])\$[A-Za-z_][A-Za-z0-9_]*"),
+)
+_ZERO_WIDTH_CHARS = frozenset(
+    "\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\u00ad"
+)
+_SPLIT_CHUNK_RE = re.compile(
+    r"(?<![^\s\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\u00ad])"
+    r"[^\s\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\u00ad]{1,6}"
+    r"(?=[\s\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\u00ad]|$)"
+)
+_SPLIT_SEPARATOR_ONLY_RE = re.compile(
+    r"[\s\u200b\u200c\u200d\u200e\u200f\u2060\ufeff\u00ad]+"
+)
+_ZERO_WIDTH_TRANS = str.maketrans(
+    {char: " " for char in _ZERO_WIDTH_CHARS}
+)
+_SPLIT_MIN_COMPACTED = 13
+_NEUTRAL_REDACT_KEYS = frozenset(
+    {
+        "value",
+        "note",
+        "other",
+        "body",
+        "content",
+        "message",
+        "msg",
+        "text",
+        "data",
+        "code",
+        "query",
+        "label",
+        "title",
+        "name",
+        "path",
+        "url",
+        "command",
+        "description",
+        "comment",
+        "mysecret",
+        "dbpassword",
+        "clientsecret",
+        "privatekey",
+        "accesskey",
+        "export",
+    }
+)
+
+
+def _char_pattern(char: str) -> str:
+    if ord(char) < 128:
+        code = ord(char)
+        alternatives = [
+            re.escape(char),
+            rf"%{code:02x}",
+            rf"%25{code:02x}",
+            rf"%u{code:04x}",
+            rf"\\u{code:04x}",
+            rf"\\\\u{code:04x}",
+            rf"\\x{code:02x}",
+            rf"\\\\x{code:02x}",
+            rf"&#0*{code};",
+            rf"&#[xX]0*{code:x};",
+        ]
+        if char == "/":
+            alternatives.append(r"\\/")
+        return "(?:" + "|".join(alternatives) + ")"
+    encoded = "".join(f"%{byte:02x}" for byte in char.encode("utf-8"))
+    return (
+        "(?:"
+        + re.escape(char)
+        + "|"
+        + re.escape(encoded)
+        + f"|&#{ord(char)};|&#[xX]{ord(char):x};"
+        + ")"
+    )
+
+
+def _registered_hex_pattern(secret: str) -> str:
+    raw = secret.encode("utf-8")
+    if not raw:
+        return r"(?!)"
+    pieces = [f"(?:0[xX])?{byte:02x}" for byte in raw]
+    separator = r"(?:[ \t\r\n:_-]*)"
+    return "(?:" + separator.join(pieces) + ")"
 
 
 @lru_cache(maxsize=256)
 def _registered_secret_pattern(secret: str) -> re.Pattern[str]:
-    """Match a registered secret raw, case-folded, escaped, or %-encoded."""
+    """Match a registered secret raw, encoded, split, escaped, or %-encoded."""
     if len(secret) < 4:
         return re.compile(re.escape(secret), re.IGNORECASE if secret.isascii() else 0)
-    parts: list[str] = []
+    allow_whitespace = len(secret) >= 6
+    gaps: list[str] = []
     for char in secret:
-        if ord(char) < 128:
-            code = ord(char)
-            alternatives = [
-                re.escape(char),
-                rf"%{code:02x}",
-                rf"%25{code:02x}",
-                rf"%u{code:04x}",
-                rf"\\u{code:04x}",
-                rf"\\x{code:02x}",
-            ]
-            if char == "/":
-                alternatives.append(r"\\/")
-            parts.append("(?:" + "|".join(alternatives) + ")")
-        else:
-            encoded = "".join(f"%{byte:02x}" for byte in char.encode("utf-8"))
-            parts.append(f"(?:{re.escape(char)}|{re.escape(encoded)})")
-    return re.compile("".join(parts), re.IGNORECASE)
+        gaps.append(_char_pattern(char))
+    gap = (
+        r"(?:[\s\u200b-\u200f\u2060\ufeff\u00ad]*)"
+        if allow_whitespace
+        else r"(?:[\u200b-\u200f\u2060\ufeff\u00ad]*)"
+    )
+    char_sequence = gap.join(gaps)
+    hex_sequence = _registered_hex_pattern(secret)
+    return re.compile(
+        "(?:" + char_sequence + "|" + hex_sequence + ")",
+        re.IGNORECASE,
+    )
 
 
 def sanitize_surrogates(text: str) -> str:
@@ -394,10 +502,10 @@ _PATHLIKE_VALUE_RE = re.compile(
 )
 _NEUTRAL_ASSIGN_RE = re.compile(
     r"""(?ix)
-    (?<![A-Za-z0-9_])
-    (?P<keyword>value|note|other)
-    (?![A-Za-z0-9_])
-    \s*[:=]\s*
+    (?<![A-Za-z0-9_.-])
+    (?P<keyword>[A-Za-z_][A-Za-z0-9_.-]{1,63})
+    (?![A-Za-z0-9_.-])
+    [ \t]*[:=][ \t]*
     (?:
         "(?P<dquoted>[^"\r\n]{6,})"
       | '(?P<squoted>[^'\r\n]{6,})'
@@ -405,10 +513,47 @@ _NEUTRAL_ASSIGN_RE = re.compile(
     )
     """
 )
+_YAML_BLOCK_HEADER_RE = re.compile(
+    r"^[ \t]*[A-Za-z0-9_.-]+[ \t]*:[ \t]*(?:\||>)[+-]?[ \t]*(?:#.*)?$"
+)
+_TOML_MULTILINE_HEADER_RE = re.compile(
+    r'^[ \t]*[A-Za-z0-9_.-]+[ \t]*=[ \t]*(?P<quote>"""|\'\'\')(?P<rest>.*)$'
+)
+_BLOCK_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./+=-])[A-Za-z0-9_./+=-]{6,}(?![A-Za-z0-9_./+=-])"
+)
 
 
 def _looks_like_path_value(value: str) -> bool:
-    return _PATHLIKE_VALUE_RE.fullmatch(str(value or "").strip()) is not None
+    text = str(value or "").strip()
+    if _PATHLIKE_VALUE_RE.fullmatch(text) is not None:
+        return True
+    if "\\" in text:
+        return True
+    if re.match(r"^[A-Za-z]:[\\/]", text):
+        return True
+    if "/" in text and re.search(r"\.[A-Za-z0-9]{1,8}(?:$|[?#])", text):
+        return True
+    if text.startswith(("/", "./", "../", "~/", "\\\\")):
+        return True
+    return False
+
+
+def _is_safe_literal_token(token: str) -> bool:
+    text = str(token or "").strip().rstrip(".,;:")
+    if not text:
+        return True
+    if _SAFE_UUID_RE.fullmatch(text):
+        return True
+    if _SAFE_SHA40_RE.fullmatch(text):
+        return True
+    if _SAFE_TIMESTAMP_RE.fullmatch(text):
+        return True
+    if _looks_like_path_value(text):
+        return True
+    if text.startswith(("${", "{env:", "{auth:", "{{", "$", "%")):
+        return True
+    return False
 
 
 def _looks_like_low_entropy_token(value: str) -> bool:
@@ -417,7 +562,7 @@ def _looks_like_low_entropy_token(value: str) -> bool:
         return False
     if any(ch.isspace() for ch in text):
         return False
-    if _looks_like_path_value(text):
+    if _looks_like_path_value(text) or _is_safe_literal_token(text):
         return False
     if text.lower() in _KEYWORD_STOPVALUES:
         return False
@@ -430,6 +575,31 @@ def _looks_like_low_entropy_token(value: str) -> bool:
     letters = sum(1 for ch in text if ch.isalpha())
     digits = sum(1 for ch in text if ch.isdigit())
     return letters >= 2 and digits >= 2 and shannon_entropy(text) < 3.8
+
+
+def _looks_like_token_candidate(value: str) -> bool:
+    """Broader token-like predicate used for decoded values/blocks.
+
+    Unlike :func:`_looks_like_low_entropy_token` this also recognizes
+    high-entropy random tokens (so hex/base64 decoding can flag them), while
+    still rejecting prose, paths, IDs, timestamps and references.
+    """
+    text = str(value or "").strip()
+    if len(text) < 12 or len(text) > 256:
+        return False
+    if any(ch.isspace() for ch in text):
+        return False
+    if _looks_like_path_value(text) or _is_safe_literal_token(text):
+        return False
+    if text.lower() in _KEYWORD_STOPVALUES:
+        return False
+    if text.startswith(_KEYWORD_STOP_PREFIXES):
+        return False
+    if not all(ch.isalnum() or ch in "_-./+=" for ch in text):
+        return False
+    if _looks_like_low_entropy_token(text):
+        return True
+    return shannon_entropy(text) >= 4.0 or len(set(text)) <= 2
 
 
 def _normalize_json_key(key: str) -> str:
@@ -547,6 +717,7 @@ def _scan_embedded_json_string(
     end: int,
     candidates: list[tuple[int, int, int]],
     span_map: list[int] | None,
+    safe_spans: list[tuple[int, int]] | None = None,
 ) -> None:
     raw = text[start:end]
     if ":" not in raw:
@@ -556,20 +727,33 @@ def _scan_embedded_json_string(
         child_map = [start + offset for offset in local_map]
     else:
         child_map = [span_map[start + offset] for offset in local_map]
-    _scan_json_layer(decoded, candidates, child_map)
+    _scan_json_layer(decoded, candidates, child_map, safe_spans)
+
+
+def _map_span(
+    start: int,
+    end: int,
+    span_map: list[int] | None,
+) -> tuple[int, int]:
+    if span_map is not None:
+        start = span_map[start]
+        end = span_map[end]
+    return start, end
 
 
 def _scan_json_layer(
     text: str,
     candidates: list[tuple[int, int, int]],
     span_map: list[int] | None = None,
+    safe_spans: list[tuple[int, int]] | None = None,
 ) -> None:
     """Scan one JSON layer in a single pass with a container stack."""
     n = len(text)
     if n == 0:
         return
-    # Frame: [container_kind, inside_sensitive_value, pending_sensitive_value]
-    stack: list[list[object]] = [["root", False, False]]
+    # Frame: [container_kind, inside_sensitive, pending_sensitive,
+    #         inside_safe, pending_safe, inside_neutral, pending_neutral]
+    stack: list[list[object]] = [["root", False, False, False, False, False, False]]
     i = 0
     while i < n:
         ch = text[i]
@@ -591,24 +775,68 @@ def _scan_json_layer(
                 key_text = content
                 if "\\" in content:
                     key_text, _ = _json_unescape_with_map(content)
-                frame[2] = bool(key_text and _is_sensitive_json_key(key_text))
+                key_sensitive = bool(key_text and _is_sensitive_json_key(key_text))
+                normalized_key = _normalize_json_key(key_text) if key_text else ""
+                key_neutral = bool(
+                    not key_sensitive and normalized_key in _NEUTRAL_REDACT_KEYS
+                )
+                if frame[3]:
+                    # Values nested under a safe parent stay safe unless they
+                    # are assigned to an explicitly sensitive key.
+                    frame[2] = key_sensitive
+                    frame[4] = bool(not key_sensitive)
+                    frame[6] = False
+                else:
+                    frame[2] = key_sensitive
+                    frame[4] = bool(not key_sensitive and not key_neutral)
+                    frame[6] = key_neutral
                 i = after
                 continue
             sensitive = bool(frame[1] or frame[2])
+            safe = bool((frame[3] or frame[4]) and not sensitive and not (frame[5] or frame[6]))
+            neutral = bool(frame[5] or frame[6])
             frame[2] = False
+            frame[4] = False
+            frame[6] = False
             if sensitive:
                 _append_json_value_candidate(candidates, text, start, end, span_map)
+            elif neutral:
+                value = text[start:end]
+                if _looks_like_low_entropy_token(value):
+                    mapped = _map_span(start, end, span_map)
+                    if mapped[1] > mapped[0]:
+                        candidates.append((mapped[0], mapped[1], 2))
+                else:
+                    _scan_embedded_json_string(
+                        text, start, end, candidates, span_map, safe_spans
+                    )
+            elif safe:
+                if safe_spans is not None:
+                    mapped = _map_span(start, end, span_map)
+                    if mapped[1] > mapped[0]:
+                        safe_spans.append(mapped)
+                _scan_embedded_json_string(
+                    text, start, end, candidates, span_map, safe_spans
+                )
             else:
                 _scan_embedded_json_string(
-                    text, start, end, candidates, span_map
+                    text, start, end, candidates, span_map, safe_spans
                 )
             i = after
             continue
         if ch in "{[":
             frame = stack[-1]
             sensitive = bool(frame[1] or frame[2])
+            neutral = bool((frame[5] or frame[6]) and not sensitive)
+            safe = bool(
+                (frame[3] or frame[4])
+                and not sensitive
+                and not neutral
+            )
             frame[2] = False
-            stack.append([ch, sensitive, False])
+            frame[4] = False
+            frame[6] = False
+            stack.append([ch, sensitive, False, safe, False, neutral, False])
             i += 1
             continue
         if ch in "}]":
@@ -616,16 +844,22 @@ def _scan_json_layer(
                 stack.pop()
             else:
                 stack[-1][2] = False
+                stack[-1][4] = False
+                stack[-1][6] = False
             i += 1
             continue
         if ch == ",":
             stack[-1][2] = False
+            stack[-1][4] = False
+            stack[-1][6] = False
             i += 1
             continue
         if ch == ":" or ch.isspace():
             i += 1
             continue
         stack[-1][2] = False
+        stack[-1][4] = False
+        stack[-1][6] = False
         i += 1
 
 
@@ -663,7 +897,9 @@ def _has_raw_escaped_quotes(text: str) -> bool:
 
 
 def _collect_json_candidates(
-    text: str, candidates: list[tuple[int, int, int]]
+    text: str,
+    candidates: list[tuple[int, int, int]],
+    safe_spans: list[tuple[int, int]] | None = None,
 ) -> None:
     lowered = text.lower()
     if (
@@ -675,9 +911,9 @@ def _collect_json_candidates(
         return
     if _has_raw_escaped_quotes(text):
         decoded, raw_map = _json_unescape_with_map(text)
-        _scan_json_layer(decoded, candidates, raw_map)
+        _scan_json_layer(decoded, candidates, raw_map, safe_spans)
     else:
-        _scan_json_layer(text, candidates)
+        _scan_json_layer(text, candidates, None, safe_spans)
 
 
 def _append_json_value_candidate(
@@ -857,20 +1093,25 @@ def _canonical_path(path: str | os.PathLike[str]) -> str:
 def _is_sensitive_origin(origin: str | None) -> bool:
     if not origin:
         return False
-    normalized = normalize_origin = str(origin).replace("\\", "/")
-    parts = [part.lower() for part in normalized.split("/") if part]
+    normalized = str(origin).replace("\\", "/")
+    parts = [part for part in normalized.split("/") if part]
     if not parts:
         return False
-    basename = parts[-1]
+    basename = parts[-1].lower()
     if basename in _SENSITIVE_ORIGIN_NAMES:
         return True
     if basename.startswith(".env"):
         return True
-    if len(parts) >= 2 and parts[-2] == ".git" and basename == "config":
+    if len(parts) >= 2 and parts[-2].lower() == ".git" and basename == "config":
         return True
-    if ".delta_harness" in parts:
+    if any(part.lower() == ".delta_harness" for part in parts):
         return True
-    return False
+    try:
+        from delta_harness.tools.path_guard import sensitive_name_kind
+
+        return sensitive_name_kind(basename, path_parts=parts) is not None
+    except Exception:
+        return False
 
 
 def _decode_escapes_with_maps(
@@ -967,6 +1208,232 @@ def _decode_escapes_with_maps(
     if not changed:
         return None
     return "".join(decoded), starts, ends
+
+
+def _decode_html_entities_with_maps(
+    text: str,
+) -> tuple[str, list[int], list[int]] | None:
+    if "&#" not in text:
+        return None
+    decoded: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    changed = False
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if ch == "&":
+            match = _NUMERIC_ENTITY_RE.match(text, index)
+            if match is not None:
+                entity = match.group(0)
+                body = entity[2:].rstrip(";")
+                try:
+                    decoded_char = chr(
+                        int(body[1:], 16)
+                        if body[:1] in {"x", "X"}
+                        else int(body, 10)
+                    )
+                except (ValueError, OverflowError):
+                    decoded_char = None
+                if decoded_char is not None:
+                    decoded.append(decoded_char)
+                    starts.append(index)
+                    ends.append(match.end())
+                    changed = True
+                    index = match.end()
+                    continue
+        decoded.append(ch)
+        starts.append(index)
+        ends.append(index + 1)
+        index += 1
+    if not changed:
+        return None
+    return "".join(decoded), starts, ends
+
+
+def _merge_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[tuple[int, int]] = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _safe_literal_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    if "${" in text:
+        spans.extend(
+            (match.start(), match.end())
+            for match in _REFERENCE_SPAN_RES[0].finditer(text)
+        )
+    if "{{" in text:
+        spans.extend(
+            (match.start(), match.end())
+            for match in _REFERENCE_SPAN_RES[1].finditer(text)
+        )
+    if "{" in text:
+        spans.extend(
+            (match.start(), match.end())
+            for match in _REFERENCE_SPAN_RES[2].finditer(text)
+        )
+    if "$" in text:
+        spans.extend(
+            (match.start(), match.end())
+            for match in _REFERENCE_SPAN_RES[3].finditer(text)
+        )
+    for pattern in (_SAFE_UUID_RE, _SAFE_SHA40_RE, _SAFE_TIMESTAMP_RE):
+        spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
+    return _merge_spans(spans)
+
+
+def _spans_overlap(
+    start: int, end: int, spans: Sequence[tuple[int, int]]
+) -> bool:
+    if not spans:
+        return False
+    # Callers pass sorted, merged safe spans (see _safe_literal_spans).
+    index = bisect.bisect_left(spans, (end,)) - 1
+    if index < 0:
+        return False
+    span_start, span_end = spans[index]
+    return span_start < end and span_end > start
+
+
+def _low_token_spans(text: str) -> list[tuple[int, int, int]]:
+    spans: list[tuple[int, int, int]] = []
+    for match in _BLOCK_TOKEN_RE.finditer(text):
+        token = match.group(0)
+        if _looks_like_low_entropy_token(token):
+            spans.append((match.start(), match.end(), 2))
+    return spans
+
+
+def _collect_block_scalar_candidates(text: str) -> list[tuple[int, int, int]]:
+    """Collect token-like low-entropy values inside YAML/TOML block scalars."""
+    candidates: list[tuple[int, int, int]] = []
+    if (
+        "|" not in text
+        and ">" not in text
+        and '"""' not in text
+        and "'''" not in text
+    ):
+        return candidates
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    line_info: list[tuple[int, str, int]] = []
+    for raw_line in lines:
+        stripped_newline = raw_line.rstrip("\r\n")
+        line_info.append((offset, stripped_newline, offset + len(raw_line)))
+        offset += len(raw_line)
+
+    def scan_block_lines(start_index: int, end_index: int) -> None:
+        for line_start, line_text, _line_end in line_info[start_index:end_index]:
+            for match in _BLOCK_TOKEN_RE.finditer(line_text):
+                token = match.group(0)
+                if _looks_like_low_entropy_token(token):
+                    candidates.append(
+                        (
+                            line_start + match.start(),
+                            line_start + match.end(),
+                            2,
+                        )
+                    )
+
+    index = 0
+    while index < len(line_info):
+        line_start, line_text, _line_end = line_info[index]
+        if _YAML_BLOCK_HEADER_RE.match(line_text):
+            header_indent = len(line_text) - len(line_text.lstrip(" \t"))
+            block_start = index + 1
+            end = block_start
+            while end < len(line_info):
+                _, candidate_line, _ = line_info[end]
+                if not candidate_line.strip():
+                    end += 1
+                    continue
+                indent = len(candidate_line) - len(candidate_line.lstrip(" \t"))
+                if indent <= header_indent:
+                    break
+                end += 1
+            scan_block_lines(block_start, end)
+            index = end
+            continue
+        toml_match = _TOML_MULTILINE_HEADER_RE.match(line_text)
+        if toml_match is not None:
+            quote = toml_match.group("quote")
+            rest = toml_match.group("rest")
+            rest_start = toml_match.start("rest")
+            if quote in rest:
+                content_end = rest.index(quote)
+                content = rest[:content_end]
+                content_offset = line_start + rest_start
+                for match in _BLOCK_TOKEN_RE.finditer(content):
+                    token = match.group(0)
+                    if _looks_like_low_entropy_token(token):
+                        candidates.append(
+                            (
+                                content_offset + match.start(),
+                                content_offset + match.end(),
+                                2,
+                            )
+                        )
+                index += 1
+                continue
+            if rest.strip():
+                content_offset = line_start + rest_start
+                for match in _BLOCK_TOKEN_RE.finditer(rest):
+                    token = match.group(0)
+                    if _looks_like_low_entropy_token(token):
+                        candidates.append(
+                            (
+                                content_offset + match.start(),
+                                content_offset + match.end(),
+                                2,
+                            )
+                        )
+            end = index + 1
+            while end < len(line_info):
+                _, candidate_line, _ = line_info[end]
+                if quote in candidate_line:
+                    before = candidate_line[: candidate_line.index(quote)]
+                    content_pos = line_info[end][0]
+                    for match in _BLOCK_TOKEN_RE.finditer(before):
+                        token = match.group(0)
+                        if _looks_like_low_entropy_token(token):
+                            candidates.append(
+                                (
+                                    content_pos + match.start(),
+                                    content_pos + match.end(),
+                                    2,
+                                )
+                            )
+                    break
+                end += 1
+            scan_block_lines(index + 1, end)
+            index = end + 1
+            continue
+        index += 1
+    return candidates
+
+
+def _compacted_whitespace_view(
+    text: str,
+) -> tuple[str, list[int]]:
+    compacted: list[str] = []
+    mapping: list[int] = []
+    for index, char in enumerate(text):
+        if char.isspace() or char in _ZERO_WIDTH_CHARS:
+            continue
+        compacted.append(char)
+        mapping.append(index)
+    return "".join(compacted), mapping
 
 
 class LocalTokenVault:
@@ -1098,6 +1565,8 @@ class LocalTokenVault:
             value = match.group(0)
             if len(value) < self._hex_min_length:
                 continue
+            if self.is_allowlisted(value):
+                continue
             # Router request IDs (``req-<uuid4 hex>``) are correlation handles,
             # not secrets; keep them stable unless a registered secret matches
             # (registered spans above still win). Same-hex content elsewhere
@@ -1108,6 +1577,8 @@ class LocalTokenVault:
                 and text[match.start() - 4 : match.start()].lower() == "req-"
             ):
                 continue
+            if _SAFE_SHA40_RE.fullmatch(value) or _SAFE_TIMESTAMP_RE.fullmatch(value):
+                continue
             if shannon_entropy(value) < self._hex_entropy_min:
                 continue
             spans.append((match.start(), match.end(), 1))
@@ -1116,6 +1587,14 @@ class LocalTokenVault:
             raw_value = value.rstrip("=")
             length = len(raw_value)
             if length < self._base64_min_length:
+                continue
+            if _is_safe_literal_token(raw_value) or self.is_allowlisted(raw_value):
+                continue
+            if (
+                length == 32
+                and match.start() >= 4
+                and text[match.start() - 4 : match.start()].lower() == "req-"
+            ):
                 continue
             entropy = shannon_entropy(raw_value)
             if length <= 22:
@@ -1132,10 +1611,242 @@ class LocalTokenVault:
                     entropy >= 4.2 and (has_digit or (has_lower and has_upper))
                 ):
                     continue
-            elif entropy < self._base64_entropy_min:
-                continue
+            else:
+                # Smooth the old 22/23 boundary jump: 24+ char lower/digit
+                # tokens with ~4.39 entropy are realistic keys, while
+                # ALLCAPS_WITH_UNDERSCORES constants, prose and path-like
+                # slash tokens stay below the 4.30 floor or fail class check.
+                min_entropy = min(self._base64_entropy_min, 4.30)
+                if entropy < min_entropy:
+                    continue
+                has_lower = any(ch.islower() for ch in raw_value)
+                has_upper = any(ch.isupper() for ch in raw_value)
+                has_digit = any(ch.isdigit() for ch in raw_value)
+                if has_upper and not has_lower and not has_digit:
+                    continue
+                if has_upper and not has_lower and "_" in raw_value:
+                    continue
             spans.append((match.start(), match.end(), 1))
         return spans
+
+    def _decoded_text_sensitive(self, decoded: str) -> bool:
+        if not decoded or len(decoded) > 4096:
+            return False
+        if self._secrets:
+            lowered = decoded.lower()
+            for secret in self._secrets.values():
+                if not secret:
+                    continue
+                if secret.lower() in lowered:
+                    return True
+                if _registered_secret_pattern(secret).search(decoded):
+                    return True
+        if self._prefix_spans(decoded) or self._entropy_spans(decoded):
+            return True
+        for match in _BLOCK_TOKEN_RE.finditer(decoded):
+            token = match.group(0)
+            if _looks_like_token_candidate(token):
+                return True
+        return False
+
+    def _encoded_spans(
+        self,
+        text: str,
+        safe_spans: Sequence[tuple[int, int]] | None = None,
+    ) -> list[tuple[int, int, int]]:
+        spans: list[tuple[int, int, int]] = []
+        for match in _HEX_RUN_RE.finditer(text):
+            raw = match.group(0).strip()
+            if raw[:2].lower() == "0x":
+                raw = raw[2:]
+            digits = re.sub(r"[^0-9A-Fa-f]", "", raw)
+            if len(digits) < 16 or len(digits) % 2:
+                continue
+            try:
+                decoded_bytes = bytes.fromhex(digits)
+                decoded = decoded_bytes.decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if any(ord(ch) < 32 and ch not in "\t\r\n" for ch in decoded):
+                continue
+            if self._decoded_text_sensitive(decoded):
+                spans.append((match.start(), match.end(), 5))
+        for match in _BASE64_CANDIDATE_RE.finditer(text):
+            if safe_spans is None:
+                safe_spans = _safe_literal_spans(text)
+            if _spans_overlap(match.start(), match.end(), safe_spans):
+                continue
+            raw = match.group(0).rstrip("=")
+            if len(raw) < 16:
+                continue
+            if _is_safe_literal_token(raw) or self.is_allowlisted(raw):
+                continue
+            normalized = raw.replace("-", "+").replace("_", "/")
+            normalized += "=" * ((-len(normalized)) % 4)
+            try:
+                decoded_bytes = base64.b64decode(normalized, validate=True)
+                decoded = decoded_bytes.decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if any(ord(ch) < 32 and ch not in "\t\r\n" for ch in decoded):
+                continue
+            if self._decoded_text_sensitive(decoded):
+                spans.append((match.start(), match.end(), 5))
+        return spans
+
+    def _split_spans(
+        self,
+        text: str,
+        safe_spans: Sequence[tuple[int, int]] | None = None,
+    ) -> list[tuple[int, int, int]]:
+        """Detect secrets split by whitespace/zero-width separators.
+
+        A candidate only survives when every contiguous non-separator run is
+        at most 6 chars and there are at least two separators.  Scanning
+        maximal runs of such short chunks avoids compacting the entire
+        document (and avoids high-entropy false candidates in normal logs).
+        """
+        spans: list[tuple[int, int, int]] = []
+        if len(text) < 16:
+            return spans
+        # Cheap prefilter: a candidate needs >= _SPLIT_MIN_COMPACTED chars
+        # compacted from consecutive short chunks (or a shorter run containing
+        # a prefix marker).  str.split() is C-level and avoids regex scans on
+        # ordinary log text with no split candidate.
+        translated = text.translate(_ZERO_WIDTH_TRANS)
+        run_parts: list[str] = []
+        run_length = 0
+        has_candidate_run = False
+
+        def check_run(parts: list[str], length: int) -> bool:
+            if length >= _SPLIT_MIN_COMPACTED:
+                return True
+            if length >= 7:
+                compacted_run = "".join(parts)
+                return _PREFIX_ANY_MARKER_RE.search(compacted_run) is not None
+            return False
+
+        for token in translated.split():
+            if len(token) <= 6:
+                run_parts.append(token)
+                run_length += len(token)
+                if run_length >= _SPLIT_MIN_COMPACTED:
+                    has_candidate_run = True
+                    break
+            else:
+                if run_parts and check_run(run_parts, run_length):
+                    has_candidate_run = True
+                    break
+                run_parts = []
+                run_length = 0
+        if not has_candidate_run and run_parts:
+            has_candidate_run = check_run(run_parts, run_length)
+        if not has_candidate_run:
+            return spans
+        safe_cache = safe_spans
+
+        def process_run(run: list[tuple[int, str]]) -> None:
+            nonlocal safe_cache
+            if len(run) < 2:
+                return
+            compacted = "".join(chunk for _raw_start, chunk in run)
+            if len(compacted) < 7:
+                return
+            candidates: list[tuple[int, int, int]] = []
+            if _PREFIX_ANY_MARKER_RE.search(compacted) is not None:
+                candidates.extend(self._prefix_spans(compacted))
+            if len(compacted) >= 16:
+                candidates.extend(self._entropy_spans(compacted))
+            if not candidates:
+                return
+            cumulative: list[int] = []
+            position = 0
+            for _raw_start, chunk in run:
+                cumulative.append(position)
+                position += len(chunk)
+            for start, end, priority in candidates:
+                if start >= len(compacted) or end <= start:
+                    continue
+                chunk_index = bisect.bisect_right(cumulative, start) - 1
+                if chunk_index < 0:
+                    continue
+                raw_start = run[chunk_index][0] + (start - cumulative[chunk_index])
+                end_index = bisect.bisect_right(cumulative, end - 1) - 1
+                if end_index < chunk_index:
+                    continue
+                raw_end = (
+                    run[end_index][0]
+                    + ((end - 1) - cumulative[end_index])
+                    + 1
+                )
+                if safe_cache is None:
+                    safe_cache = _safe_literal_spans(text)
+                if _spans_overlap(raw_start, raw_end, safe_cache):
+                    continue
+                original = text[raw_start:raw_end]
+                separator_count = 0
+                max_run = 0
+                current_run = 0
+                for char in original:
+                    if char.isspace() or char in _ZERO_WIDTH_CHARS:
+                        separator_count += 1
+                        current_run = 0
+                        continue
+                    current_run += 1
+                    if current_run > max_run:
+                        max_run = current_run
+                if separator_count < 2 or max_run > 6:
+                    continue
+                spans.append((raw_start, raw_end, priority))
+
+        run: list[tuple[int, str]] = []
+        previous_end = -1
+        for match in _SPLIT_CHUNK_RE.finditer(text):
+            chunk = match.group(0)
+            if previous_end >= 0:
+                gap = text[previous_end : match.start()]
+                if _SPLIT_SEPARATOR_ONLY_RE.fullmatch(gap) is None:
+                    if len(run) >= 2:
+                        process_run(run)
+                    run = []
+            run.append((match.start(), chunk))
+            previous_end = match.end()
+        if len(run) >= 2:
+            process_run(run)
+        return spans
+
+    def _register_mapped_decoded_spans(
+        self,
+        decoded: str,
+        starts: Sequence[int],
+        ends: Sequence[int],
+        candidates: list[tuple[int, int, int]],
+        safe_spans: Sequence[tuple[int, int]],
+    ) -> None:
+        if not decoded or not starts:
+            return
+        decoded_spans = (
+            self._prefix_spans(decoded)
+            + self._entropy_spans(decoded)
+            + _low_token_spans(decoded)
+        )
+        for start, end, priority in decoded_spans:
+            if start >= len(starts) or end <= start:
+                continue
+            raw_start = starts[start]
+            raw_end = ends[min(end - 1, len(ends) - 1)]
+            if raw_end <= raw_start:
+                continue
+            # Only spans that actually contain a decoded escape are new
+            # findings.  Plain ASCII tokens elsewhere in the same document
+            # were already scanned on the raw text; flagging them here would
+            # over-redact structural JSON keys/prose merely because some
+            # unrelated string in the document contained \\ or \u escapes.
+            if raw_end - raw_start == end - start:
+                continue
+            if _spans_overlap(raw_start, raw_end, safe_spans):
+                continue
+            candidates.append((raw_start, raw_end, priority))
 
     # --- Scrubbing ---------------------------------------------------------
 
@@ -1194,6 +1905,24 @@ class LocalTokenVault:
                 candidates.append((match.start("password"), match.end("password"), 4))
 
         candidates.extend(self._prefix_spans(cleaned))
+        safe_spans: list[tuple[int, int]] | None = None
+
+        def get_safe_spans() -> list[tuple[int, int]]:
+            nonlocal safe_spans
+            if safe_spans is None:
+                safe_spans = _safe_literal_spans(cleaned)
+            return safe_spans
+
+        cleaned_lower = cleaned.lower()
+        if (
+            '"' in cleaned
+            or "'" in cleaned
+            or "\\u0022" in cleaned_lower
+            or "\\u0027" in cleaned_lower
+        ):
+            _collect_json_candidates(cleaned, candidates, get_safe_spans())
+            if safe_spans is not None:
+                safe_spans = _merge_spans(safe_spans)
 
         # Also detect secrets written with Unicode/hex/percent escapes such as
         # ``\u0067hp_...`` or ``\u0073\u006b-...`` and map the redacted span
@@ -1201,15 +1930,22 @@ class LocalTokenVault:
         decoded = _decode_escapes_with_maps(cleaned)
         if decoded is not None:
             decoded_text, starts, ends = decoded
-            for start, end, priority in (
-                self._prefix_spans(decoded_text) + self._entropy_spans(decoded_text)
-            ):
-                if start >= len(starts) or end <= start:
-                    continue
-                raw_start = starts[start]
-                raw_end = ends[min(end - 1, len(ends) - 1)]
-                if raw_end > raw_start:
-                    candidates.append((raw_start, raw_end, priority))
+            self._register_mapped_decoded_spans(
+                decoded_text, starts, ends, candidates, get_safe_spans()
+            )
+        html_decoded = _decode_html_entities_with_maps(cleaned)
+        if html_decoded is not None:
+            decoded_text, starts, ends = html_decoded
+            self._register_mapped_decoded_spans(
+                decoded_text, starts, ends, candidates, get_safe_spans()
+            )
+        candidates.extend(self._encoded_spans(cleaned, safe_spans))
+        candidates.extend(self._split_spans(cleaned, safe_spans))
+        for block_start, block_end, block_priority in _collect_block_scalar_candidates(
+            cleaned
+        ):
+            if not _spans_overlap(block_start, block_end, get_safe_spans()):
+                candidates.append((block_start, block_end, block_priority))
 
         # Prefilters below use an exact substring check only for ASCII text.
         # Non-ASCII text keeps the original regex scan because ``re.IGNORECASE``
@@ -1267,9 +2003,27 @@ class LocalTokenVault:
                     continue
                 candidates.append((start, end, 2))
 
-        if ascii_lower is None or any(
-            stem in ascii_lower for stem in ("value", "note", "other")
-        ):
+        neutral_scan_needed = ascii_lower is None or (
+            (":" in cleaned or "=" in cleaned)
+            and (
+                any(stem in ascii_lower for stem in _NEUTRAL_REDACT_KEYS)
+                or "_" in cleaned
+                or "-" in cleaned
+                or "." in cleaned
+            )
+        )
+        if ascii_lower is not None and neutral_scan_needed:
+            # Check the normalized form once instead of once per key.
+            if not any(stem in ascii_lower for stem in _NEUTRAL_REDACT_KEYS):
+                normalized_lower = (
+                    ascii_lower.replace("_", "")
+                    .replace("-", "")
+                    .replace(".", "")
+                )
+                neutral_scan_needed = any(
+                    stem in normalized_lower for stem in _NEUTRAL_REDACT_KEYS
+                )
+        if neutral_scan_needed:
             for match in _NEUTRAL_ASSIGN_RE.finditer(cleaned):
                 if match.group("dquoted") is not None:
                     start, end = match.span("dquoted")
@@ -1280,22 +2034,67 @@ class LocalTokenVault:
                 else:
                     start, end = match.span("value")
                     value = match.group("value")
+                keyword = _normalize_json_key(match.group("keyword") or "")
+                if keyword in {
+                    "hex",
+                    "b64",
+                    "base64",
+                    "sha",
+                    "sha1",
+                    "sha256",
+                    "sha512",
+                    "hash",
+                    "digest",
+                    "commit",
+                    "uuid",
+                    "id",
+                    "key",
+                } or keyword.endswith(
+                    (
+                        "sha256",
+                        "sha1",
+                        "sha512",
+                        "md5",
+                        "hash",
+                        "digest",
+                        "checksum",
+                        "uuid",
+                        "timestamp",
+                        "createdat",
+                        "updatedat",
+                        "size",
+                        "count",
+                        "bytes",
+                    )
+                ):
+                    continue
                 if not _looks_like_low_entropy_token(value):
+                    continue
+                if _spans_overlap(start, end, get_safe_spans()):
                     continue
                 candidates.append((start, end, 2))
 
-        _collect_json_candidates(cleaned, candidates)
-
-        candidates.extend(self._entropy_spans(cleaned))
+        for start, end, priority in self._entropy_spans(cleaned):
+            if not _spans_overlap(start, end, get_safe_spans()):
+                candidates.append((start, end, priority))
 
         if _is_sensitive_origin(origin):
+            safe_for_origin = get_safe_spans()
             for match in _STRICT_ORIGIN_TOKEN_RE.finditer(cleaned):
                 start, end = match.span()
-                token = cleaned[start:end]
                 while end > start and cleaned[end - 1] == ".":
                     end -= 1
                 token = cleaned[start:end]
                 if len(token) < 12 or self.is_allowlisted(token):
+                    continue
+                if _spans_overlap(start, end, safe_for_origin):
+                    continue
+                if (
+                    _is_safe_literal_token(token)
+                    or _looks_like_path_value(token)
+                    or "/" in token
+                    or "\\" in token
+                ):
                     continue
                 has_letter = any(ch.isalpha() for ch in token)
                 has_digit = any(ch.isdigit() for ch in token)

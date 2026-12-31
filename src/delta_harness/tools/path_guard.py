@@ -53,26 +53,50 @@ DEFAULT_DENY_PATTERNS: tuple[str, ...] = (
 # cover the sensitive file classes reported in the v0.5 security matrix.
 BUILTIN_DENY_PATTERNS: tuple[str, ...] = (
     "**/env",
+    "**/env.*",
     "**/*.env",
     "**/local.env",
     "**/environment.json",
+    "**/environment.*",
     "**/id_rsa",
     "**/id_rsa.*",
+    "**/id_rsa_*",
+    "**/idrsa",
+    "**/idrsa.*",
     "**/id_ed25519",
     "**/id_ed25519.*",
+    "**/id_ed25519_*",
     "**/id_ecdsa",
     "**/id_ecdsa.*",
     "**/id_dsa",
     "**/id_dsa.*",
+    "**/authorized_keys",
+    "**/authorized_keys*",
+    "**/.pgpass",
+    "**/.pgpass.*",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.jks",
+    "**/*.ppk",
+    "**/*.kdbx",
+    "**/*.keystore",
+    "**/kubeconfig",
+    "**/.kube/config",
+    "**/.docker/config.json",
+    "**/docker/config.json",
     "**/credentials.json",
     "**/credentials.jsonc",
+    "**/credentials.json.*",
     "**/secrets.json",
     "**/secrets.jsonc",
+    "**/secrets.py",
+    "**/secrets.*",
     "**/tokens.txt",
     "**/tokens.json",
 )
 
-# Sensitive config-like files: reading requires confirmation unless the file
+# Sensitive config-like names: reading requires confirmation unless the file
 # contains a literal credential (then it is denied), writing requires
 # confirmation, and deleting still asks for confirmation.
 SENSITIVE_CONFIG_NAMES: frozenset[str] = frozenset(
@@ -80,11 +104,124 @@ SENSITIVE_CONFIG_NAMES: frozenset[str] = frozenset(
         "config.json",
         "config.jsonc",
         "settings.json",
+        "settings.jsonc",
         "appsettings.json",
+        "appsettings.jsonc",
         "opencode.json",
         "opencode.jsonc",
     }
 )
+
+_BACKUP_SUFFIX_RE = re.compile(
+    r"(?:(?:\.(?:bak|backup|old|orig|save|tmp|copy|swp|swo))|"
+    r"(?:[-_.]?(?:bak|backup|old|orig))|~)+$",
+    re.IGNORECASE,
+)
+_SENSITIVE_SECRET_EXTENSIONS = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".ppk",
+    ".kdbx",
+    ".keystore",
+)
+
+
+def _strip_backup_suffix(name: str) -> str:
+    base = name
+    for _ in range(4):
+        updated = _BACKUP_SUFFIX_RE.sub("", base)
+        if updated == base or not updated:
+            break
+        base = updated
+    return base
+
+
+def sensitive_name_kind(
+    basename: str, *, path_parts: Sequence[str] | None = None
+) -> str | None:
+    """Classify a basename (and optional directory parts) as secret/config.
+
+    ``"secret"`` means deny for read/write/delete; ``"config"`` means
+    confirmation-gated (with literal-key content checks).  Backup suffixes
+    (``.bak``, ``_backup``, ``~``), case variants and near-miss names such as
+    ``idrsa.bak`` / ``secrets.py`` / ``appsettings.Development.json`` are
+    normalized before matching.
+    """
+    normalized = normalize_for_guard(str(basename or "")).casefold()
+    if not normalized:
+        return None
+    base = _strip_backup_suffix(normalized)
+    lower_parts = [
+        normalize_for_guard(str(part)).casefold()
+        for part in (path_parts or ())
+        if str(part or "")
+    ]
+    # Directory-scoped credential files.
+    if lower_parts:
+        parts_without_file = lower_parts[:-1] if lower_parts[-1] == normalized else lower_parts
+        if ".kube" in parts_without_file and base == "config":
+            return "secret"
+        if ".docker" in parts_without_file and base in {
+            "config.json",
+            "config.jsonc",
+        }:
+            return "secret"
+        if lower_parts[-2:] == ["docker", "config.json"]:
+            return "secret"
+
+    if base in {
+        "env",
+        "local.env",
+        "environment.json",
+        "auth.json",
+        "auth.jsonc",
+        "authorized_keys",
+        "authorized_keys2",
+        ".pgpass",
+        ".pgpass.conf",
+        "kubeconfig",
+        ".dockercfg",
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+        ".gitconfig",
+        ".my.cnf",
+    }:
+        return "secret"
+    if (
+        base.startswith(".env")
+        or base.startswith("env.")
+        or base.startswith("environment.")
+    ):
+        return "secret"
+    if base.endswith(_SENSITIVE_SECRET_EXTENSIONS):
+        return "secret"
+    if re.match(r"^id[_-]?(?:rsa|ed25519|ecdsa|dsa|key|id)", base):
+        return "secret"
+    if re.match(r"^(?:credentials?|secrets|tokens?)(?:$|[._-])", base):
+        return "secret"
+    if base in {"pgpass", "pgpass.conf"}:
+        return "secret"
+    if re.match(r"^appsettings(?:\.[^/]+)?\.jsonc?$", base):
+        return "config"
+    if re.match(r"^(?:config|settings)(?:\.[^/]+)?\.jsonc?$", base):
+        return "config"
+    if base in SENSITIVE_CONFIG_NAMES:
+        return "config"
+    if base in {"harness.config.json", "harness.config.jsonc"}:
+        return "config"
+    if base.startswith(("opencode.json", "opencode.jsonc")):
+        return "config"
+    return None
+
+
+def is_sensitive_secret_name(
+    basename: str, *, path_parts: Sequence[str] | None = None
+) -> bool:
+    return sensitive_name_kind(basename, path_parts=path_parts) == "secret"
 
 # Files that are always denied for writes (and deletes via the write policy).
 SENSITIVE_CONFIG_NEVER_WRITE: tuple[str, ...] = (
@@ -529,6 +666,7 @@ class PathGuard:
         parts = [part for part in normalized_canonical.replace("\\", "/").split("/") if part]
         basename = (parts[-1] if parts else "").lower()
         lower_parts = [part.lower() for part in parts]
+        sensitive_kind = sensitive_name_kind(basename, path_parts=lower_parts)
         if operation == "read":
             if basename == "auth.json":
                 return PathCheckResult(
@@ -545,7 +683,15 @@ class PathGuard:
                         decision="deny",
                         reason="config_contains_key",
                     )
-            if basename in SENSITIVE_CONFIG_NAMES:
+            elif sensitive_kind == "secret":
+                return PathCheckResult(
+                    canonical_path=canonical,
+                    operation=operation,
+                    decision="deny",
+                    reason="sensitive_secret",
+                    matched_pattern=basename,
+                )
+            elif sensitive_kind == "config" or basename in SENSITIVE_CONFIG_NAMES:
                 if _config_file_has_literal_key(canonical):
                     return PathCheckResult(
                         canonical_path=canonical,
@@ -627,16 +773,23 @@ class PathGuard:
                     reason="never_write",
                     matched_pattern=matched,
                 )
-            if basename in SENSITIVE_CONFIG_NAMES and _config_file_has_literal_key(
-                canonical
-            ):
+            if sensitive_kind == "secret":
                 return PathCheckResult(
                     canonical_path=canonical,
                     operation=operation,
                     decision="deny",
-                    reason="config_contains_key",
+                    reason="sensitive_secret",
                     matched_pattern=basename,
                 )
+            if sensitive_kind == "config" or basename in SENSITIVE_CONFIG_NAMES:
+                if _config_file_has_literal_key(canonical):
+                    return PathCheckResult(
+                        canonical_path=canonical,
+                        operation=operation,
+                        decision="deny",
+                        reason="config_contains_key",
+                        matched_pattern=basename,
+                    )
             matched = _match_patterns(
                 self._protected_patterns, canonical, self._root_canonical
             )
@@ -647,6 +800,14 @@ class PathGuard:
                     decision="confirm",
                     reason="protected_path",
                     matched_pattern=matched,
+                )
+            if sensitive_kind == "config" or basename in SENSITIVE_CONFIG_NAMES:
+                return PathCheckResult(
+                    canonical_path=canonical,
+                    operation=operation,
+                    decision="confirm",
+                    reason="sensitive_config",
+                    matched_pattern=basename,
                 )
 
         return PathCheckResult(

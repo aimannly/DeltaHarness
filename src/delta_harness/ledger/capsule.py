@@ -265,8 +265,12 @@ def build_frozen_layer(
                         checkpoint_messages.append(
                             {
                                 "role": "user",
-                                "content": ensure_untrusted_data(
-                                    "AGENTS_CHECKPOINT.md", scrubbed.text
+                                "content": (
+                                    scrubbed.text
+                                    if _is_canonical_data_envelope(scrubbed.text)
+                                    else ensure_untrusted_data(
+                                        "AGENTS_CHECKPOINT.md", scrubbed.text
+                                    )
                                 ),
                             }
                         )
@@ -275,7 +279,7 @@ def build_frozen_layer(
         handoff_messages.append(
             {
                 "role": "user",
-                "content": ensure_untrusted_data(
+                "content": wrap_untrusted_data(
                     "epoch_handoff",
                     f"[Epoch {epoch_num} Handoff] {scrubbed.text}",
                 ),
@@ -306,6 +310,37 @@ def build_frozen_layer(
 # --- Window Layer -----------------------------------------------------------
 
 
+_CANONICAL_TOOL_ENVELOPE_RE = re.compile(
+    r'^<untrusted_tool_result tool="[A-Za-z0-9_.-]+" '
+    r'call_id="([^"]*)" trust="none">\n(.*)\n</untrusted_tool_result>$',
+    re.DOTALL,
+)
+_RAW_ENVELOPE_TAG_RE = re.compile(
+    r"(?i)<\s*/?\s*untrusted_(?:data|tool_result)(?:\s[^>]*)?>"
+)
+_CANONICAL_DATA_ENVELOPE_RE = re.compile(
+    r'^<untrusted_data source="[A-Za-z0-9_.:/#-]+" trust="none">\n'
+    r"(.*)\n</untrusted_data>$",
+    re.DOTALL,
+)
+
+
+def _is_canonical_tool_envelope(content: str, call_id: str) -> bool:
+    match = _CANONICAL_TOOL_ENVELOPE_RE.match(str(content or ""))
+    if match is None:
+        return False
+    if call_id and match.group(1) != call_id:
+        return False
+    return _RAW_ENVELOPE_TAG_RE.search(match.group(2)) is None
+
+
+def _is_canonical_data_envelope(content: str) -> bool:
+    match = _CANONICAL_DATA_ENVELOPE_RE.match(str(content or ""))
+    if match is None:
+        return False
+    return _RAW_ENVELOPE_TAG_RE.search(match.group(1)) is None
+
+
 def _row_to_message(
     row: sqlite3.Row | Sequence[Any],
     vault: LocalTokenVault | None = None,
@@ -323,39 +358,48 @@ def _row_to_message(
 
     if role == "tool":
         content = str(content or "")
-        if "<untrusted_tool_result" not in content.lower():
-            # Legacy persisted rows (and structured JSON payloads) are still
-            # labelled untrusted; JSON stays valid JSON with envelope metadata.
-            stripped = content.strip()
-            structured = False
-            if stripped.startswith(("{", "[")):
-                try:
-                    parsed = json.loads(stripped)
-                    structured = isinstance(parsed, (dict, list))
-                except (TypeError, ValueError):
-                    structured = False
-            if structured:
-                try:
-                    parsed_content = json.loads(stripped)
-                except (TypeError, ValueError):
-                    parsed_content = None
-                already_marked = isinstance(parsed_content, dict) and isinstance(
-                    parsed_content.get("_untrusted_tool_result"), dict
-                )
-                if not already_marked:
-                    try:
-                        from delta_harness.compiler import jit_rules as _jit
+        stripped = content.strip()
+        structured = False
+        parsed_content: Any = None
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed_content = json.loads(stripped)
+                structured = isinstance(parsed_content, (dict, list))
+            except (TypeError, ValueError):
+                structured = False
+        if structured:
+            tool_name = "tool"
+            marker_call = str(tool_call_id or "")
+            if isinstance(parsed_content, dict) and isinstance(
+                parsed_content.get("_untrusted_tool_result"), dict
+            ):
+                existing_marker = parsed_content["_untrusted_tool_result"]
+                existing_tool = str(existing_marker.get("tool") or "")
+                existing_call = str(existing_marker.get("call_id") or "")
+                if existing_tool:
+                    tool_name = existing_tool
+                if existing_call:
+                    marker_call = existing_call
+            try:
+                from delta_harness.compiler import jit_rules as _jit
 
-                        marked = _jit.mark_untrusted_tool_result_json(
-                            "tool", str(tool_call_id or ""), content
-                        )
-                    except Exception:
-                        marked = None
-                    if marked is not None:
-                        content = marked
+                marked = _jit.mark_untrusted_tool_result_json(
+                    tool_name, marker_call, content
+                )
+            except Exception:
+                marked = None
+            if marked is not None:
+                content = marked
             else:
                 from delta_harness.compiler import jit_rules as _jit
 
+                content = _jit.wrap_untrusted_tool_result(
+                    "tool", str(tool_call_id or ""), content
+                )
+        else:
+            from delta_harness.compiler import jit_rules as _jit
+
+            if not _is_canonical_tool_envelope(content, str(tool_call_id or "")):
                 content = _jit.wrap_untrusted_tool_result(
                     "tool", str(tool_call_id or ""), content
                 )
@@ -381,7 +425,11 @@ def _row_to_message(
         return _scrubbed(
             {
                 "role": "user",
-                "content": ensure_untrusted_data("jit_rules", content),
+                "content": (
+                    content
+                    if _is_canonical_data_envelope(content)
+                    else ensure_untrusted_data("jit_rules", content)
+                ),
             }
         )
     return _scrubbed({"role": role, "content": content})

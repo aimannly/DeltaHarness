@@ -1148,6 +1148,15 @@ def test_plan_approval_records_provenance_and_hash_binding(tmp_path: Path) -> No
             plan_sha256=row["plan_sha256"],
             approved_by=row["approved_by"],
             approved_at=row["approved_at"],
+            secret=session._approval_secret,
+        )
+        assert row["approval_hash"] != db.plan_approval_hash(
+            session_id=session.session_id,
+            plan_id="PLAN-01",
+            version=1,
+            plan_sha256=row["plan_sha256"],
+            approved_by=row["approved_by"],
+            approved_at=row["approved_at"],
         )
         executor_call = client.calls[1]
         assert "Approval: by=interactive-confirm" in json.dumps(

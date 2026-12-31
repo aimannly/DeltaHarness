@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from typing import Any, Iterator
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpcore
 import httpx
@@ -176,7 +176,14 @@ def _validate_web_url_parts(
         port = parsed.port
     except ValueError as exc:
         raise ToolError(f"invalid URL port: {exc}", code="invalid_arguments") from exc
-    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
+    if (
+        host == "localhost"
+        or host == "localhost.localdomain"
+        or host.endswith(".localhost")
+        or host.endswith(".localdomain")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
         raise ToolError(
             f"local or internal host is not allowed: {host}", code="url_not_allowed"
         )
@@ -778,6 +785,82 @@ def _looks_binary(data: bytes) -> bool:
     return b"\x00" in data[:4096]
 
 
+def _is_sensitive_query_key(key: str) -> bool:
+    normalized = "".join(
+        ch for ch in str(key or "").casefold() if ch.isalnum()
+    )
+    if not normalized:
+        return False
+    if normalized in {
+        "key",
+        "auth",
+        "code",
+        "sig",
+        "signature",
+        "pwd",
+        "passwd",
+        "password",
+        "token",
+        "secret",
+    }:
+        return True
+    return normalized.endswith(
+        (
+            "key",
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "pwd",
+            "authorization",
+            "credential",
+            "credentials",
+            "signature",
+        )
+    )
+
+
+def _scrub_redirect_url(url: str, vault: LocalTokenVault) -> str:
+    scrubbed = vault.scrub(url).text
+    # Percent-encode vault placeholder brackets so they cannot corrupt URL
+    # parsing when they land inside userinfo/query while preserving the
+    # non-secret placeholder semantics.
+    scrubbed = re.sub(
+        r"\[(SEC_\d+)\]",
+        lambda match: "%5B" + match.group(1) + "%5D",
+        scrubbed,
+    )
+    try:
+        parts = urlsplit(scrubbed)
+        if parts.query:
+            pairs = parse_qsl(parts.query, keep_blank_values=True)
+            changed = False
+            rebuilt: list[tuple[str, str]] = []
+            for key, value in pairs:
+                new_value = value
+                if value and (
+                    _is_sensitive_query_key(key)
+                    or vault.scrub(f"{key}={value}").text != f"{key}={value}"
+                ):
+                    new_value = "[REDACTED]"
+                if new_value != value:
+                    changed = True
+                rebuilt.append((key, new_value))
+            if changed:
+                scrubbed = urlunsplit(
+                    (
+                        parts.scheme,
+                        parts.netloc,
+                        parts.path,
+                        urlencode(rebuilt),
+                        parts.fragment,
+                    )
+                )
+    except ValueError:
+        pass
+    return vault.scrub(scrubbed).text
+
+
 def _stream_get_bounded(
     http: httpx.Client,
     url: str,
@@ -891,7 +974,16 @@ def webfetch(
                 )
             if redirect_index >= MAX_REDIRECTS:
                 raise ToolError("too many redirects", code="http_error")
-            next_url = urljoin(current, location)
+            scrubbed_location = _scrub_redirect_url(location, vault)
+            try:
+                next_url = _scrub_redirect_url(
+                    urljoin(current, scrubbed_location), vault
+                )
+            except ValueError as exc:
+                raise ToolError(
+                    f"invalid redirect target URL: {exc}",
+                    code="url_not_allowed",
+                ) from exc
             validate_web_allowlist(next_url, config, tool="webfetch")
             visited.add(current)
             if next_url in visited:

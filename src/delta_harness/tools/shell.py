@@ -13,7 +13,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from delta_harness.compiler.jit_rules import sanitize_untrusted_text
-from delta_harness.compiler.vault import PLACEHOLDER_RE, LocalTokenVault
+from delta_harness.compiler.vault import (
+    PLACEHOLDER_RE,
+    LocalTokenVault,
+    _is_safe_literal_token,
+    _looks_like_low_entropy_token,
+    _looks_like_path_value,
+)
 from delta_harness.config import load_config
 from delta_harness.procenv import clean_env
 from delta_harness.providers import (
@@ -29,7 +35,10 @@ from delta_harness.tools.base import (
     ephemeral_ledger,
     require_confirmation,
 )
-from delta_harness.tools.path_guard import validate_raw_path
+from delta_harness.tools.path_guard import (
+    sensitive_name_kind,
+    validate_raw_path,
+)
 
 # Unicode bidirectional control characters (marks, embeddings, overrides,
 # isolates, and deprecated bidi format controls).
@@ -91,7 +100,42 @@ _SHELL_OBFUSCATION_RE = re.compile(
     r"downloadfile|scriptblock\]::create|certutil\s+-decode|bitsadmin|"
     r"mshta|regsvr32|rundll32|wscript|cscript)\b"
     r"|(?:^|\s)-(?:encodedcommand|enc)\b"
+    r"|(?:^|\s)-(?:executionpolicy|ep|exec)\s+(?:bypass|unrestricted)\b"
+    r"|(?:^|\s)-(?:w|windowstyle)\s+hidden\b"
     r")"
+)
+_SCRIPT_FILE_INVOCATION_RE = re.compile(
+    r"(?ix)\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n;|&]*"
+    r"(?:^|\s)-(?:file|f)\b"
+)
+_DYNAMIC_PATH_ENV_RE = re.compile(
+    r"(?ix)(?:"
+    r"\$env:(?:temp|tmp|userprofile|home|appdata|localappdata|public|"
+    r"onedrive|systemroot|windir|programfiles|programfiles\(x86\)|"
+    r"programdata|pshome|psscriptroot)\b"
+    r"|%(?:temp|tmp|userprofile|home|appdata|localappdata|public|"
+    r"onedrive|systemroot|windir|programfiles|programfiles\(x86\)|"
+    r"programdata)%"
+    r"|\$(?:home|psscriptroot)\b"
+    r")"
+)
+_DYNAMIC_PATH_CTOR_RE = re.compile(
+    r"(?ix)(?:\b(?:join-path|resolve-path|convert-path|split-path)\b|"
+    r"getfullpath|gettemppath|gettempfilename|getfolderpath|"
+    r"path\]::combine)"
+)
+_FILE_OPERATION_RE = re.compile(
+    r"(?ix)\b(?:get-content|set-content|add-content|clear-content|out-file|"
+    r"get-childitem|copy-item|move-item|remove-item|new-item|rename-item|"
+    r"get-item|test-path|import-csv|export-csv|select-string|out-file|"
+    r"type|copy|move|del|erase|dir|cd|chdir|pushd|popd|set-location|"
+    r"get-content|gc|cat)\b"
+)
+_VARIABLE_REFERENCE_RE = re.compile(
+    r"(?:\$(?:env:)?[A-Za-z_][A-Za-z0-9_:]*|%[A-Za-z_][A-Za-z0-9_]*%)"
+)
+_PLAIN_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./+=-])[A-Za-z0-9_./+=-]{12,128}(?![A-Za-z0-9_./+=-])"
 )
 _SENSITIVE_SHELL_FILE_RE = re.compile(
     r"(?ix)"
@@ -193,15 +237,71 @@ def _path_candidate_tokens(command: str) -> list[str]:
             continue
         if "://" in token:
             continue
-        # PowerShell -Param:value / -Param=value forms.
-        if token.startswith("-") and ("=" in token or ":" in token):
-            separator = "=" if "=" in token else ":"
-            tail = token.split(separator, 1)[1]
-            if tail:
-                tokens.append(tail)
-            continue
-        tokens.append(token)
+        # Redirections attached to a token (``echo PWNED> file``).
+        parts = re.split(r"(?<![<>])(?:>>|>|<)(?![<>])", token)
+        for part in parts:
+            cleaned = part.strip().strip("'\"")
+            if not cleaned:
+                continue
+            # PowerShell -Param:value / -Param=value forms.
+            if cleaned.startswith("-") and ("=" in cleaned or ":" in cleaned):
+                separator = "=" if "=" in cleaned else ":"
+                tail = cleaned.split(separator, 1)[1]
+                if tail:
+                    tokens.append(tail)
+                continue
+            tokens.append(cleaned)
     return tokens
+
+
+def _normalize_shell_command_for_guard(command: str) -> str:
+    """Return a de-obfuscated view for static policy checks (not execution)."""
+    view = command
+    # PowerShell backtick escapes (``ie`x`` / ``-ep `bypass``).
+    view = view.replace("`", "")
+    # cmd caret escapes (``^i^ex``).
+    view = view.replace("^", "")
+    return view
+
+
+def _shell_command_is_obfuscated(command: str) -> str | None:
+    view = _normalize_shell_command_for_guard(command)
+    for candidate in (command, view):
+        match = _SHELL_OBFUSCATION_RE.search(candidate)
+        if match is not None:
+            return match.group(0).strip()
+    if _SCRIPT_FILE_INVOCATION_RE.search(view):
+        return "powershell -File script execution"
+    # cmd environment-variable command construction (``set X=... & %X%``).
+    variables: dict[str, str] = {}
+    for set_match in re.finditer(
+        r"(?ix)\bset\s+([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s*(?:&&|&|\||;|$))",
+        view,
+    ):
+        name = set_match.group(1).upper()
+        value = set_match.group(2).strip().strip('"')
+        value = re.sub(
+            r"%([A-Za-z_][A-Za-z0-9_]*)%",
+            lambda m: variables.get(m.group(1).upper(), m.group(0)),
+            value,
+        )
+        variables[name] = value
+    if variables:
+        expanded = re.sub(
+            r"%([A-Za-z_][A-Za-z0-9_]*)%",
+            lambda m: variables.get(m.group(1).upper(), m.group(0)),
+            view,
+        )
+        obf = _SHELL_OBFUSCATION_RE.search(expanded)
+        if obf is not None:
+            return obf.group(0).strip()
+        if re.search(
+            r"(?ix)\bset\s+[A-Za-z_][A-Za-z0-9_]*\s*=[^\r\n&|]*[&|]"
+            r"[\s\S]*%[A-Za-z_][A-Za-z0-9_]*%",
+            view,
+        ):
+            return "environment-variable command construction"
+    return None
 
 
 def _validate_shell_paths_and_secrets(
@@ -217,10 +317,23 @@ def _validate_shell_paths_and_secrets(
     best-effort pre-execution guard, not an OS sandbox.
     """
     root = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+    guard_view = _normalize_shell_command_for_guard(command)
 
     # 1) Explicit sensitive filenames anywhere in the command (even without a
-    # path separator, e.g. ``Get-Content .env``).
-    secret_match = _SENSITIVE_SHELL_FILE_RE.search(command)
+    # path separator, e.g. ``Get-Content .env``).  Normalized for backup
+    # suffixes/case near-misses (``id_rsa.bak``, ``idrsa.bak``, ``secrets.py``).
+    for token in _path_candidate_tokens(command):
+        base = token.replace("\\", "/").rsplit("/", 1)[-1]
+        if not base:
+            continue
+        kind = sensitive_name_kind(base)
+        if kind is not None:
+            raise ToolError(
+                "secret exposure blocked: shell command references a protected "
+                f"secret/config path ({base})",
+                code="shell_secret_access",
+            )
+    secret_match = _SENSITIVE_SHELL_FILE_RE.search(guard_view)
     if secret_match is not None:
         raise ToolError(
             "secret exposure blocked: shell command references a protected "
@@ -228,11 +341,48 @@ def _validate_shell_paths_and_secrets(
             code="shell_secret_access",
         )
 
-    for raw_token in _path_candidate_tokens(command):
+    # 2) Dynamic path construction (``$env:TEMP``, ``Join-Path``, ``%TEMP%``,
+    # ``[IO.Path]::GetFullPath``, pipeline copies, ``cmd cd``) cannot be
+    # verified against the workspace root, so fail closed before execution.
+    if _DYNAMIC_PATH_ENV_RE.search(guard_view):
+        raise ToolDenied(
+            "shell path denied (unknown_path_variable): dynamic environment "
+            "path cannot be verified against the workspace",
+            code="path_denied",
+        )
+    if _DYNAMIC_PATH_CTOR_RE.search(guard_view) and (
+        _FILE_OPERATION_RE.search(guard_view)
+        or _VARIABLE_REFERENCE_RE.search(guard_view)
+    ):
+        raise ToolDenied(
+            "shell path denied (unknown_path_variable): dynamically constructed "
+            "file path cannot be verified against the workspace",
+            code="path_denied",
+        )
+    if re.search(
+        r"(?ix)(?:\bcd\b|\bset-location\b|\bpushd\b|\bchdir\b)[^\r\n;|&]*"
+        r"(?:%[A-Za-z_]|\$env:|\$[A-Za-z_])",
+        guard_view,
+    ):
+        raise ToolDenied(
+            "shell path denied (unknown_path_variable): directory change to a "
+            "dynamic location cannot be verified",
+            code="path_denied",
+        )
+    if _FILE_OPERATION_RE.search(guard_view) and _VARIABLE_REFERENCE_RE.search(
+        guard_view
+    ):
+        raise ToolDenied(
+            "shell path denied (unknown_path_variable): file operation uses "
+            "unverified dynamic path/variable",
+            code="path_denied",
+        )
+
+    for raw_token in _path_candidate_tokens(guard_view):
         token = raw_token.strip()
         if not token or token in {".", ".."}:
             if token == "..":
-                raise ToolError(
+                raise ToolDenied(
                     "shell path denied (outside_workspace): ..",
                     code="path_denied",
                 )
@@ -254,7 +404,7 @@ def _validate_shell_paths_and_secrets(
         )
         if not looks_path_like:
             continue
-        if token.startswith(("$", "%")) or "$env:" in lowered or "%" in token:
+        if token.startswith(("$", "%")) or "$env:" in lowered or "%" in token or "$(" in token:
             raise ToolDenied(
                 "shell path denied (unknown_path_variable): "
                 f"cannot verify dynamic path {token}",
@@ -295,6 +445,13 @@ def _validate_shell_paths_and_secrets(
                                 f"({token})",
                                 code="shell_secret_access",
                             )
+                        if _contains_low_entropy_token(text):
+                            raise ToolError(
+                                "secret exposure blocked: shell command references "
+                                "a file containing low-entropy token-like data "
+                                f"({token})",
+                                code="shell_secret_access",
+                            )
             except ToolError:
                 raise
             except OSError:
@@ -309,6 +466,34 @@ def _validate_shell_paths_and_secrets(
     return secret_env_ref
 
 
+def _contains_low_entropy_token(text: str) -> bool:
+    """Detect standalone token-like low-entropy values (non-prose, no IDs)."""
+    for match in _PLAIN_TOKEN_RE.finditer(text):
+        token = match.group(0)
+        if _looks_like_path_value(token) or _is_safe_literal_token(token):
+            continue
+        if _looks_like_low_entropy_token(token):
+            return True
+    return False
+
+
+def _redact_shell_plain_low_entropy(text: str, vault: LocalTokenVault) -> str:
+    if not text:
+        return text
+    found: list[str] = []
+    for match in _PLAIN_TOKEN_RE.finditer(text):
+        token = match.group(0)
+        if _looks_like_path_value(token) or _is_safe_literal_token(token):
+            continue
+        if _looks_like_low_entropy_token(token):
+            found.append(token)
+    if not found:
+        return text
+    for token in sorted(set(found), key=len, reverse=True):
+        vault.register_secret(token)
+    return vault.scrub(text).text
+
+
 def _enforce_shell_network_policy(
     command: str,
     *,
@@ -321,7 +506,18 @@ def _enforce_shell_network_policy(
     )
 
     allowlist = _shell_network_allowlist(config)
-    urls = [match.group(0).rstrip(".,;") for match in _URL_RE.finditer(command)]
+    guard_view = _normalize_shell_command_for_guard(command)
+    if _VARIABLE_REFERENCE_RE.search(guard_view) or re.search(
+        r"""(?ix)(?:['"][^'"]*https?://[^'"]*['"]\s*\+|"""
+        r"""(?:\+|\.join\b)[^\r\n]{0,80}https?://)""",
+        guard_view,
+    ):
+        raise ToolError(
+            "shell network egress denied: dynamic or unverified network URL "
+            "construction is not allowed",
+            code="shell_network_denied",
+        )
+    urls = [match.group(0).rstrip(".,;") for match in _URL_RE.finditer(guard_view)]
     targets: list[str] = []
     if urls:
         for url in urls:
@@ -344,13 +540,16 @@ def _enforce_shell_network_policy(
     else:
         hosts = [
             match.group(0).strip("[]")
-            for match in _HOSTISH_RE.finditer(command)
+            for match in _HOSTISH_RE.finditer(guard_view)
             if match.group(0).lower() not in {"system.net", "net.sockets"}
         ]
         for host in hosts:
             lowered = host.lower().rstrip(".")
             if (
                 lowered in {"localhost", "localhost.localdomain"}
+                or lowered.endswith(".localdomain")
+                or lowered.endswith(".local")
+                or lowered.endswith(".internal")
                 or lowered.startswith("127.")
                 or lowered == "::1"
                 or _is_noncanonical_ipv4_host(lowered)
@@ -422,11 +621,11 @@ def shell(
         workspace=workspace,
         vault=vault,
     )
-    obfuscation_match = _SHELL_OBFUSCATION_RE.search(command)
+    obfuscation_match = _shell_command_is_obfuscated(command)
     if obfuscation_match is not None:
         raise ToolError(
             "shell obfuscation/encoded invocation denied: "
-            f"{obfuscation_match.group(0).strip()!r}",
+            f"{obfuscation_match!r}",
             code="unsafe_command",
         )
     network_capable = _NETWORK_COMMAND_RE.search(command) is not None
@@ -486,6 +685,7 @@ def shell(
         output += stderr
     if not output:
         output = f"[no output; exit code {exit_code}]"
+    output = _redact_shell_plain_low_entropy(output, vault)
 
     command_scrubbed = vault.scrub(command)
     owned = False

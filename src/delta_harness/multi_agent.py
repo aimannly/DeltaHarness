@@ -332,6 +332,45 @@ def _is_hardlinked_file(path: Path) -> bool:
     ) > 1
 
 
+def _has_link_component(path: Path, anchor: Path | None = None) -> bool:
+    """Return True when *path* or an ancestor up to *anchor* is a link."""
+    current = Path(os.path.abspath(path))
+    stop = Path(os.path.abspath(anchor)) if anchor is not None else None
+    while True:
+        if _is_link_like(current):
+            return True
+        if stop is not None and current == stop:
+            return False
+        if current.parent == current:
+            return False
+        current = current.parent
+
+
+def _lexically_within(path: Path, root: Path) -> bool:
+    try:
+        candidate = os.path.normcase(os.path.abspath(path))
+        base = os.path.normcase(os.path.abspath(root))
+        return os.path.commonpath((candidate, base)) == base
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_canonical_root(path: Path, *, anchor: Path) -> Path:
+    if _has_link_component(path, anchor):
+        raise MultiAgentError(
+            f"refusing to use link/junction root: {path.name}",
+            code="path_denied",
+        )
+    canonical = Path(os.path.realpath(os.path.abspath(path)))
+    anchor_canonical = Path(os.path.realpath(os.path.abspath(anchor)))
+    if not _lexically_within(canonical, anchor_canonical):
+        raise MultiAgentError(
+            f"root escapes containment: {path.name}",
+            code="path_denied",
+        )
+    return canonical
+
+
 def _safe_remove_tree(path: Path) -> None:
     """Remove a tree without ever following symlinks/junctions."""
     if not os.path.lexists(path):
@@ -743,9 +782,15 @@ class MultiAgentOrchestrator:
                 provider = str(
                     getattr(self.client, "active_provider_key", "") or "worker"
                 )
+                # Harness-generated correlation handles must remain stable in
+                # telemetry (random hex suffixes can otherwise trip entropy
+                # heuristics and break per-task attribution).
+                request_id = f"worker-{agent_task_id}"
+                self.vault.allow(agent_task_id)
+                self.vault.allow(request_id)
                 db.insert_usage_event(
                     conn,
-                    request_id=f"worker-{agent_task_id}",
+                    request_id=request_id,
                     project_hash="multi-agent",
                     session_id=self.session_id,
                     execution_mode="multi-agent",
@@ -1352,7 +1397,7 @@ class MultiAgentOrchestrator:
         for journal in sorted(
             self.agents_root.glob("*/merge-journal.json")
         ):
-            task_id = journal.parent.parent.name
+            task_id = journal.parent.name
             try:
                 self._recover_merge_journal(task_id)
             except Exception:
@@ -1414,7 +1459,25 @@ class MultiAgentOrchestrator:
         prepared: list[dict[str, Any]] = []
         artifact_root = self._artifact_dir(agent_task_id)
         worker_ws = self._worker_workspace(agent_task_id)
-        allowed_roots = [artifact_root.resolve(), worker_ws.resolve()]
+        # Validate roots without resolving through a junction/symlink: the
+        # artifact root must stay inside the workspace state directory and
+        # the worker workspace must itself be a non-link directory.
+        artifact_root_canonical = _safe_canonical_root(
+            artifact_root, anchor=self.workspace
+        )
+        if _has_link_component(worker_ws, anchor=worker_ws.parent):
+            raise MultiAgentError(
+                "refusing to use link/junction worker workspace",
+                code="path_denied",
+            )
+        worker_ws_canonical = Path(
+            os.path.realpath(os.path.abspath(worker_ws))
+        )
+        allowed_roots = [artifact_root_canonical, worker_ws_canonical]
+        raw_allowed_roots = [
+            Path(os.path.abspath(artifact_root)),
+            Path(os.path.abspath(worker_ws)),
+        ]
         # Validate every artifact (paths, links, regular files, hashes) before
         # touching the main workspace: a failure in any artifact aborts the
         # batch with zero partial writes.
@@ -1448,9 +1511,27 @@ class MultiAgentOrchestrator:
                     f"artifact for {relative} is not a regular file",
                     code="path_denied",
                 )
-            resolved_source = source.resolve()
+            raw_root = next(
+                (
+                    root
+                    for root in raw_allowed_roots
+                    if _lexically_within(source, root)
+                ),
+                None,
+            )
+            if raw_root is None:
+                raise MultiAgentError(
+                    f"artifact for {relative} escapes the artifact root",
+                    code="path_denied",
+                )
+            if _has_link_component(source, anchor=raw_root):
+                raise MultiAgentError(
+                    f"artifact for {relative} traverses a link/junction",
+                    code="path_denied",
+                )
+            resolved_source = Path(os.path.realpath(os.path.abspath(source)))
             if not any(
-                resolved_source == root or root in resolved_source.parents
+                _lexically_within(resolved_source, root)
                 for root in allowed_roots
             ):
                 raise MultiAgentError(

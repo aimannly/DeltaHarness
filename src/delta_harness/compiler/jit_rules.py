@@ -156,18 +156,25 @@ def sanitize_untrusted_text(text: str) -> str:
 
 
 def _escape_envelope_tags(text: str, tag: str) -> str:
-    return re.sub(
-        rf"(?i)<\s*/?\s*{re.escape(tag)}(?:\s[^>]*)?>",
+    pattern = rf"(?i)<\s*/?\s*{re.escape(tag)}(?:\s[^>]*)?>"
+    escaped = re.sub(
+        pattern,
         lambda match: match.group(0).replace("<", "&lt;").replace(">", "&gt;"),
         str(text or ""),
     )
+    return escaped
+
+
+def _escape_all_envelope_tags(text: str) -> str:
+    cleaned = _escape_envelope_tags(text, "untrusted_data")
+    return _escape_envelope_tags(cleaned, "untrusted_tool_result")
 
 
 def wrap_untrusted_data(source: str, text: str) -> str:
     """Wrap untrusted file/instruction data in a structural data envelope."""
     cleaned = sanitize_untrusted_text(text)
     safe_source = re.sub(r"[^A-Za-z0-9_.:/#-]", "_", str(source or "data"))
-    body = _escape_envelope_tags(cleaned, "untrusted_data")
+    body = _escape_all_envelope_tags(cleaned)
     return (
         f'<untrusted_data source="{safe_source}" trust="none">\n'
         f"{body}\n"
@@ -176,11 +183,13 @@ def wrap_untrusted_data(source: str, text: str) -> str:
 
 
 def ensure_untrusted_data(source: str, text: str) -> str:
-    """Wrap *text* unless it already contains a structural untrusted envelope."""
-    raw = str(text or "")
-    if "<untrusted_data" in raw.lower():
-        return sanitize_untrusted_text(raw)
-    return wrap_untrusted_data(source, raw)
+    """Always wrap *text* in a structural untrusted envelope.
+
+    Pre-existing tag substrings in untrusted content are escaped rather than
+    trusted, so fake envelopes cannot suppress wrapping or close the outer
+    envelope early.
+    """
+    return wrap_untrusted_data(source, str(text or ""))
 
 
 def wrap_untrusted_tool_result(tool_name: str, call_id: str, text: str) -> str:
@@ -188,13 +197,29 @@ def wrap_untrusted_tool_result(tool_name: str, call_id: str, text: str) -> str:
     cleaned = sanitize_untrusted_text(text)
     safe_tool = re.sub(r"[^A-Za-z0-9_.-]", "_", str(tool_name or "tool"))
     safe_call = re.sub(r"[^A-Za-z0-9_.-]", "_", str(call_id or ""))
-    body = _escape_envelope_tags(cleaned, "untrusted_tool_result")
+    body = _escape_all_envelope_tags(cleaned)
     return (
         f'<untrusted_tool_result tool="{safe_tool}" call_id="{safe_call}" '
         'trust="none">\n'
         f"{body}\n"
         "</untrusted_tool_result>"
     )
+
+
+def _sanitize_json_payload(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = sanitize_untrusted_text(value)
+        return _escape_all_envelope_tags(cleaned)
+    if isinstance(value, dict):
+        return {
+            _escape_all_envelope_tags(sanitize_untrusted_text(str(key))): _sanitize_json_payload(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_json_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_payload(item) for item in value]
+    return value
 
 
 def mark_untrusted_tool_result_json(
@@ -218,21 +243,23 @@ def mark_untrusted_tool_result_json(
     safe_tool = re.sub(r"[^A-Za-z0-9_.-]", "_", str(tool_name or "tool"))
     safe_call = re.sub(r"[^A-Za-z0-9_.-]", "_", str(call_id or ""))
     marker = {"tool": safe_tool, "call_id": safe_call, "trust": "none"}
-    if isinstance(parsed, dict):
-        if parsed.get("_untrusted_tool_result") == marker:
-            return stripped
-        marked = dict(parsed)
+    sanitized = _sanitize_json_payload(parsed)
+    if isinstance(sanitized, dict):
+        marked = dict(sanitized)
         marked["_untrusted_tool_result"] = marker
     else:
-        marked = {"_untrusted_tool_result": marker, "items": parsed}
+        marked = {"_untrusted_tool_result": marker, "items": sanitized}
     return json.dumps(marked, ensure_ascii=False, sort_keys=True)
 
 
 def ensure_untrusted_tool_result(tool_name: str, call_id: str, text: str) -> str:
-    """Ensure any tool result is structurally marked as untrusted data."""
+    """Always mark a tool result as untrusted data.
+
+    A pre-existing ``<untrusted_tool_result`` substring inside the payload is
+    untrusted content and gets escaped by the wrapper; it never suppresses the
+    harness envelope or JSON metadata marker.
+    """
     raw = str(text or "")
-    if "<untrusted_tool_result" in raw.lower():
-        return sanitize_untrusted_text(raw)
     marked = mark_untrusted_tool_result_json(tool_name, call_id, raw)
     if marked is not None:
         return marked

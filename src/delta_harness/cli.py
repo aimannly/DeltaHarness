@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import inspect
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import uuid
@@ -1281,6 +1283,9 @@ class HarnessSession:
         self._fallback_emitted = False
         self._plan_awaiting_approval = False
         self._active_plan: dict[str, Any] | None = None
+        # Per-session, memory-only approval key: forged SQLite approval rows
+        # cannot reproduce a valid HMAC for this live session.
+        self._approval_secret = secrets.token_hex(32)
         self._pending_escalation: dict[str, Any] | None = None
         self._escalation_count = 0
         self._planner_revision_feedback: ScrubbedText | None = None
@@ -3176,23 +3181,17 @@ class HarnessSession:
             "url_not_allowed",
             "not_a_directory",
             "directory_not_empty",
+            "tier0_learning",
+            "plan_batch_aborted",
         }:
             return
-        if error_code is None and tool in {
-            "write_file",
-            "replace_text",
-            "patch_symbol",
-            "read_file",
-            "read_zoom",
-            "glob",
-            "list_dir",
-            "delete_file",
-            "ripgrep",
-        }:
-            # Structured tool errors whose message may embed user-controlled
-            # path/symbol text are not learned; shell/runtime failures on
-            # stdout/stderr (error_code None from receipt) are still learned.
-            if "path_denied" in error or "write_back_violation" in error:
+        if error_code is None:
+            # The only legitimate runtime learning source with error_code=None
+            # is shell stdout/stderr failures; malformed tool arguments and
+            # structured validation errors are control errors.
+            if tool != "shell":
+                return
+            if "invalid_json" in error.lower():
                 return
         try:
             source_path = arguments.get("path") if isinstance(arguments, Mapping) else None
@@ -3537,8 +3536,9 @@ class HarnessSession:
             plan_sha256=db_hash,
             approved_by=approved_by,
             approved_at=approved_at,
+            secret=self._approval_secret,
         )
-        if approval_hash != expected_approval:
+        if not hmac.compare_digest(approval_hash, expected_approval):
             return (
                 f"Build ditolak: approval_hash {plan_id} v{version} tidak valid."
             )
@@ -3552,12 +3552,16 @@ class HarnessSession:
         plan_id = str(self._active_plan.get("plan_id") or "")
         version = int(self._active_plan.get("version") or 1)
         row = self.conn.execute(
-            "SELECT plan_markdown_scrubbed, target_files_json, plan_sha256 "
+            "SELECT status, plan_markdown_scrubbed, target_files_json, "
+            "plan_sha256, approved_by, approved_at, approval_hash "
             "FROM plan_artifacts WHERE session_id = ? AND plan_id = ? "
             "AND version = ?",
             (self.session_id, plan_id, version),
         ).fetchone()
         if row is None:
+            return False
+        row_status = str(row["status"] or "")
+        if row_status in {"superseded", "completed", "cancelled", "executing"}:
             return False
         if str(row["plan_markdown_scrubbed"] or "") != str(
             self._active_plan.get("plan_markdown") or ""
@@ -3580,6 +3584,41 @@ class HarnessSession:
         stored_hash = str(row["plan_sha256"] or "")
         if stored_hash and stored_hash != plan_sha256:
             return False
+        existing_by = str(row["approved_by"] or "")
+        existing_at = str(row["approved_at"] or "")
+        existing_approval_hash = str(row["approval_hash"] or "")
+        has_provenance = bool(
+            existing_by or existing_at or existing_approval_hash
+        )
+        if row_status == "approved" or has_provenance:
+            # Never silently rewrite/reassign provenance on /build. Existing
+            # approvals must be complete and bound to this live session.
+            if (
+                row_status != "approved"
+                or not existing_by
+                or not existing_at
+                or not existing_approval_hash
+            ):
+                return False
+            expected_existing = db.plan_approval_hash(
+                session_id=self.session_id,
+                plan_id=plan_id,
+                version=version,
+                plan_sha256=plan_sha256,
+                approved_by=existing_by,
+                approved_at=existing_at,
+                secret=self._approval_secret,
+            )
+            if not hmac.compare_digest(existing_approval_hash, expected_existing):
+                return False
+            if str(self._active_plan.get("status") or "") != "approved":
+                return False
+            self._active_plan["plan_sha256"] = plan_sha256
+            self._active_plan["approved_by"] = existing_by
+            self._active_plan["approved_at"] = existing_at
+            self._active_plan["approval_hash"] = existing_approval_hash
+            self._plan_awaiting_approval = False
+            return True
         self.vault.allow_hash(plan_sha256)
         approver = str(approved_by or "interactive-user")
         approved_at = (
@@ -3595,6 +3634,7 @@ class HarnessSession:
             plan_sha256=plan_sha256,
             approved_by=approver,
             approved_at=approved_at,
+            approval_secret=self._approval_secret,
         )
         self.vault.allow_hash(approval_hash)
         self.conn.commit()
@@ -5240,7 +5280,7 @@ class HarnessSession:
     async def _process_tool_calls(self, tool_calls: list[dict[str, Any]]) -> None:
         current_epoch = self._current_epoch()
         with collect_precompile_metrics() as precompile_metrics:
-            for call in tool_calls:
+            for call_index, call in enumerate(tool_calls):
                 call_id = str(call["id"])
                 function = call["function"]
                 name = str(function.get("name") or "")
@@ -5280,6 +5320,7 @@ class HarnessSession:
                         f"invalid tool arguments: {exc}",
                         tool=name or None,
                     )
+                    error_code = "invalid_json"
                     error = normalize_error(f"invalid_json:{name}:{exc}")
                 else:
                     try:
@@ -5388,6 +5429,16 @@ class HarnessSession:
                         conflict = self._is_plan_conflict(
                             f"{error} {result_scrubbed.text}"
                         )
+                        skipped_calls = tool_calls[call_index + 1 :]
+                        if (
+                            skipped_calls
+                            and self._pending_escalation is None
+                            and count < self._escalation_threshold()
+                        ):
+                            # An aborted batch still counts as a repeated plan
+                            # failure for escalation, without executing the
+                            # remaining mutating tool calls.
+                            count = self.guard.check_error(error)
                         if conflict or count >= self._escalation_threshold():
                             self._queue_escalation(
                                 reason="plan_conflict" if conflict else "same_error",
@@ -5395,6 +5446,44 @@ class HarnessSession:
                                 signature=normalize_error(error),
                                 count=count,
                             )
+                        # A failed plan step aborts the rest of this executor
+                        # batch so later writes cannot partially apply.
+                        for skipped_call in skipped_calls:
+                            skipped_id = str(skipped_call.get("id") or "")
+                            skipped_fn = skipped_call.get("function") or {}
+                            skipped_name = str(skipped_fn.get("name") or "")
+                            skipped_text = tool_error_json(
+                                "plan_batch_aborted",
+                                "plan batch aborted after an earlier step error",
+                                tool=skipped_name or None,
+                            )
+                            skipped_scrubbed = self.vault.scrub(skipped_text)
+                            skipped_stored = self.vault.scrub(
+                                jit_rules.ensure_untrusted_tool_result(
+                                    skipped_name or "tool",
+                                    skipped_id,
+                                    skipped_scrubbed.text,
+                                )
+                            )
+                            self.messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": skipped_id,
+                                    "name": skipped_name,
+                                    "content": skipped_stored.text,
+                                }
+                            )
+                            self._record(
+                                role="tool",
+                                content=skipped_stored,
+                                task_id=self.task_id,
+                                tool_call_id=skipped_id,
+                                token_estimate=max(
+                                    1, len(skipped_stored.text) // 4
+                                ),
+                            )
+                        if skipped_calls:
+                            break
         self._pending_tier0_saved_tokens_est += int(
             precompile_metrics.get("tier0_saved_tokens_est", 0)
         )
