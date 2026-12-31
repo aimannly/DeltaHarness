@@ -585,6 +585,15 @@ def format_usage_report(
     return _scrub("\n".join(lines), vault)
 
 
+def _csv_safe_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula injection for text cells."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in {"=", "+", "-", "@", "\t", "\r", "\n"}:
+        return "'" + value
+    return value
+
+
 def format_usage_csv(
     report: UsageReport, *, vault: LocalTokenVault | None = None
 ) -> str:
@@ -595,8 +604,7 @@ def format_usage_csv(
     )
     writer.writeheader()
     for row in report.rows:
-        writer.writerow(
-            {
+        cells = {
                 "date": row.date,
                 "source": row.source,
                 "provider": row.provider,
@@ -619,6 +627,11 @@ def format_usage_csv(
                 ),
                 "rate_date": row.rate_date or "",
                 "usage_status": row.usage_status,
+            }
+        writer.writerow(
+            {
+                key: (_csv_safe_cell(value) if isinstance(value, str) else value)
+                for key, value in cells.items()
             }
         )
     return _scrub(buffer.getvalue(), vault)

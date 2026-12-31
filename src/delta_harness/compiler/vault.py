@@ -93,7 +93,7 @@ def shannon_entropy(value: str) -> float:
 
 _PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
-    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![0-9A-Z])"),
     re.compile(
         r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+){0,2}"
@@ -276,6 +276,43 @@ _KEYWORD_SPACE_STEMS = (
 _HEX_CANDIDATE_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{16,}(?![0-9A-Za-z])"
 )
+
+
+@lru_cache(maxsize=256)
+def _registered_secret_pattern(secret: str) -> re.Pattern[str]:
+    """Match a registered secret raw, case-folded, escaped, or %-encoded."""
+    if len(secret) < 4:
+        return re.compile(re.escape(secret), re.IGNORECASE if secret.isascii() else 0)
+    parts: list[str] = []
+    for char in secret:
+        if ord(char) < 128:
+            code = ord(char)
+            alternatives = [
+                re.escape(char),
+                rf"%{code:02x}",
+                rf"%25{code:02x}",
+                rf"%u{code:04x}",
+                rf"\\u{code:04x}",
+                rf"\\x{code:02x}",
+            ]
+            if char == "/":
+                alternatives.append(r"\\/")
+            parts.append("(?:" + "|".join(alternatives) + ")")
+        else:
+            encoded = "".join(f"%{byte:02x}" for byte in char.encode("utf-8"))
+            parts.append(f"(?:{re.escape(char)}|{re.escape(encoded)})")
+    return re.compile("".join(parts), re.IGNORECASE)
+
+
+def sanitize_surrogates(text: str) -> str:
+    """Replace lone UTF-16 surrogates with U+FFFD so SQLite/UTF-8 is safe."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return "".join(
+            "\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text
+        )
 
 _BASE64_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9_\-+/])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9_\-+/])"
@@ -582,12 +619,35 @@ def _collect_git_shas(root_str: str) -> frozenset[str]:
     if not (root / ".git").exists():
         return frozenset()
     try:
+        safe_env = clean_env(
+            {
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_ATTR_NOSYSTEM": "1",
+                "GIT_OPTIONAL_LOCKS": "0",
+            }
+        )
         completed = subprocess.run(
-            ["git", "-C", root_str, "rev-list", "--all"],
+            [
+                "git",
+                "--no-pager",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=",
+                "-c",
+                "core.alternateRefsCommand=",
+                "-c",
+                "core.sshCommand=",
+                "-C",
+                root_str,
+                "rev-list",
+                "--all",
+            ],
             capture_output=True,
             text=True,
             timeout=5,
-            env=clean_env(),
+            env=safe_env,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -723,18 +783,15 @@ class LocalTokenVault:
             candidate_path = Path(custom_patterns_file)
             if not candidate_path.is_absolute():
                 resolved_patterns_file = root / candidate_path
-        self._custom_patterns: list[tuple[str, re.Pattern[str]]] = list(
-            _load_custom_patterns_file(resolved_patterns_file)
+        self._repo_root = root
+        self._custom_patterns_file = resolved_patterns_file
+        self._custom_pattern_args: tuple[str, ...] = tuple(
+            str(item)
+            for item in custom_patterns
+            if isinstance(item, str) and item
         )
-        for index, raw_pattern in enumerate(custom_patterns, start=1):
-            if not isinstance(raw_pattern, str) or not raw_pattern:
-                continue
-            try:
-                self._custom_patterns.append(
-                    (f"custom-{index}", re.compile(raw_pattern))
-                )
-            except re.error:
-                continue
+        self._custom_patterns: list[tuple[str, re.Pattern[str]]] = []
+        self._rebuild_custom_patterns()
         self._next_id = 1
         self.refresh_next_id()
         self._hex_entropy_min = redact_entropy_min_hex
@@ -742,7 +799,6 @@ class LocalTokenVault:
         self._hex_min_length = hex_min_length
         self._base64_min_length = base64_min_length
 
-        self._repo_root = root
         if include_repo_git_shas:
             for sha in _collect_git_shas(str(root)):
                 self.allow_hash(sha)
@@ -751,6 +807,41 @@ class LocalTokenVault:
                 self.allow_hash(digest)
         for value in extra_allowlist:
             self.allow(value)
+
+    def _rebuild_custom_patterns(self) -> None:
+        compiled: list[tuple[str, re.Pattern[str]]] = list(
+            _load_custom_patterns_file(self._custom_patterns_file)
+        )
+        for index, raw_pattern in enumerate(self._custom_pattern_args, start=1):
+            try:
+                compiled.append((f"custom-{index}", re.compile(raw_pattern)))
+            except re.error:
+                continue
+        self._custom_patterns = compiled
+
+    def reload_custom_patterns(
+        self,
+        custom_patterns_file: str | os.PathLike[str] | None = None,
+        *,
+        custom_patterns: Iterable[str] | None = None,
+        replace_file: bool = False,
+    ) -> int:
+        """Reload custom redaction patterns without dropping known secrets."""
+        if custom_patterns_file is not None:
+            candidate = Path(custom_patterns_file)
+            if not candidate.is_absolute():
+                candidate = self._repo_root / candidate
+            self._custom_patterns_file = str(candidate)
+        elif replace_file:
+            self._custom_patterns_file = None
+        if custom_patterns is not None:
+            self._custom_pattern_args = tuple(
+                str(item)
+                for item in custom_patterns
+                if isinstance(item, str) and item
+            )
+        self._rebuild_custom_patterns()
+        return len(self._custom_patterns)
 
     # --- Allowlist ---------------------------------------------------------
 
@@ -802,24 +893,25 @@ class LocalTokenVault:
         """Strip ANSI codes, redact secrets, and return :class:`ScrubbedText`."""
         if not isinstance(text, str):
             raise TypeError("vault.scrub expects a str")
-        cleaned = strip_ansi(text)
+        cleaned = strip_ansi(sanitize_surrogates(text))
         origin = _canonical_path(origin_path) if origin_path is not None else None
 
         candidates: list[tuple[int, int, int]] = []  # (start, end, priority)
+        registered_spans: dict[tuple[int, int], str] = {}
 
         # Explicitly registered provider keys / vault secrets are redacted
-        # even when their format does not match a heuristic pattern.
+        # even when their format is unknown, case-folded, or encoded.
         if self._secrets and cleaned:
             for secret in sorted(self._secrets.values(), key=len, reverse=True):
                 if not secret:
                     continue
-                start = 0
-                while True:
-                    index = cleaned.find(secret, start)
-                    if index < 0:
-                        break
-                    candidates.append((index, index + len(secret), 5))
-                    start = index + max(1, len(secret))
+                pattern = _registered_secret_pattern(secret)
+                for match in pattern.finditer(cleaned):
+                    if match.start() == match.end():
+                        continue
+                    span = (match.start(), match.end())
+                    candidates.append((span[0], span[1], 6))
+                    registered_spans[span] = secret
 
         for _name, custom_pattern in self._custom_patterns:
             for match in custom_pattern.finditer(cleaned):
@@ -895,6 +987,16 @@ class LocalTokenVault:
             value = match.group(0)
             if len(value) < self._hex_min_length:
                 continue
+            # Router request IDs (``req-<uuid4 hex>``) are correlation handles,
+            # not secrets; keep them stable unless a registered secret matches
+            # (registered spans above still win). Same-hex content elsewhere
+            # remains redacted.
+            if (
+                len(value) == 32
+                and match.start() >= 4
+                and cleaned[match.start() - 4 : match.start()].lower() == "req-"
+            ):
+                continue
             if shannon_entropy(value) < self._hex_entropy_min:
                 continue
             candidates.append((match.start(), match.end(), 1))
@@ -909,9 +1011,17 @@ class LocalTokenVault:
 
         # Earliest span wins; for equal start prefer priority then length.
         candidates.sort(key=lambda item: (item[0], -item[2], -(item[1] - item[0])))
+        placeholder_spans = [
+            (match.start(), match.end())
+            for match in PLACEHOLDER_RE.finditer(cleaned)
+        ]
         accepted: list[tuple[int, int]] = []
         cursor = -1
         for start, end, _priority in candidates:
+            # Existing [SEC_NN] handles are already scrubbed; never re-intern
+            # them as a new secret when scrubbed text passes through again.
+            if any(start < p_end and end > p_start for p_start, p_end in placeholder_spans):
+                continue
             if start < cursor:
                 continue
             accepted.append((start, end))
@@ -924,11 +1034,15 @@ class LocalTokenVault:
         cursor = 0
         for start, end in accepted:
             parts.append(cleaned[cursor:start])
-            secret = cleaned[start:end]
-            if self.is_allowlisted(secret):
-                parts.append(secret)
+            registered_value = registered_spans.get((start, end))
+            if registered_value is not None:
+                parts.append(self._intern(registered_value, origin))
             else:
-                parts.append(self._intern(secret, origin))
+                secret = cleaned[start:end]
+                if self.is_allowlisted(secret):
+                    parts.append(secret)
+                else:
+                    parts.append(self._intern(secret, origin))
             cursor = end
         parts.append(cleaned[cursor:])
         return ScrubbedText._trusted("".join(parts))
@@ -941,9 +1055,16 @@ class LocalTokenVault:
     ) -> str:
         return self.scrub(text, origin_path=origin_path).text
 
+    def scrub_value(self, value: Any) -> Any:
+        """Recursively scrub strings/bytes inside tool arguments or payloads."""
+        return self._scrub_any(value)
+
     def _scrub_any(self, value: Any) -> Any:
         if isinstance(value, str):
             return self.scrub(value).text
+        if isinstance(value, (bytes, bytearray)):
+            decoded = bytes(value).decode("utf-8", errors="replace")
+            return self.scrub(decoded).text
         if isinstance(value, list):
             return [self._scrub_any(item) for item in value]
         if isinstance(value, tuple):
@@ -1084,10 +1205,15 @@ class LocalTokenVault:
         """Return a copy of *env* without any registered secret values."""
         if not self._secrets:
             return dict(env)
-        secrets = [value for value in self._secrets.values() if value]
+        secrets = [
+            value.casefold()
+            for value in self._secrets.values()
+            if value
+        ]
         cleaned: dict[str, str] = {}
         for key, value in env.items():
-            if any(secret in str(value) for secret in secrets):
+            folded = str(value).casefold()
+            if any(secret in folded for secret in secrets):
                 continue
             cleaned[key] = value
         return cleaned

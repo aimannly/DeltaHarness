@@ -961,6 +961,16 @@ def test_websearch_execute_dispatch_with_mocked_http(
 
     monkeypatch.setattr(web_module, "_default_resolver", fake_resolver)
 
+    class _FakeStream:
+        def __init__(self, response: httpx.Response) -> None:
+            self._response = response
+
+        def __enter__(self) -> httpx.Response:
+            return self._response
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
     class _FakeClient:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass
@@ -971,15 +981,21 @@ def test_websearch_execute_dispatch_with_mocked_http(
         def __exit__(self, *args: Any) -> None:
             return None
 
-        def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        def stream(
+            self, method: str, url: str, **kwargs: Any
+        ) -> _FakeStream:
+            assert method == "GET"
             assert url == "https://search.example/html"
-            return httpx.Response(
+            assert kwargs.get("params") == {"q": "hello"}
+            response = httpx.Response(
                 200,
+                headers={"content-type": "text/html; charset=utf-8"},
                 text=(
                     '<a class="result__a" href="https://example.com/x">X</a>'
                     '<div class="result__snippet">Y</div>'
                 ),
             )
+            return _FakeStream(response)
 
     monkeypatch.setattr(web_module.httpx, "Client", _FakeClient)
     try:

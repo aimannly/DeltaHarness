@@ -300,6 +300,12 @@ def ripgrep(
     """Search workspace files read-only and return bounded, scrubbed matches."""
     if not isinstance(pattern, str) or not pattern.strip():
         raise ToolError("pattern must be a non-empty string", code="invalid_arguments")
+    if "\x00" in pattern:
+        raise ToolError("pattern must not contain NUL bytes", code="invalid_arguments")
+    if len(pattern) > 2048:
+        raise ToolError(
+            "pattern is too long (max 2048 characters)", code="invalid_arguments"
+        )
     try:
         flags = 0 if case_sensitive else re.IGNORECASE
         regex = re.compile(pattern, flags)

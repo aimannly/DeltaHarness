@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
+import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -93,6 +95,17 @@ PROTECTED_PATTERNS: tuple[str, ...] = (
 )
 
 _SHORT_NAME_RE = re.compile(r"~\d+(?:\.|$)")
+
+
+def normalize_for_guard(text: str) -> str:
+    """Normalize Unicode and strip invisible format/bidi characters."""
+    normalized = unicodedata.normalize("NFKC", str(text))
+    return "".join(
+        ch
+        for ch in normalized
+        if unicodedata.category(ch) != "Cf"
+        and ch not in {"\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad"}
+    )
 
 
 def _strip_extended_prefix(path: str) -> str:
@@ -203,7 +216,7 @@ def _is_within_root(canonical: str, root_canonical: str) -> bool:
 
 
 def _match_paths(canonical: str, root_canonical: str) -> tuple[str, ...]:
-    abs_posix = canonical.replace("\\", "/")
+    abs_posix = normalize_for_guard(canonical.replace("\\", "/"))
     paths = [abs_posix]
     try:
         rel = os.path.relpath(canonical, root_canonical)
@@ -211,7 +224,7 @@ def _match_paths(canonical: str, root_canonical: str) -> tuple[str, ...]:
         rel = None
     if rel is not None and rel != os.curdir and not rel.startswith(os.pardir + os.sep):
         if rel != os.pardir:
-            paths.append(rel.replace("\\", "/"))
+            paths.append(normalize_for_guard(rel.replace("\\", "/")))
     if "/" in abs_posix:
         paths.append(abs_posix.rsplit("/", 1)[-1])
     return tuple(dict.fromkeys(paths))
@@ -357,10 +370,27 @@ class PathGuard:
                 reason="outside_workspace",
             )
 
-        # Agent tools must never read auth.json or a config containing a
-        # literal API key. Config files with only env/auth references remain
-        # readable (legacy tests expect read access to harness.config.json).
-        basename = os.path.basename(canonical).lower()
+        # Hardlinks alias files that may live outside the workspace (or let a
+        # sibling name mutate this one); fail closed for any multi-link file.
+        try:
+            file_stat = os.stat(canonical)
+        except OSError:
+            file_stat = None
+        if (
+            file_stat is not None
+            and stat.S_ISREG(file_stat.st_mode)
+            and int(getattr(file_stat, "st_nlink", 1) or 1) > 1
+        ):
+            return PathCheckResult(
+                canonical_path=canonical,
+                operation=operation,
+                decision="deny",
+                reason="hardlink",
+            )
+
+        normalized_canonical = normalize_for_guard(canonical)
+        parts = [part for part in normalized_canonical.replace("\\", "/").split("/") if part]
+        basename = (parts[-1] if parts else "").lower()
         if operation == "read":
             if basename == "auth.json":
                 return PathCheckResult(
@@ -376,6 +406,33 @@ class PathGuard:
                         operation=operation,
                         decision="deny",
                         reason="config_contains_key",
+                    )
+            if any(part.lower() == ".delta_harness" for part in parts[:-1]):
+                if (
+                    basename == "auth.json"
+                    or basename.endswith(
+                        (
+                            ".db",
+                            ".sqlite",
+                            ".sqlite3",
+                            ".db-wal",
+                            ".db-shm",
+                            ".db-journal",
+                            ".sqlite-wal",
+                            ".sqlite-shm",
+                            ".sqlite-journal",
+                            ".key",
+                            ".pem",
+                            ".pfx",
+                        )
+                    )
+                    or basename in {"ledger.json", "secrets.json", "credentials.json"}
+                ):
+                    return PathCheckResult(
+                        canonical_path=canonical,
+                        operation=operation,
+                        decision="deny",
+                        reason="delta_harness_sensitive",
                     )
 
         matched = _match_patterns(
@@ -504,20 +561,65 @@ def open_verified(
         flags |= os.O_WRONLY
     else:
         flags |= os.O_RDONLY
-    if "w" in mode:
-        # Truncation is deferred until after the opened handle is verified so
-        # a symlink/junction swap cannot destroy an outside file.
-        flags |= os.O_CREAT
     if "a" in mode:
-        flags |= os.O_CREAT | os.O_APPEND
-    if "x" in mode:
-        flags |= os.O_CREAT | os.O_EXCL
+        flags |= os.O_APPEND
     if "b" in mode and hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
 
     raw = os.fspath(path)
-    fd = os.open(raw, flags, 0o666)
+    for_create = "w" in mode or "a" in mode
+    if "x" in mode:
+        fd = os.open(raw, flags | os.O_CREAT | os.O_EXCL, 0o666)
+    elif for_create:
+        try:
+            fd = os.open(raw, flags, 0o666)
+        except FileNotFoundError:
+            if os.path.lexists(raw):
+                raise PathDenied(
+                    f"refusing to create through an existing link: {path}",
+                    PathCheckResult(
+                        canonical_path="",
+                        operation=operation,
+                        decision="deny",
+                        reason="link_not_allowed",
+                    ),
+                )
+            try:
+                fd = os.open(raw, flags | os.O_CREAT | os.O_EXCL, 0o666)
+            except FileExistsError as exc:
+                raise PathDenied(
+                    f"refusing to create over a concurrently created path: {path}",
+                    PathCheckResult(
+                        canonical_path="",
+                        operation=operation,
+                        decision="deny",
+                        reason="create_race",
+                    ),
+                ) from exc
+    else:
+        fd = os.open(raw, flags, 0o666)
     try:
+        opened_stat = os.fstat(fd)
+        if not stat.S_ISREG(opened_stat.st_mode):
+            raise PathDenied(
+                f"handle re-check denied (not_regular): {path}",
+                PathCheckResult(
+                    canonical_path="",
+                    operation=operation,
+                    decision="deny",
+                    reason="not_regular",
+                ),
+            )
+        if int(getattr(opened_stat, "st_nlink", 1) or 1) > 1:
+            raise PathDenied(
+                f"handle re-check denied (hardlink): {path}",
+                PathCheckResult(
+                    canonical_path="",
+                    operation=operation,
+                    decision="deny",
+                    reason="hardlink",
+                ),
+            )
         actual = _fd_canonical(fd)
         if actual is None:
             raise PathDenied(

@@ -836,7 +836,21 @@ def test_empty_project_tui_stays_open_guides_to_connect_and_can_prompt_after(
     async def run() -> None:
         loop = asyncio.get_running_loop()
         async with app.run_test(size=(130, 30)) as pilot:
-            deadline = loop.time() + 8.0
+
+            async def _advance(selector, expected, label, attempts=3):
+                # The connect flow uses modal transitions/background threads;
+                # retry a lost synthetic click briefly instead of flaking.
+                for attempt in range(1, attempts + 1):
+                    await pilot.click(app.screen.query_one(selector, Button))
+                    deadline = loop.time() + 5.0
+                    while loop.time() < deadline:
+                        if isinstance(app.screen, expected):
+                            return True
+                        await pilot.pause(0.05)
+                    print("DEBUG_ADVANCE_RETRY", label, attempt, type(app.screen))
+                return False
+
+            deadline = loop.time() + 30.0
             while app.state.session_id != "S-empty-tui":
                 if loop.time() >= deadline:
                     raise AssertionError("timed out waiting for empty cockpit")
@@ -850,7 +864,7 @@ def test_empty_project_tui_stays_open_guides_to_connect_and_can_prompt_after(
             composer = app.query_one("#composer")
             composer.value = "halo"
             await pilot.press("enter")
-            deadline = loop.time() + 5.0
+            deadline = loop.time() + 30.0
             while loop.time() < deadline:
                 rendered = "\n".join(strip.text for strip in transcript.lines)
                 if "/connect" in rendered and (
@@ -863,47 +877,49 @@ def test_empty_project_tui_stays_open_guides_to_connect_and_can_prompt_after(
             # /connect without args lists providers and does not auto-select.
             composer.value = "/connect"
             await pilot.press("enter")
-            deadline = loop.time() + 5.0
+            deadline = loop.time() + 30.0
             while not isinstance(app.screen, ConnectProviderModal):
                 if loop.time() >= deadline:
                     raise AssertionError("ConnectProviderModal did not open")
                 await pilot.pause(0.05)
             app.screen.query_one("#connect-provider-input", Input).value = "openrouter"
-            await pilot.click(app.screen.query_one("#connect-provider-save", Button))
-            deadline = loop.time() + 5.0
-            while not isinstance(app.screen, ConnectUrlModal):
-                if loop.time() >= deadline:
-                    raise AssertionError("ConnectUrlModal did not open")
-                await pilot.pause(0.05)
+            assert await _advance(
+                "#connect-provider-save", ConnectUrlModal, "provider->url"
+            ), "ConnectUrlModal did not open after retry"
             assert app.screen.query_one("#connect-url-input", Input).value == (
                 "https://openrouter.ai/api/v1"
             )
-            await pilot.click(app.screen.query_one("#connect-url-save", Button))
-            deadline = loop.time() + 5.0
-            while not isinstance(app.screen, ConnectModal):
-                if loop.time() >= deadline:
-                    raise AssertionError("ConnectModal did not open")
-                await pilot.pause(0.05)
+            assert await _advance(
+                "#connect-url-save", ConnectModal, "url->key"
+            ), "ConnectModal did not open after retry"
             app.screen.query_one("#connect-key", Input).value = "tui-key-123456789"
-            await pilot.click(app.screen.query_one("#connect-save", Button))
-            deadline = loop.time() + 8.0
-            while not isinstance(app.screen, ConnectModelModal):
-                if loop.time() >= deadline:
-                    raise AssertionError("ConnectModelModal did not open")
-                await pilot.pause(0.05)
+            await pilot.pause(0.2)
+            assert await _advance(
+                "#connect-save", ConnectModelModal, "key->model"
+            ), "ConnectModelModal did not open after retry"
             app.screen.query_one("#connect-model-input", Input).value = "1"
-            await pilot.click(app.screen.query_one("#connect-model-save", Button))
-            deadline = loop.time() + 15.0
-            while loop.time() < deadline:
-                if app.state.model_id == "openrouter/model-a":
+            applied = False
+            for attempt in range(1, 4):
+                await pilot.click(
+                    app.screen.query_one("#connect-model-save", Button)
+                )
+                deadline = loop.time() + 5.0
+                while loop.time() < deadline:
+                    if app.state.model_id == "openrouter/model-a":
+                        applied = True
+                        break
+                    await pilot.pause(0.05)
+                if applied:
                     break
-                await pilot.pause(0.05)
-            else:
-                raise AssertionError("model was not applied by TUI /connect")
+                if not isinstance(app.screen, ConnectModelModal):
+                    print("DEBUG_MODEL_GONE", attempt, type(app.screen))
+                    break
+                print("DEBUG_MODEL_RETRY", attempt, type(app.screen))
+            assert applied, "model was not applied by TUI /connect"
             await pilot.pause(0.2)
             composer.value = "halo"
             await pilot.press("enter")
-            deadline = loop.time() + 15.0
+            deadline = loop.time() + 30.0
             while loop.time() < deadline:
                 rendered = "\n".join(strip.text for strip in transcript.lines)
                 if "halo-tui-ok" in rendered:

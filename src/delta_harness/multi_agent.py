@@ -23,16 +23,19 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from delta_harness.compiler.jit_rules import sanitize_untrusted_text
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.ledger import db
 from delta_harness.tools.base import ToolError
+from delta_harness.tools.path_guard import PathGuard, open_verified
 
 __all__ = [
     "Blackboard",
@@ -301,18 +304,81 @@ def blackboard_write(
     return json.dumps(entry, ensure_ascii=False, sort_keys=True)
 
 
+def _is_link_like(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except OSError:
+        return True
+
+
+def _is_hardlinked_file(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and int(
+        getattr(info, "st_nlink", 1) or 1
+    ) > 1
+
+
+def _safe_remove_tree(path: Path) -> None:
+    """Remove a tree without ever following symlinks/junctions."""
+    if not os.path.lexists(path):
+        return
+    if _is_link_like(path):
+        try:
+            if path.is_symlink():
+                os.unlink(path)
+            else:
+                os.rmdir(path)
+        except OSError:
+            pass
+        return
+    if path.is_dir():
+        try:
+            entries = list(os.scandir(path))
+        except OSError:
+            return
+        for entry in entries:
+            _safe_remove_tree(Path(entry.path))
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _snapshot_workspace(root: Path) -> dict[str, str]:
     """Return relative POSIX path -> SHA-256 for all regular files under root."""
     snapshot: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(
-            name for name in dirnames if name.lower() not in _SNAPSHOT_SKIP_DIRS
-        )
         base = Path(dirpath)
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name.lower() not in _SNAPSHOT_SKIP_DIRS
+            and not _is_link_like(base / name)
+        )
         for filename in sorted(filenames):
             full = base / filename
             try:
-                if full.is_symlink() or not full.is_file():
+                if (
+                    _is_link_like(full)
+                    or _is_hardlinked_file(full)
+                    or not full.is_file()
+                ):
                     continue
                 relative = full.relative_to(root).as_posix()
                 snapshot[relative] = _hash_bytes(full.read_bytes())
@@ -323,20 +389,17 @@ def _snapshot_workspace(root: Path) -> dict[str, str]:
 
 def _copy_workspace(src: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    for item in src.iterdir():
+    for item in sorted(src.iterdir(), key=lambda p: p.name):
         if item.name.lower() in _SNAPSHOT_SKIP_DIRS:
             continue
-        target = destination / item.name
-        if item.is_symlink():
+        if _is_link_like(item):
             continue
+        target = destination / item.name
         if item.is_dir():
-            shutil.copytree(
-                item,
-                target,
-                symlinks=False,
-                ignore=shutil.ignore_patterns(*_SNAPSHOT_SKIP_DIRS),
-            )
+            _copy_workspace(item, target)
         elif item.is_file():
+            if _is_hardlinked_file(item):
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item, target)
 
@@ -389,6 +452,11 @@ class MultiAgentOrchestrator:
         self.vault = vault
         self.config = config or {}
         self.client = client
+        if path_guard is None:
+            raise MultiAgentError(
+                "path_guard is required for multi-agent mode",
+                code="path_guard_required",
+            )
         self.path_guard = path_guard
         self.task_id = task_id
         self.parent_task_id = parent_task_id
@@ -484,7 +552,7 @@ class MultiAgentOrchestrator:
         # PathGuard marks that state tree as never-write for tools.
         worker_ws = Path(tempfile.mkdtemp(prefix=f"delta-harness-{agent_task_id}-"))
         if worker_dir.exists():
-            shutil.rmtree(worker_dir, ignore_errors=True)
+            _safe_remove_tree(worker_dir)
         _copy_workspace(self.workspace, worker_ws)
         baseline = _snapshot_workspace(worker_ws)
         for digest in baseline.values():
@@ -546,6 +614,7 @@ class MultiAgentOrchestrator:
         error_message: str | None = None
         summary = ""
         worker_tokens = 0
+        artifacts: dict[str, dict[str, Any]] = {}
         try:
             summary, _ = await self._execute_worker(
                 agent_task_id,
@@ -558,6 +627,7 @@ class MultiAgentOrchestrator:
                 agent_task_id, worker_ws, record["baseline"]
             )
             record["artifacts"] = artifacts
+            summary = sanitize_untrusted_text(str(summary or ""))
             record["summary"] = summary
             worker_tokens = int(record.get("worker_tokens", 0) or 0)
             self._record_worker_usage(agent_task_id, worker_tokens)
@@ -596,6 +666,26 @@ class MultiAgentOrchestrator:
                 self.conn,
                 agent_task_id,
                 status="failed",
+                output_payload_json=self.vault.scrub(
+                    json.dumps(
+                        {
+                            "summary": self.vault.scrub(summary).text,
+                            "worker_tokens": worker_tokens,
+                            "artifacts": {
+                                path: {
+                                    "change": meta["change"],
+                                    "base_sha256": meta.get("base_sha256"),
+                                    "sha256": meta["sha256"],
+                                }
+                                for path, meta in artifacts.items()
+                            },
+                            "changes": sorted(artifacts.keys()),
+                            "error": error_message,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                ),
                 error_message=self.vault.scrub(error_message),
                 completed=True,
             )
@@ -607,7 +697,7 @@ class MultiAgentOrchestrator:
             self.locks.release_all(task_id=agent_task_id)
             # Artifacts are already persisted inside .delta_harness/agents/<id>;
             # the temporary isolated copy can be removed immediately.
-            shutil.rmtree(worker_ws, ignore_errors=True)
+            _safe_remove_tree(worker_ws)
 
     def _worker_system_prompt(self, agent: str) -> str:
         return (
@@ -666,6 +756,7 @@ class MultiAgentOrchestrator:
                     usage_status="estimated",
                     task_id=self.vault.scrub(agent_task_id),
                     lane="worker",
+                    vault=self.vault,
                 )
                 conn.commit()
             finally:
@@ -790,7 +881,9 @@ class MultiAgentOrchestrator:
                         )
                     except (TypeError, ValueError):
                         pass
-                content_scrubbed = self.vault.scrub(content)
+                content_scrubbed = self.vault.scrub(
+                    sanitize_untrusted_text(content)
+                )
                 raw_calls = getattr(result, "tool_calls", None) or []
                 if not raw_calls:
                     summary = content_scrubbed.text
@@ -810,6 +903,7 @@ class MultiAgentOrchestrator:
                         if isinstance(args, str)
                         else json.dumps(args, ensure_ascii=False, sort_keys=True)
                     )
+                    arguments_text = self.vault.scrub(arguments_text).text
                     name = str(fn.get("name") or "")
                     normalized.append(
                         {
@@ -867,7 +961,7 @@ class MultiAgentOrchestrator:
             parsed = json.loads(arguments_text) if arguments_text else {}
             if not isinstance(parsed, Mapping):
                 raise ValueError("arguments must be a JSON object")
-            arguments = dict(parsed)
+            arguments = dict(self.vault.scrub_value(dict(parsed)))
         except Exception as exc:
             return json.dumps(
                 {"ok": False, "code": "invalid_json", "message": str(exc)},
@@ -988,8 +1082,8 @@ class MultiAgentOrchestrator:
     ) -> dict[str, dict[str, Any]]:
         changes = _collect_changes(baseline, worker_ws)
         artifact_root = self._artifact_dir(agent_task_id)
-        if artifact_root.exists():
-            shutil.rmtree(artifact_root, ignore_errors=True)
+        if os.path.lexists(artifact_root):
+            _safe_remove_tree(artifact_root)
         artifact_root.mkdir(parents=True, exist_ok=True)
         artifacts: dict[str, dict[str, Any]] = {}
         for relative, meta in sorted(changes.items()):
@@ -1004,20 +1098,123 @@ class MultiAgentOrchestrator:
             }
             if meta["change"] != "deleted" and meta["path"] is not None:
                 source = Path(meta["path"])
+                if (
+                    _is_link_like(source)
+                    or _is_hardlinked_file(source)
+                    or not source.is_file()
+                ):
+                    raise MultiAgentError(
+                        f"artifact source is not a regular workspace file: {relative}",
+                        code="path_denied",
+                    )
+                data = source.read_bytes()
+                if _hash_bytes(data) != meta.get("sha256"):
+                    raise MultiAgentError(
+                        f"artifact changed while collecting: {relative}",
+                        code="artifact_corrupted",
+                    )
                 destination = artifact_root / Path(relative)
+                if _is_link_like(destination.parent):
+                    raise MultiAgentError(
+                        f"artifact destination is a link: {relative}",
+                        code="path_denied",
+                    )
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination)
+                if os.path.lexists(destination):
+                    _safe_remove_tree(destination)
+                destination.write_bytes(data)
                 record["artifact_path"] = str(destination)
             artifacts[relative] = record
         return artifacts
 
     def _normalize_target(self, relative: str) -> str:
-        rel = str(relative or "").replace("\\", "/").lstrip("./")
-        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        rel = str(relative or "").replace("\\", "/")
+        while rel.startswith("./"):
+            rel = rel[2:]
+        if (
+            not rel
+            or rel.startswith("/")
+            or PurePosixPath(rel).is_absolute()
+            or PureWindowsPath(rel).is_absolute()
+            or ".." in PurePosixPath(rel).parts
+        ):
             raise MultiAgentError(
                 f"invalid artifact path: {relative!r}", code="path_denied"
             )
         return rel
+
+    def _validate_merge_path(self, target: Path, relative: str) -> None:
+        guard = self.path_guard
+        if guard is None:
+            raise MultiAgentError(
+                "path_guard is required for merge", code="path_guard_required"
+            )
+        current = self.workspace
+        for part in Path(relative).parts:
+            current = current / part
+            if _is_link_like(current):
+                raise MultiAgentError(
+                    f"refusing to merge through/onto a link: {relative}",
+                    code="path_denied",
+                )
+        check = guard.check(target, operation="write")
+        if check.denied:
+            raise MultiAgentError(
+                f"merge denied for {relative}: {check.reason}",
+                code="path_denied",
+            )
+        if check.requires_confirmation:
+            raise MultiAgentError(
+                f"merge requires manual confirmation for protected path {relative}",
+                code="confirmation_required",
+            )
+        if os.path.lexists(target) and (
+            _is_link_like(target) or _is_hardlinked_file(target)
+        ):
+            raise MultiAgentError(
+                f"refusing to merge through/onto a link: {relative}",
+                code="path_denied",
+            )
+
+    def _ensure_merge_parent(self, target: Path, relative: str) -> None:
+        current = self.workspace
+        for part in Path(relative).parts[:-1]:
+            current = current / part
+            if _is_link_like(current):
+                raise MultiAgentError(
+                    f"refusing to merge through a link parent: {relative}",
+                    code="path_denied",
+                )
+            if os.path.lexists(current):
+                if not current.is_dir():
+                    raise MultiAgentError(
+                        f"merge parent is not a directory: {relative}",
+                        code="path_denied",
+                    )
+                continue
+            expected = current.resolve()
+            check = self.path_guard.check(current, operation="write")
+            if check.denied:
+                raise MultiAgentError(
+                    f"merge denied for {relative}: {check.reason}",
+                    code="path_denied",
+                )
+            created = False
+            try:
+                current.mkdir()
+                created = True
+            except FileExistsError:
+                pass
+            if _is_link_like(current) or current.resolve() != expected:
+                if created:
+                    try:
+                        os.rmdir(current)
+                    except OSError:
+                        pass
+                raise MultiAgentError(
+                    f"merge parent changed during creation: {relative}",
+                    code="path_denied",
+                )
 
     def _load_persisted_worker(self, row: Any) -> dict[str, Any]:
         """Rebuild an in-memory worker record from persisted agent_tasks."""
@@ -1120,29 +1317,15 @@ class MultiAgentOrchestrator:
         for relative_raw, meta in sorted(artifacts.items()):
             relative = self._normalize_target(relative_raw)
             target = self.workspace / relative
-            if self.path_guard is not None:
-                check = self.path_guard.check(target, operation="write")
-                if check.denied:
-                    raise MultiAgentError(
-                        f"merge denied for {relative}: {check.reason}",
-                        code="path_denied",
-                    )
-                if check.requires_confirmation:
-                    raise MultiAgentError(
-                        f"merge requires manual confirmation for protected path {relative}",
-                        code="confirmation_required",
-                    )
-            if target.is_symlink():
-                raise MultiAgentError(
-                    f"refusing to merge over symlink: {relative}",
-                    code="path_denied",
-                )
+            self._validate_merge_path(target, relative)
             if meta.get("change") == "deleted":
-                if target.is_file():
+                if os.path.lexists(target) and target.is_file():
                     merged.append(relative)
                 continue
             current_sha = (
-                _hash_bytes(target.read_bytes()) if target.is_file() else None
+                _hash_bytes(target.read_bytes())
+                if os.path.lexists(target) and target.is_file()
+                else None
             )
             base_sha = meta.get("base_sha256")
             if current_sha != base_sha and strategy != "last_write_wins":
@@ -1173,32 +1356,77 @@ class MultiAgentOrchestrator:
                 code="merge_conflict",
             )
         merged_files: list[str] = []
+        artifact_root = self._artifact_dir(agent_task_id)
+        worker_ws = self._worker_workspace(agent_task_id)
+        allowed_roots = [artifact_root.resolve(), worker_ws.resolve()]
         for relative_raw, meta in sorted(artifacts.items()):
             relative = self._normalize_target(relative_raw)
             target = self.workspace / relative
+            self._validate_merge_path(target, relative)
             if meta.get("change") == "deleted":
-                if target.is_file():
-                    target.unlink()
+                if (
+                    os.path.lexists(target)
+                    and not _is_link_like(target)
+                    and target.is_file()
+                    and not _is_hardlinked_file(target)
+                ):
+                    os.unlink(target)
                     merged_files.append(relative)
                 continue
             artifact_path = meta.get("artifact_path")
-            if not artifact_path or not Path(artifact_path).is_file():
-                worker_ws = self._worker_workspace(agent_task_id)
-                artifact_path = str(worker_ws / Path(relative))
-            source = Path(str(artifact_path))
-            if not source.is_file():
+            candidates = []
+            if artifact_path:
+                candidates.append(Path(str(artifact_path)))
+            candidates.append(artifact_root / Path(relative))
+            candidates.append(worker_ws / Path(relative))
+            source = next(
+                (item for item in candidates if os.path.lexists(item)),
+                None,
+            )
+            if source is None:
                 raise MultiAgentError(
                     f"artifact for {relative} is missing", code="missing_artifact"
+                )
+            if _is_link_like(source) or _is_hardlinked_file(source) or not source.is_file():
+                raise MultiAgentError(
+                    f"artifact for {relative} is not a regular file",
+                    code="path_denied",
+                )
+            resolved_source = source.resolve()
+            if not any(
+                resolved_source == root or root in resolved_source.parents
+                for root in allowed_roots
+            ):
+                raise MultiAgentError(
+                    f"artifact for {relative} escapes the artifact root",
+                    code="path_denied",
                 )
             data = source.read_bytes()
             if _hash_bytes(data) != meta.get("sha256"):
                 raise MultiAgentError(
                     f"artifact hash mismatch for {relative}", code="artifact_corrupted"
                 )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(target.name + f".merge-{agent_task_id}.tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, target)
+            self._ensure_merge_parent(target, relative)
+            self._validate_merge_path(target, relative)
+            tmp = target.with_name(
+                target.name
+                + f".merge-{agent_task_id}-{uuid.uuid4().hex[:8]}.tmp"
+            )
+            try:
+                with open_verified(
+                    tmp,
+                    "wb",
+                    guard=self.path_guard,
+                    operation="write",
+                    confirmed=True,
+                ) as handle:
+                    handle.write(data)
+                self._validate_merge_path(target, relative)
+                os.replace(tmp, target)
+            except Exception:
+                if os.path.lexists(tmp):
+                    _safe_remove_tree(tmp)
+                raise
             merged_files.append(relative)
         self.locks.release_all(task_id=agent_task_id)
         db.update_agent_task(

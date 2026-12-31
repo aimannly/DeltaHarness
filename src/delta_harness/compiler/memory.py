@@ -580,7 +580,9 @@ class MemoryStore:
         summary = " ".join(str(error or "").split())[:140]
         dep = f" | dep:{dep_constraint}" if dep_constraint else ""
         line = f"[{scope}] #{category} | {summary} | hits:{hits}{dep}"
-        return self.vault.scrub(line)
+        from delta_harness.compiler.jit_rules import sanitize_untrusted_text
+
+        return self.vault.scrub(sanitize_untrusted_text(line))
 
     def _scope_tags(
         self,
@@ -751,11 +753,19 @@ class MemoryStore:
         # Enforce the hard cap before activating a new rule.
         if str(row.get("tier_status")) != "hot_md":
             self._evict_least_recent_hot(self.max_active_rules - 1)
+        from delta_harness.compiler.jit_rules import sanitize_untrusted_text
+
         if rule_line is not None:
-            scrubbed_line = self.vault.scrub(rule_line)
+            scrubbed_line = self.vault.scrub(
+                sanitize_untrusted_text(rule_line)
+            )
         else:
-            scrubbed_line = ScrubbedText._trusted(
-                str(row.get("rule_line_scrubbed") or f"[core] | {learning_id}")
+            # Re-scrub on promotion: the session vault may have registered
+            # additional secrets/custom patterns since the cold row was stored.
+            scrubbed_line = self.vault.scrub(
+                sanitize_untrusted_text(
+                    str(row.get("rule_line_scrubbed") or f"[core] | {learning_id}")
+                )
             )
         db.update_agent_learning(
             self.conn,
@@ -885,8 +895,12 @@ class MemoryStore:
         if not active:
             lines.append("<!-- belum ada rule yang disetujui -->")
         else:
+            from delta_harness.compiler.jit_rules import sanitize_untrusted_text
+
             for row in active[: self.max_active_rules]:
-                rule = str(row.get("rule_line_scrubbed") or "").strip()
+                rule = sanitize_untrusted_text(
+                    str(row.get("rule_line_scrubbed") or "").strip()
+                )
                 if not rule:
                     rule = f"[core] | {row.get('learning_id')}"
                 lines.append(f"- {rule}")

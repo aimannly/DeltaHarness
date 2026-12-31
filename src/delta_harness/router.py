@@ -296,6 +296,23 @@ def _connect_remediation(provider_key: str) -> str:
     return f"Jalankan /connect {key} atau delta-harness connect {key}."
 
 
+def _extract_payload_error(payload: Mapping[str, Any]) -> Any:
+    """Return a truthy provider error value embedded in a 200 JSON payload."""
+    if "error" not in payload:
+        return None
+    error_value = payload.get("error")
+    if error_value in (None, "", False):
+        return None
+    if isinstance(error_value, Mapping):
+        message = error_value.get("message") or error_value.get("error")
+        if message is None:
+            message = json.dumps(
+                dict(error_value), ensure_ascii=False, sort_keys=True
+            )
+        return message
+    return error_value
+
+
 def _is_local_host(host: str) -> bool:
     normalized = str(host or "").strip().lower().rstrip(".")
     return normalized in {"localhost", "127.0.0.1", "::1"} or normalized.endswith(
@@ -1735,6 +1752,14 @@ class NineRouterClient:
                 provider=provider.key,
                 legacy=provider.legacy_gateway,
             )
+        error_message = _extract_payload_error(payload)
+        if error_message is not None:
+            raise RouterError(
+                self._safe_error(f"{label} error payload: {error_message}")[:500],
+                terminal=True,
+                provider=provider.key,
+                legacy=provider.legacy_gateway,
+            )
         return dict(payload), response.headers.get("x-request-id"), None
 
     async def _post_stream(
@@ -1843,22 +1868,18 @@ class NineRouterClient:
                         message = error_value
                     raise RouterError(
                         self._safe_error(f"{label} stream error: {message}")[:500],
+                        terminal=True,
                         provider=provider.key,
                         legacy=provider.legacy_gateway,
                     )
                 return False
-            if "error" in chunk and chunk.get("error") not in (None, "", False):
-                error_value = chunk.get("error")
-                if isinstance(error_value, Mapping):
-                    message: Any = error_value.get("message") or error_value.get("error")
-                    if message is None:
-                        message = json.dumps(
-                            dict(error_value), ensure_ascii=False, sort_keys=True
-                        )
-                else:
-                    message = error_value
+            error_value = _extract_payload_error(chunk)
+            if error_value is not None:
                 raise RouterError(
-                    self._safe_error(f"{label} stream error: {message}")[:500],
+                    self._safe_error(
+                        f"{label} stream error: {error_value}"
+                    )[:500],
+                    terminal=True,
                     provider=provider.key,
                     legacy=provider.legacy_gateway,
                 )
@@ -1918,6 +1939,16 @@ class NineRouterClient:
                         if not isinstance(payload, Mapping):
                             raise RouterError(
                                 f"{label} returned an unexpected payload",
+                                provider=provider.key,
+                                legacy=provider.legacy_gateway,
+                            )
+                        error_message = _extract_payload_error(payload)
+                        if error_message is not None:
+                            raise RouterError(
+                                self._safe_error(
+                                    f"{label} stream error: {error_message}"
+                                )[:500],
+                                terminal=True,
                                 provider=provider.key,
                                 legacy=provider.legacy_gateway,
                             )
@@ -2218,6 +2249,7 @@ class NineRouterClient:
                 lane=lane_value,
                 epoch_number=epoch_number,
                 flush_reason=flush_reason_value,
+                vault=self.vault,
             )
             conn.commit()
         finally:

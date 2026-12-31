@@ -33,33 +33,100 @@ DEFAULT_WATCHER_IGNORE: tuple[str, ...] = (
 )
 
 
-def _glob_regex(pattern: str) -> re.Pattern[str]:
-    pat = str(pattern).replace("\\", "/")
-    if pat.startswith("./"):
-        pat = pat[2:]
-    out: list[str] = ["^"]
-    i = 0
-    while i < len(pat):
-        char = pat[i]
+def _glob_piece(pattern: str, start: int = 0) -> tuple[str, int]:
+    """Translate one glob fragment (``*``/``?``/classes/braces)."""
+    out: list[str] = []
+    index = start
+    while index < len(pattern):
+        char = pattern[index]
         if char == "*":
-            if i + 1 < len(pat) and pat[i + 1] == "*":
-                if i + 2 < len(pat) and pat[i + 2] == "/":
+            if index + 1 < len(pattern) and pattern[index + 1] == "*":
+                if index + 2 < len(pattern) and pattern[index + 2] == "/":
                     out.append("(?:.*/)?")
-                    i += 3
+                    index += 3
                 else:
                     out.append(".*")
-                    i += 2
+                    index += 2
             else:
                 out.append("[^/]*")
-                i += 1
+                index += 1
         elif char == "?":
             out.append("[^/]")
-            i += 1
+            index += 1
+        elif char == "[":
+            close = pattern.find("]", index + 1)
+            content = pattern[index + 1 : close] if close != -1 else ""
+            if close == -1 or not content or content in {"!", "^"}:
+                out.append(re.escape(char))
+                index += 1
+                continue
+            negative = content[0] in {"!", "^"}
+            body = content[1:] if negative else content
+            escaped: list[str] = []
+            for item in body:
+                if item == "\\":
+                    escaped.append("\\\\")
+                elif item == "]":
+                    escaped.append("\\]")
+                elif item == "^":
+                    escaped.append("\\^")
+                else:
+                    escaped.append(item)
+            cls = "".join(escaped)
+            if negative:
+                out.append(f"[^/{cls}]")
+            else:
+                out.append(f"(?!/)[{cls}]")
+            index = close + 1
+        elif char == "{":
+            depth = 1
+            cursor = index + 1
+            while cursor < len(pattern) and depth:
+                if pattern[cursor] == "{":
+                    depth += 1
+                elif pattern[cursor] == "}":
+                    depth -= 1
+                cursor += 1
+            if depth:
+                out.append(re.escape(char))
+                index += 1
+                continue
+            content = pattern[index + 1 : cursor - 1]
+            alternatives: list[str] = []
+            part_start = 0
+            nested = 0
+            for pos, item in enumerate(content):
+                if item == "{":
+                    nested += 1
+                elif item == "}":
+                    nested -= 1
+                elif item == "," and nested == 0:
+                    alternatives.append(content[part_start:pos])
+                    part_start = pos + 1
+            alternatives.append(content[part_start:])
+            if len(alternatives) < 2:
+                out.append(re.escape(char))
+                index += 1
+                continue
+            converted = [_glob_piece(alt)[0] for alt in alternatives]
+            out.append("(?:" + "|".join(converted) + ")")
+            index = cursor
         else:
             out.append(re.escape(char))
-            i += 1
-    out.append("$")
-    return re.compile("".join(out), re.IGNORECASE)
+            index += 1
+    return "".join(out), index
+
+
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    pat = str(pattern).replace("\\", "/")
+    while pat.startswith("./"):
+        pat = pat[2:]
+    try:
+        return re.compile("^" + _glob_piece(pat)[0] + "$", re.IGNORECASE)
+    except re.error:
+        # Malformed classes/ranges fall back to a literal match (fail closed,
+        # never raise an unstructured regex error from path filtering).
+        return re.compile("^" + re.escape(pat) + "$", re.IGNORECASE)
 
 
 def is_watched_ignored(rel_path: str, patterns: Sequence[str]) -> bool:

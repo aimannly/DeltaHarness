@@ -14,14 +14,14 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from delta_harness.compiler.vault import ScrubbedText
+from delta_harness.compiler.vault import ScrubbedText, sanitize_surrogates
 
 _SCHEMA_DIR = Path(__file__).resolve().parent
 LEDGER_SCHEMA_PATH = _SCHEMA_DIR / "ledger_schema.sql"
@@ -1358,6 +1358,7 @@ def export_audit(
     *,
     session_id: str | None = None,
     lane: str | None = None,
+    vault: Any | None = None,
 ) -> dict[str, Any]:
     """Export persisted turns per lane, file hashes and scrubbed outputs.
 
@@ -1439,7 +1440,7 @@ def export_audit(
         receipt_params,
     ).fetchall()
 
-    return {
+    payload = {
         "schema_version": 1,
         "exported_at": datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
@@ -1475,6 +1476,35 @@ def export_audit(
             ).fetchall()
         ],
     }
+    if vault is not None:
+        return _rescrub_export_value(payload, vault)
+    return payload
+
+
+def _rescrub_export_value(value: Any, vault: Any) -> Any:
+    """Re-scrub every exported string while preserving integrity hashes."""
+    if isinstance(value, str):
+        if hasattr(vault, "is_allowlisted") and vault.is_allowlisted(value):
+            return value
+        return vault.scrub(value).text
+    if isinstance(value, Mapping):
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            key_text = str(key).lower()
+            if isinstance(item, str) and (
+                "sha256" in key_text
+                or key_text.endswith("_hash")
+                or key_text == "pinned_prefix_hash"
+            ):
+                try:
+                    vault.allow_hash(item)
+                except Exception:
+                    pass
+            result[key] = _rescrub_export_value(item, vault)
+        return result
+    if isinstance(value, list):
+        return [_rescrub_export_value(item, vault) for item in value]
+    return value
 
 
 # --- Global usage telemetry inserts ----------------------------------------
@@ -1515,7 +1545,16 @@ def insert_usage_event(
     lane: str | None = None,
     epoch_number: int | None = None,
     flush_reason: str | None = None,
+    vault: Any | None = None,
 ) -> None:
+    def _text(value: Any) -> Any:
+        if value is None:
+            return None
+        text = sanitize_surrogates(str(value))
+        if vault is not None:
+            return vault.scrub(text).text
+        return text
+
     conn.execute(
         "INSERT INTO llm_usage_events "
         "(request_id, project_hash, session_id, execution_mode, agent_tier, "
@@ -1528,33 +1567,33 @@ def insert_usage_event(
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            request_id,
-            project_hash,
-            session_id,
-            execution_mode,
-            agent_tier,
-            source,
-            provider,
-            model_id,
+            _text(request_id),
+            _text(project_hash),
+            _text(session_id),
+            _text(execution_mode),
+            _text(agent_tier),
+            _text(source),
+            _text(provider),
+            _text(model_id),
             raw_input_tokens,
             gateway_buffer_applied,
-            gateway_version,
+            _text(gateway_version),
             input_tokens,
             cached_tokens,
             output_tokens,
             tier0_saved_tokens_est,
             esgl_saved_tokens_est,
             cost_usd_est,
-            usage_status,
+            _text(usage_status),
             latency_ms,
             recorded_date or date.today().isoformat(),
             _scrubbed_optional(task_id, "task_id"),
             _scrubbed_optional(run_id, "run_id"),
             _scrubbed_optional(scenario, "scenario"),
             _scrubbed_optional(variant, "variant"),
-            lane,
+            _text(lane),
             epoch_number,
-            flush_reason,
+            _text(flush_reason),
             reasoning_tokens,
             cache_write_tokens,
             int(rehydration_count or 0),

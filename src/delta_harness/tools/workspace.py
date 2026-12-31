@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from delta_harness.tools.path_guard import (
     PathDenied,
     PathGuard,
     canonicalize,
+    normalize_for_guard,
 )
 
 __all__ = ["delete_path", "glob_files", "list_dir"]
@@ -92,7 +94,12 @@ def glob_files(
     lane: str = "executor",
     turn_id: int | None = None,
 ) -> str:
-    """Return sorted workspace-relative files matching a glob pattern."""
+    """Return sorted workspace-relative files matching a glob pattern.
+
+    ``*``/``?`` do not cross ``/``; ``**`` may cross directories, and
+    ``[class]`` / ``{a,b}`` are supported. Output paths are always relative to
+    the workspace root (not to *path*).
+    """
     if not isinstance(pattern, str) or not pattern.strip():
         raise ToolError(
             "pattern must be a non-empty string", code="invalid_arguments"
@@ -218,7 +225,11 @@ def list_dir(
     lane: str = "executor",
     turn_id: int | None = None,
 ) -> str:
-    """List workspace directory entries without traversing links or denied paths."""
+    """List workspace directory entries without traversing links or denied paths.
+
+    Entry paths are displayed relative to the workspace root, even when *path*
+    points at a nested directory.
+    """
     if not isinstance(recursive, bool):
         raise ToolError(
             "recursive must be a boolean", code="invalid_arguments"
@@ -321,7 +332,44 @@ def _has_dot_git_component(path: Path, base_root: Path) -> bool:
         relative = absolute.relative_to(root)
     except ValueError:
         relative = absolute
-    return any(part.lower() == ".git" for part in relative.parts)
+    return any(
+        normalize_for_guard(part).lower() == ".git" for part in relative.parts
+    )
+
+
+def _stat_identity(path: Path) -> tuple[int, int, int]:
+    info = os.lstat(path)
+    return (
+        int(getattr(info, "st_dev", 0) or 0),
+        int(getattr(info, "st_ino", 0) or 0),
+        int(stat.S_IFMT(info.st_mode)),
+    )
+
+
+def _validate_delete_parent(path: Path, base_root: Path) -> None:
+    """Ensure *path* itself is not a link and no ancestor is a link."""
+    if _is_link_like(path):
+        raise ToolDenied(
+            f"refusing to delete changed link path: {path.name}",
+            code="path_denied",
+        )
+    if _has_link_component(path.parent, base_root):
+        raise ToolDenied(
+            f"refusing to delete through a link parent: {path.name}",
+            code="path_denied",
+        )
+
+
+def _reject_hardlink(path: Path) -> None:
+    info = os.lstat(path)
+    if (
+        stat.S_ISREG(info.st_mode)
+        and int(getattr(info, "st_nlink", 1) or 1) > 1
+    ):
+        raise ToolDenied(
+            f"refusing to delete hardlinked file: {path.name}",
+            code="path_denied",
+        )
 
 
 def _guard_write_node(
@@ -382,91 +430,150 @@ def delete_path(
             f"{_relative_display(target, base_root)}",
             code="path_denied",
         )
-    protected: list[str] = []
-    try:
-        guard.require(target, operation="write")
-    except PathDenied as exc:
-        raise ToolDenied(str(exc), code="path_denied") from exc
-    except PathConfirmationRequired:
-        protected.append(str(target))
-    if not target.exists():
-        raise ToolError(
-            f"delete path does not exist: {raw_path}", code="path_not_found"
-        )
+    def _parent_chain_ok(node: Path) -> bool:
+        try:
+            parent_canonical = canonicalize(node.parent)
+            root_canonical = canonicalize(base_root)
+            return (
+                os.path.commonpath((parent_canonical, root_canonical))
+                == root_canonical
+            )
+        except ValueError:
+            return False
 
-    files: list[Path] = []
-    directories: list[Path] = []
-    kind = "file"
-    if target.is_symlink() or _is_link_like(target):
-        raise ToolDenied(
-            f"refusing to delete symlink or junction: {raw_path}",
-            code="path_denied",
-        )
-    if target.is_file():
-        _guard_write_node(target, guard=guard, protected=protected)
-        files.append(target)
-    elif target.is_dir():
-        kind = "directory"
+    def _require_parent_chain(node: Path) -> None:
+        if _has_link_component(node.parent, base_root) or not _parent_chain_ok(node):
+            raise ToolDenied(
+                f"refusing to delete through a changed/link parent: {node.name}",
+                code="path_denied",
+            )
+
+    def _scan_tree(
+        *,
+        collect_protected: bool,
+    ) -> tuple[
+        str,
+        tuple[int, int, int] | None,
+        list[tuple[Path, tuple[int, int, int]]],
+        list[tuple[Path, tuple[int, int, int]]],
+        list[Path],
+        list[str],
+    ]:
+        local_protected: list[str] = []
+        if not os.path.lexists(target):
+            raise ToolError(
+                f"delete path does not exist: {raw_path}",
+                code="path_not_found",
+            )
+        if _is_link_like(target):
+            raise ToolDenied(
+                f"refusing to delete symlink or junction: {raw_path}",
+                code="path_denied",
+            )
+        target_id = _stat_identity(target)
+        local_files: list[tuple[Path, tuple[int, int, int]]] = []
+        local_dirs: list[tuple[Path, tuple[int, int, int]]] = []
+        local_links: list[Path] = []
+        if target.is_file():
+            _reject_hardlink(target)
+            if collect_protected:
+                _guard_write_node(
+                    target, guard=guard, protected=local_protected
+                )
+            local_files.append((target, target_id))
+            return "file", target_id, local_files, local_dirs, local_links, local_protected
+        if not target.is_dir():
+            raise ToolError(
+                f"unsupported path type: {raw_path}", code="invalid_arguments"
+            )
         try:
             has_children = next(target.iterdir(), None) is not None
         except OSError as exc:
             raise ToolError(
-                f"cannot inspect directory {raw_path}: {exc}", code="delete_error"
+                f"cannot inspect directory {raw_path}: {exc}",
+                code="delete_error",
             ) from exc
         if has_children and not recursive:
             raise ToolError(
                 "directory is not empty; pass recursive=true to delete it",
                 code="directory_not_empty",
             )
-        _guard_write_node(target, guard=guard, protected=protected)
-        directories.append(target)
-        for current, dirs, names in os.walk(target, topdown=True, followlinks=False):
+        if collect_protected:
+            _guard_write_node(target, guard=guard, protected=local_protected)
+        local_dirs.append((target, target_id))
+        for current, dirs, names in os.walk(
+            target, topdown=True, followlinks=False
+        ):
             current_path = Path(current)
-            for name in list(dirs):
+            kept_dirs: list[str] = []
+            for name in sorted(dirs):
                 child = current_path / name
-                if name.lower() == ".git":
+                if normalize_for_guard(name).lower() == ".git":
                     raise ToolDenied(
                         "refusing to delete a directory tree containing .git: "
                         f"{_relative_display(child, base_root)}",
                         code="path_denied",
                     )
                 if _is_link_like(child):
-                    raise ToolDenied(
-                        "refusing to delete directory tree containing a "
-                        f"symlink or junction: {_relative_display(child, base_root)}",
-                        code="path_denied",
+                    local_links.append(child)
+                    continue
+                if collect_protected:
+                    _guard_write_node(
+                        child, guard=guard, protected=local_protected
                     )
-                _guard_write_node(child, guard=guard, protected=protected)
-                directories.append(child)
-            for name in names:
+                local_dirs.append((child, _stat_identity(child)))
+                kept_dirs.append(name)
+            dirs[:] = kept_dirs
+            for name in sorted(names):
                 child = current_path / name
-                if name.lower() == ".git":
+                if normalize_for_guard(name).lower() == ".git":
                     raise ToolDenied(
                         "refusing to delete a directory tree containing .git: "
                         f"{_relative_display(child, base_root)}",
                         code="path_denied",
                     )
                 if _is_link_like(child):
-                    raise ToolDenied(
-                        "refusing to delete directory tree containing a "
-                        f"symlink or junction: {_relative_display(child, base_root)}",
-                        code="path_denied",
+                    local_links.append(child)
+                    continue
+                if not child.is_file():
+                    raise ToolError(
+                        f"unsupported path type: {raw_path}",
+                        code="invalid_arguments",
                     )
-                _guard_write_node(child, guard=guard, protected=protected)
-                files.append(child)
-    else:
-        raise ToolError(
-            f"unsupported path type: {raw_path}", code="invalid_arguments"
+                _reject_hardlink(child)
+                if collect_protected:
+                    _guard_write_node(
+                        child, guard=guard, protected=local_protected
+                    )
+                local_files.append((child, _stat_identity(child)))
+        return (
+            "directory",
+            target_id,
+            local_files,
+            local_dirs,
+            local_links,
+            local_protected,
         )
+
+    target_canonical = canonicalize(target)
+    (
+        kind,
+        target_identity,
+        files,
+        directories,
+        links,
+        protected,
+    ) = _scan_tree(collect_protected=True)
 
     display = _relative_display(target, base_root)
     scrubbed_display = vault.scrub(display).text
+    file_count = len(files) + len(links)
     if kind == "directory":
         prompt = (
             "Delete directory requires manual confirmation (no OS sandbox):\n"
             f"  path: {scrubbed_display}\n"
             f"  recursive: {str(recursive).lower()}\n"
-            f"  files: {len(files)}, directories: {len(directories)}\n"
+            f"  files: {file_count}, directories: {len(directories)}\n"
             f"  protected entries: {len(protected)}"
         )
         if protected:
@@ -489,8 +596,50 @@ def delete_path(
         )
         require_confirmation(prompt, confirm_fn)
 
+    # Re-scan and compare identities right after confirmation. Any swap,
+    # added/removed entry, hardlink, or link component aborts before deleting.
+    (
+        _kind_after,
+        target_identity_after,
+        files_after,
+        directories_after,
+        links_after,
+        _protected_after,
+    ) = _scan_tree(collect_protected=False)
+    changed = (
+        canonicalize(target) != target_canonical
+        or target_identity_after != target_identity
+        or file_count != len(files_after) + len(links_after)
+        or files_after != files
+        or directories_after != directories
+        or links_after != links
+        or _has_link_component(target.parent, base_root)
+    )
+    if changed:
+        raise ToolDenied(
+            f"delete target changed during confirmation: {display}",
+            code="path_denied",
+        )
+
     try:
-        for file_path in files:
+        for file_path, identity in files:
+            _require_parent_chain(file_path)
+            if _is_link_like(file_path):
+                raise ToolDenied(
+                    f"refusing to delete changed link: {file_path.name}",
+                    code="path_denied",
+                )
+            current_stat = os.lstat(file_path)
+            if _stat_identity(file_path) != identity:
+                raise ToolDenied(
+                    f"delete target changed before unlink: {file_path.name}",
+                    code="path_denied",
+                )
+            if int(getattr(current_stat, "st_nlink", 1) or 1) > 1:
+                raise ToolDenied(
+                    f"refusing to delete hardlinked file: {file_path.name}",
+                    code="path_denied",
+                )
             os.unlink(file_path)
             if conn is not None:
                 file_ledger.forget_path(
@@ -500,10 +649,45 @@ def delete_path(
                     vault=vault,
                     commit=False,
                 )
-        for directory in reversed(directories):
+        for link_path in links:
+            _require_parent_chain(link_path)
+            if not _is_link_like(link_path):
+                raise ToolDenied(
+                    f"delete link changed before unlink: {link_path.name}",
+                    code="path_denied",
+                )
+            if link_path.is_symlink():
+                os.unlink(link_path)
+            else:
+                try:
+                    os.rmdir(link_path)
+                except OSError:
+                    os.unlink(link_path)
+            if conn is not None:
+                file_ledger.forget_path(
+                    conn,
+                    session_id,
+                    link_path,
+                    vault=vault,
+                    commit=False,
+                )
+        for directory, identity in reversed(directories):
+            _require_parent_chain(directory)
+            if _is_link_like(directory) or _stat_identity(directory) != identity:
+                raise ToolDenied(
+                    f"delete directory changed before rmdir: {directory.name}",
+                    code="path_denied",
+                )
             os.rmdir(directory)
         if conn is not None:
             conn.commit()
+    except ToolError:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
     except OSError as exc:
         if conn is not None:
             try:
@@ -517,7 +701,7 @@ def delete_path(
     if kind == "directory":
         message = (
             f"deleted directory {scrubbed_display} "
-            f"({len(files)} files, {len(directories)} directories)"
+            f"({file_count} files, {len(directories)} directories)"
         )
     else:
         message = f"deleted file {scrubbed_display}"

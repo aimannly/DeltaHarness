@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from collections.abc import Mapping
 from urllib.parse import urlparse
 
 from delta_harness.config import ConfigError, auth_store_path, harness_home
+from delta_harness.procenv import is_sensitive_env_name
 
 __all__ = [
     "AuthStoreError",
@@ -224,32 +226,102 @@ def register_config_secrets(
         return []
     from delta_harness.providers import resolve_provider
 
-    providers = config.get("providers")
+    environ = env if env is not None else os.environ
     registered: list[str] = []
+    seen_names: set[str] = set()
+
+    def _register(value: Any) -> bool:
+        text = str(value or "").strip()
+        if not text:
+            return False
+        try:
+            vault.register_secret(text)
+            return True
+        except Exception:
+            return False
+
+    providers = config.get("providers")
     if isinstance(providers, Mapping) and providers:
-        for name in providers:
+        for name, entry in providers.items():
+            value: str | None = None
             try:
                 spec = resolve_provider(config, str(name))
                 value = resolve_api_key_ref(
-                    spec.api_key_ref, base_url=spec.base_url, env=env
+                    spec.api_key_ref, base_url=spec.base_url, env=environ
                 )
             except Exception:
-                continue
-            if value:
+                entry_mapping = entry if isinstance(entry, Mapping) else {}
+                ref = entry_mapping.get("api_key")
+                base_url = str(entry_mapping.get("base_url") or "")
                 try:
-                    vault.register_secret(value)
-                    registered.append(str(name))
+                    value = resolve_api_key_ref(
+                        ref, base_url=base_url, env=environ
+                    )
                 except Exception:
-                    pass
+                    value = None
+            if value and _register(value):
+                label = str(name)
+                if label not in seen_names:
+                    registered.append(label)
+                    seen_names.add(label)
     else:
-        environ = env if env is not None else os.environ
         legacy = environ.get("NINE_ROUTER_API_KEY")
-        if legacy and legacy.strip():
-            try:
-                vault.register_secret(legacy.strip())
-                registered.append("9router")
-            except Exception:
-                pass
+        if legacy and legacy.strip() and _register(legacy.strip()):
+            registered.append("9router")
+            seen_names.add("9router")
+        gateway = config.get("gateway")
+        if isinstance(gateway, Mapping):
+            ref = gateway.get("api_key")
+            if ref is not None:
+                try:
+                    value = resolve_api_key_ref(
+                        ref,
+                        base_url=str(gateway.get("base_url") or ""),
+                        env=environ,
+                    )
+                except Exception:
+                    value = None
+                if value and _register(value):
+                    registered.append("gateway")
+                    seen_names.add("gateway")
+
+    # Always register the legacy gateway key when present, even alongside
+    # providers, so it cannot leak through logs/receipts/telemetry.
+    legacy_env = environ.get("NINE_ROUTER_API_KEY")
+    if legacy_env and legacy_env.strip():
+        _register(legacy_env.strip())
+
+    # Register every credential in the user auth store, including entries for
+    # providers not referenced by the active config.
+    try:
+        store = load_auth_store()
+    except Exception:
+        store = {}
+    auth_entries = store.get("auth") if isinstance(store, Mapping) else None
+    if isinstance(auth_entries, Mapping):
+        for auth_name, auth_entry in auth_entries.items():
+            if not isinstance(auth_entry, Mapping):
+                continue
+            value = str(auth_entry.get("key") or "").strip()
+            if len(value) >= 4 and _register(value):
+                label = str(auth_name)
+                if label not in seen_names:
+                    registered.append(label)
+                    seen_names.add(label)
+
+    # Register values of credential-like environment variables (arbitrary
+    # names are also removed from subprocess envs via allowlisting).
+    for env_name, env_value in environ.items():
+        if not is_sensitive_env_name(str(env_name)):
+            continue
+        value = str(env_value or "").strip()
+        if len(value) >= 4 and value.lower() not in {
+            "true",
+            "false",
+            "null",
+            "none",
+        }:
+            _register(value)
     return registered
 
 
@@ -497,6 +569,133 @@ def ensure_host_approval(
     )
 
 
+_MAX_GIT_INDEX_BYTES = 64 * 1024 * 1024
+
+
+def _find_git_dir(root: Path) -> tuple[Path, Path] | None:
+    """Locate (git_dir, worktree_root) without invoking git config/hooks."""
+    try:
+        current = root.resolve()
+    except OSError:
+        return None
+    for candidate in (current, *current.parents):
+        dotgit = candidate / ".git"
+        try:
+            if dotgit.is_dir():
+                return dotgit, candidate
+            if dotgit.is_file():
+                text = dotgit.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip()
+                if text.lower().startswith("gitdir:"):
+                    target = text.split(":", 1)[1].strip()
+                    resolved = Path(target)
+                    if not resolved.is_absolute():
+                        resolved = candidate / resolved
+                    return resolved.resolve(), candidate
+        except OSError:
+            return None
+    return None
+
+
+def _read_git_index_varint(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while True:
+        if offset >= len(data) or shift > 35:
+            raise ValueError("invalid index varint")
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, offset
+        shift += 7
+
+
+def _read_git_index_paths(git_dir: Path) -> tuple[str, ...] | None:
+    """Parse .git/index paths directly (v2/v3/v4), never spawning git."""
+    index_path = git_dir / "index"
+    try:
+        if index_path.stat().st_size > _MAX_GIT_INDEX_BYTES:
+            return None
+        data = index_path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 12 or data[:4] != b"DIRC":
+        return None
+    version, count = struct.unpack(">II", data[4:12])
+    if version not in (2, 3, 4):
+        return None
+    offset = 12
+    previous_name = b""
+    names: list[str] = []
+    try:
+        for _ in range(count):
+            entry_start = offset
+            if offset + 62 > len(data):
+                return None
+            flags = struct.unpack(">H", data[offset + 60 : offset + 62])[0]
+            offset += 62
+            if version >= 3 and flags & 0x4000:
+                if offset + 2 > len(data):
+                    return None
+                offset += 2
+            if version == 4:
+                strip_len, offset = _read_git_index_varint(data, offset)
+                if strip_len > len(previous_name):
+                    return None
+                nul = data.find(b"\x00", offset)
+                if nul < 0:
+                    return None
+                suffix = data[offset:nul]
+                offset = nul + 1
+                raw_name = previous_name[: len(previous_name) - strip_len] + suffix
+                previous_name = raw_name
+            else:
+                name_len = flags & 0x0FFF
+                if name_len < 0x0FFF:
+                    if offset + name_len > len(data):
+                        return None
+                    raw_name = data[offset : offset + name_len]
+                    offset += name_len
+                else:
+                    nul = data.find(b"\x00", offset)
+                    if nul < 0:
+                        return None
+                    raw_name = data[offset:nul]
+                    offset = nul
+                if offset >= len(data) or data[offset] != 0:
+                    return None
+                offset += 1
+                entry_len = offset - entry_start
+                offset += (8 - (entry_len % 8)) % 8
+                if offset > len(data):
+                    return None
+            names.append(raw_name.decode("utf-8", errors="surrogateescape"))
+    except ValueError:
+        return None
+    return tuple(names)
+
+
+def _path_is_git_tracked(path: Path, root: Path) -> bool:
+    """Check tracked status by reading the index; never execute git/hooks."""
+    found = _find_git_dir(root)
+    if found is None:
+        return False
+    git_dir, worktree_root = found
+    try:
+        relative = path.resolve().relative_to(worktree_root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return False
+    tracked = _read_git_index_paths(git_dir)
+    if tracked is None:
+        return False
+    if os.name == "nt":
+        wanted = relative.casefold()
+        return any(entry.casefold() == wanted for entry in tracked)
+    return relative in tracked
+
+
 def literal_key_warnings(
     config: Mapping[str, Any] | None,
     *,
@@ -527,24 +726,7 @@ def literal_key_warnings(
         return []
     if not (root / ".git").exists() and not (root.parent / ".git").exists():
         return []
-    tracked = False
-    try:
-        import subprocess
-
-        try:
-            relative = str(path.resolve().relative_to(root.resolve()))
-        except ValueError:
-            relative = str(path.resolve())
-        completed = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--error-unmatch", "--", relative],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        tracked = completed.returncode == 0
-    except Exception:
-        tracked = False
+    tracked = _path_is_git_tracked(path, root)
     if not tracked:
         return []
     return [

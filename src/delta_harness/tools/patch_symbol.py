@@ -127,22 +127,47 @@ def _check_body_only_flow_drop(
 def _diff_summary(before: str, after: str) -> list[str]:
     old_lines = before.splitlines()
     new_lines = after.splitlines()
+    # Trim the unchanged prefix/suffix first: patch_symbol often runs on very
+    # large files where only a small symbol region changed, and diffing the
+    # whole file with difflib is unnecessarily expensive.
+    prefix = 0
+    limit = min(len(old_lines), len(new_lines))
+    while prefix < limit and old_lines[prefix] == new_lines[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < limit - prefix
+        and old_lines[len(old_lines) - 1 - suffix]
+        == new_lines[len(new_lines) - 1 - suffix]
+    ):
+        suffix += 1
+    old_mid = old_lines[prefix : len(old_lines) - suffix if suffix else None]
+    new_mid = new_lines[prefix : len(new_lines) - suffix if suffix else None]
+    if not old_mid and not new_mid:
+        return []
+    # Keep diff work bounded even if the symbol replacement is enormous.
+    if len(old_mid) + len(new_mid) > 2000:
+        removed = [f"-{line}" for line in old_mid[:12]]
+        added = [f"+{line}" for line in new_mid[:12]]
+        return (removed + added + ["... diff truncated (large change)"])[
+            :_DIFF_SUMMARY_MAX_LINES
+        ]
     matcher = difflib.SequenceMatcher(
-        None, old_lines, new_lines, autojunk=False
+        None, old_mid, new_mid, autojunk=True
     )
     lines: list[str] = []
     truncated = False
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
             continue
-        for line in old_lines[i1:i2]:
+        for line in old_mid[i1:i2]:
             if len(lines) >= _DIFF_SUMMARY_MAX_LINES:
                 truncated = True
                 break
             lines.append(f"-{line}")
         if truncated:
             break
-        for line in new_lines[j1:j2]:
+        for line in new_mid[j1:j2]:
             if len(lines) >= _DIFF_SUMMARY_MAX_LINES:
                 truncated = True
                 break
@@ -515,12 +540,17 @@ def patch_symbol(
             raw_original = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
+    except UnicodeDecodeError as exc:
+        raise ToolError(
+            f"cannot decode {target} as UTF-8: {exc}", code="read_error"
+        ) from exc
     except OSError as exc:
         raise ToolError(f"cannot read {target}: {exc}", code="read_error") from exc
 
     has_bom = raw_original.startswith("\ufeff")
     original = _strip_bom(raw_original)
-    restored_input = _restore_or_error(vault, new_code_or_diff, target)
+    scrubbed_input_text = vault.scrub(new_code_or_diff).text
+    restored_input = _restore_or_error(vault, scrubbed_input_text, target)
     language = detect_language(target)
     if language in {"javascript", "typescript"}:
         original_error = validate_syntax(original, target)

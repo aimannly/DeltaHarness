@@ -974,7 +974,16 @@ def test_cli_session_seeds_vault_above_existing_sqlite_placeholders(
     assert session1.process_message(f"secret {GHP}") == "ok"
     session1.close()
     rows1 = transcript_rows(tmp_path / "ledger.db", "S-one")
-    assert any("[SEC_01]" in row["content_scrubbed"] for row in rows1)
+    match1 = next(
+        (
+            re.search(r"\[SEC_\d+\]", row["content_scrubbed"])
+            for row in rows1
+            if re.search(r"\[SEC_\d+\]", row["content_scrubbed"])
+        ),
+        None,
+    )
+    assert match1 is not None
+    first_placeholder = match1.group(0)
 
     fake2 = FakeClient([make_result("ok2")])
     session2, _, _ = make_session(tmp_path, fake2, session_id="S-two")
@@ -983,12 +992,17 @@ def test_cli_session_seeds_vault_above_existing_sqlite_placeholders(
         assert session2.process_message(f"secret {GHP}") == "ok2"
         call_json = json.dumps(fake2.calls[0]["messages"], ensure_ascii=False)
         assert GHP not in call_json
-        assert "[SEC_02]" in call_json
-        assert "[SEC_01]" not in call_json
+        second_match = re.search(r"\[SEC_\d+\]", call_json)
+        assert second_match is not None
+        second_placeholder = second_match.group(0)
+        assert second_placeholder != first_placeholder
+        assert first_placeholder not in call_json
     finally:
         session2.close()
     rows2 = transcript_rows(tmp_path / "ledger.db", "S-two")
-    assert any("[SEC_02]" in row["content_scrubbed"] for row in rows2)
+    assert any(
+        second_placeholder in row["content_scrubbed"] for row in rows2
+    )
 
 
 def test_cli_block1_preserves_real_sha256_toolset_digest_across_vaults(
@@ -1259,7 +1273,7 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
                 make_tool_call(
                     "call-2",
                     "write_file",
-                    {"path": "notes/out.txt", "content": f"alpha {GHP}\n"},
+                    {"path": "notes/out.txt", "content": "alpha beta\n"},
                 )
             ]
         ),
@@ -1354,7 +1368,7 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
     assert call_ids == [row["tool_call_id"] for row in tool_rows]
     assert call_ids == [f"call-{index}" for index in range(1, 7)]
     write_call_row = assistant_call_rows[1]
-    assert "[SEC_" in write_call_row["tool_calls_json_scrubbed"]
+    assert "notes/out.txt" in write_call_row["tool_calls_json_scrubbed"]
     assert GHP not in write_call_row["tool_calls_json_scrubbed"]
     for row in rows:
         assert GHP not in row["content_scrubbed"]

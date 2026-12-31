@@ -25,6 +25,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import uuid
@@ -41,6 +42,7 @@ for _path in (str(SRC), str(BENCH_DIR)):
         sys.path.insert(0, _path)
 
 from delta_harness import __version__ as HARNESS_VERSION  # noqa: E402
+from delta_harness.auth import register_config_secrets  # noqa: E402
 from delta_harness.compiler.vault import LocalTokenVault  # noqa: E402
 from delta_harness.config import load_config  # noqa: E402
 from delta_harness.ledger import db as ledger_db  # noqa: E402
@@ -158,14 +160,16 @@ def _empty_ledger_export(reason: str) -> dict[str, Any]:
     }
 
 
-def _export_delta_ledger(workspace: Path) -> dict[str, Any]:
+def _export_delta_ledger(
+    workspace: Path, *, vault: LocalTokenVault | None = None
+) -> dict[str, Any]:
     ledger_path = workspace / ".delta_harness" / "ledger.db"
     if not ledger_path.is_file():
         return _empty_ledger_export("ledger database not found")
     conn: sqlite3.Connection | None = None
     try:
         conn = ledger_db.connect(ledger_path)
-        export = ledger_db.export_audit(conn)
+        export = ledger_db.export_audit(conn, vault=vault)
         export["available"] = True
         return export
     except (OSError, sqlite3.Error) as exc:
@@ -175,19 +179,176 @@ def _export_delta_ledger(workspace: Path) -> dict[str, Any]:
             conn.close()
 
 
+def _is_link_like(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except OSError:
+        return True
+
+
+def _is_hardlinked(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and int(
+        getattr(info, "st_nlink", 1) or 1
+    ) > 1
+
+
+def _remove_path_safe(path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    if _is_link_like(path):
+        try:
+            if path.is_symlink():
+                path.unlink()
+            else:
+                os.rmdir(path)
+        except OSError:
+            pass
+        return
+    if path.is_dir():
+        try:
+            with os.scandir(path) as entries:
+                for entry in list(entries):
+                    _remove_path_safe(Path(entry.path))
+            os.rmdir(path)
+        except OSError:
+            pass
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _scrub_artifact_tree(root: Path, vault: LocalTokenVault) -> None:
+    """Scrub text files under an artifact directory in place, skipping links."""
+    if not root.is_dir() or _is_link_like(root):
+        return
+    for current, dirs, names in os.walk(root, topdown=True, followlinks=False):
+        base = Path(current)
+        dirs[:] = [name for name in dirs if not _is_link_like(base / name)]
+        for name in names:
+            path = base / name
+            if (
+                _is_link_like(path)
+                or _is_hardlinked(path)
+                or not path.is_file()
+            ):
+                continue
+            try:
+                data = path.read_bytes()
+                if b"\x00" in data[:4096]:
+                    continue
+                text = data.decode("utf-8", errors="replace")
+                scrubbed = vault.scrub(text).text
+                if scrubbed != text:
+                    path.write_text(scrubbed, encoding="utf-8", newline="")
+            except OSError:
+                continue
+
+
 def _persist_workspace(
-    workspace: Path, destination: Path, *, move: bool
+    workspace: Path,
+    destination: Path,
+    *,
+    move: bool,
+    vault: LocalTokenVault | None = None,
 ) -> None:
+    """Copy only scrubbed, non-secret workspace contents to artifacts."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() or destination.is_symlink():
-        if destination.is_symlink() or destination.is_file():
-            destination.unlink()
-        else:
-            shutil.rmtree(destination)
+    if os.path.lexists(destination):
+        _remove_path_safe(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    skip_names = {
+        ".env",
+        "auth.json",
+        "credentials.json",
+        "secrets.json",
+        "harness.config.json",
+        "harness.config.jsonc",
+        "opencode.json",
+        "opencode.jsonc",
+        ".npmrc",
+        ".netrc",
+        ".git-credentials",
+        ".pypirc",
+    }
+    skip_dirs = {".delta_harness", ".git"}
+    for current, dirs, names in os.walk(workspace, topdown=True, followlinks=False):
+        base = Path(current)
+        try:
+            rel_base = base.relative_to(workspace)
+        except ValueError:
+            continue
+        kept_dirs: list[str] = []
+        for name in dirs:
+            child = base / name
+            if _is_link_like(child):
+                continue
+            if name in skip_dirs:
+                continue
+            kept_dirs.append(name)
+        dirs[:] = kept_dirs
+        for name in names:
+            source = base / name
+            rel = rel_base / name
+            if rel.parts and rel.parts[0] == ".delta_harness":
+                continue
+            if name.lower() in skip_names or name.lower().startswith(".env."):
+                continue
+            if (
+                _is_link_like(source)
+                or _is_hardlinked(source)
+                or not source.is_file()
+            ):
+                continue
+            try:
+                data = source.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in data[:4096]:
+                continue
+            text = data.decode("utf-8", errors="replace")
+            if vault is not None:
+                text = vault.scrub(text).text
+            target = destination / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8", newline="")
+    ledger_source = workspace / ".delta_harness" / "ledger.db"
+    if (
+        ledger_source.is_file()
+        and not _is_link_like(ledger_source)
+        and not _is_hardlinked(ledger_source)
+    ):
+        export = _export_delta_ledger(workspace, vault=vault)
+        payload = json.dumps(export, ensure_ascii=False, sort_keys=True)
+        if vault is not None:
+            payload = vault.scrub(payload).text
+        db_dir = destination / ".delta_harness"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_dir / "ledger.db")
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS audit_export (payload TEXT NOT NULL)"
+            )
+            conn.execute("DELETE FROM audit_export")
+            conn.execute("INSERT INTO audit_export (payload) VALUES (?)", (payload,))
+            conn.commit()
+        finally:
+            conn.close()
     if move:
-        shutil.move(str(workspace), str(destination))
-    else:
-        shutil.copytree(workspace, destination, symlinks=True)
+        _remove_path_safe(workspace)
 
 
 def _run_artifact_dir(
@@ -221,10 +382,15 @@ def _save_run_artifacts(
     # Read the ledger from the original workspace before copying it so any
     # SQLite journal state is handled by the live connection.
     ledger_export = (
-        _export_delta_ledger(workspace) if harness == HARNESS_DELTA else None
+        _export_delta_ledger(workspace, vault=vault)
+        if harness == HARNESS_DELTA
+        else None
     )
     workspace_path = run_dir / "workspace"
-    _persist_workspace(workspace, workspace_path, move=move_workspace)
+    _persist_workspace(
+        workspace, workspace_path, move=move_workspace, vault=vault
+    )
+    _scrub_artifact_tree(tampered_dir, vault)
 
     stdout_text = _redact_secret_text(
         outcome.stdout if outcome is not None else "", vault
@@ -241,9 +407,7 @@ def _save_run_artifacts(
     if ledger_export is not None:
         ledger_export_path = run_dir / "ledger_export.json"
         payload = json.dumps(ledger_export, indent=2, ensure_ascii=False) + "\n"
-        # Ledger columns are scrubbed at write time; only redact an accidental
-        # raw API key here so content hashes in the audit export stay intact.
-        _write_artifact_text(ledger_export_path, _replace_env_secret(payload))
+        _write_artifact_text(ledger_export_path, _redact_secret_text(payload, vault))
 
     return {
         "run_id": run_id,
@@ -507,7 +671,9 @@ def _run_mock_fixtures(
             outcomes[scenario] = outcome
             if seed_root is not None:
                 destination = seed_root / scenario
-                _persist_workspace(workspace, destination, move=False)
+                _persist_workspace(
+                    workspace, destination, move=False, vault=vault
+                )
                 seeds[scenario] = destination
             # Keep going on failed fixtures so the report records the honest
             # test result instead of aborting the whole smoke matrix.
@@ -771,6 +937,7 @@ def _run_live_rows(
                             if run_dir is not None
                             else None
                         ),
+                        vault=vault,
                     )
                     test_outcome = test_runner(workspace, scenario=scenario)
                     test_outcome = attach_fixture_tamper(
@@ -943,9 +1110,25 @@ def run_benchmark(
         f"compare-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-"
         f"{uuid.uuid4().hex[:6]}"
     )
-    vault = LocalTokenVault(
-        include_repo_git_shas=False, include_lockfile_hashes=False
+    vault_cfg = config.get("vault", {}) if isinstance(config, Mapping) else {}
+    raw_patterns = (
+        vault_cfg.get("custom_patterns_file")
+        if isinstance(vault_cfg, Mapping)
+        else None
     )
+    patterns_file: str | None = None
+    if raw_patterns:
+        pattern_path = Path(str(raw_patterns))
+        if not pattern_path.is_absolute():
+            pattern_path = path.parent / pattern_path
+        patterns_file = str(pattern_path)
+    vault = LocalTokenVault(
+        repo_root=path.parent,
+        include_repo_git_shas=False,
+        include_lockfile_hashes=False,
+        custom_patterns_file=patterns_file,
+    )
+    register_config_secrets(config, vault)
     runner = harness_runner or run_harness
     resolved_test_runner = test_runner or run_fixture_tests
     mode = "mock" if mock else "live"

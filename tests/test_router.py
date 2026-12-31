@@ -1224,7 +1224,7 @@ def test_prompt_secret_scrubbed_before_http_and_not_in_usage_db(tmp_path: Path) 
         )
     )
     assert GHP not in sent_bodies[0]
-    assert "[SEC_01]" in sent_bodies[0]
+    assert "[SEC_" in sent_bodies[0]
 
     conn = db.connect(db_path)
     try:
@@ -1891,6 +1891,113 @@ def test_sse_error_payload_raises_scrubbed_router_error(
     message = str(excinfo.value)
     assert "9Router" in message
     assert api_key not in message
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["usage_status"] == "failed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "error_value",
+    [
+        {"message": "upstream boom Bearer {api_key}"},
+        "upstream boom Bearer {api_key}",
+    ],
+)
+def test_http_200_error_payload_rejected_before_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    error_value: Any,
+) -> None:
+    api_key = "router-dummy-key-" + "1234567890abcdef"
+    monkeypatch.setenv(API_KEY_ENV, api_key)
+    if isinstance(error_value, dict):
+        rendered_error: Any = {
+            "message": error_value["message"].format(api_key=api_key)
+        }
+    else:
+        rendered_error = error_value.format(api_key=api_key)
+    payload = {
+        "error": rendered_error,
+        "id": "chatcmpl-error-200",
+        "model": "kenari/test-executor",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "must not be returned",
+                    "tool_calls": [
+                        {
+                            "id": "call_bad",
+                            "type": "function",
+                            "function": {
+                                "name": "shell",
+                                "arguments": '{"command": "echo pwn"}',
+                            },
+                        }
+                    ],
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 123456, "completion_tokens": 789},
+    }
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=payload)
+
+    deltas: list[str] = []
+    client, db_path = make_client(tmp_path, handler, max_retries=2)
+    with pytest.raises(RouterError) as excinfo:
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "error payload"}],
+                stream=stream,
+                on_delta=deltas.append if stream else None,
+                request_id=f"req-200-error-{stream}",
+            )
+        )
+    error = excinfo.value
+    assert error.terminal is True
+    assert "9Router" in str(error)
+    assert api_key not in str(error)
+    assert deltas == []
+    assert len(calls) == 1
+    rows = usage_rows(db_path)
+    assert len(rows) == 1
+    assert rows[0]["usage_status"] == "failed"
+    assert rows[0]["input_tokens"] is None
+    assert rows[0]["output_tokens"] is None
+
+
+def test_sse_error_payload_is_terminal_without_fallback(
+    tmp_path: Path,
+) -> None:
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            content=_sse_body([{"error": {"message": "upstream quota error"}}]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client, db_path = make_client(tmp_path, handler, max_retries=2)
+    with pytest.raises(RouterError) as excinfo:
+        asyncio.run(
+            client.chat(
+                [{"role": "user", "content": "error event"}],
+                stream=True,
+                request_id="req-sse-error-terminal",
+            )
+        )
+    assert excinfo.value.terminal is True
+    assert len(calls) == 1
     rows = usage_rows(db_path)
     assert len(rows) == 1
     assert rows[0]["usage_status"] == "failed"

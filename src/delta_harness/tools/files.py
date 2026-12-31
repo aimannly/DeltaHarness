@@ -22,9 +22,11 @@ from delta_harness.tools.base import (
     tool_limits,
 )
 from delta_harness.tools.path_guard import (
+    PathCheckResult,
     PathConfirmationRequired,
     PathDenied,
     PathGuard,
+    canonicalize,
     open_verified,
 )
 
@@ -116,6 +118,10 @@ def read_file(
             content = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
+    except UnicodeDecodeError as exc:
+        raise ToolError(
+            f"cannot decode {target} as UTF-8: {exc}", code="read_error"
+        ) from exc
     except OSError as exc:
         raise ToolError(f"cannot read {target}: {exc}", code="read_error") from exc
 
@@ -193,11 +199,66 @@ def read_file(
     return vault.scrub(selected, origin_path=origin).text
 
 
+def _ensure_parent_dirs(target: Path, guard: PathGuard) -> None:
+    """Create missing parents with re-validation (no mkdir through swapped links)."""
+    parent = target.parent
+    missing: list[Path] = []
+    current = parent
+    while current != current.parent and not os.path.lexists(current):
+        missing.append(current)
+        current = current.parent
+    if os.path.lexists(current) and (
+        os.path.islink(current) or getattr(os.path, "isjunction", lambda _p: False)(current)
+    ):
+        raise PathDenied(
+            f"refusing to create parent through link: {target}",
+            PathCheckResult(
+                canonical_path="",
+                operation="write",
+                decision="deny",
+                reason="link_not_allowed",
+            ),
+        )
+    for directory in reversed(missing):
+        expected = canonicalize(directory)
+        try:
+            guard.require(directory, operation="write", confirmed=True)
+        except PathDenied:
+            raise
+        created = False
+        try:
+            directory.mkdir()
+            created = True
+        except FileExistsError:
+            pass
+        is_link = os.path.islink(directory) or bool(
+            getattr(os.path, "isjunction", lambda _p: False)(directory)
+        )
+        if is_link or canonicalize(directory) != expected:
+            if created:
+                try:
+                    os.rmdir(directory)
+                except OSError:
+                    pass
+            raise PathDenied(
+                f"parent directory changed during creation: {directory}",
+                PathCheckResult(
+                    canonical_path="",
+                    operation="write",
+                    decision="deny",
+                    reason="mkdir_race",
+                ),
+            )
+
+
 def _restore_or_error(
     vault: LocalTokenVault, text: str, target: Path
 ) -> str:
+    # Re-scrub incoming text first so a raw registered secret becomes a
+    # placeholder and must satisfy origin-bound write-back rules.
+    scrubbed_text = vault.scrub(text).text
     try:
-        return vault.restore_for_write(text, target)
+        return vault.restore_for_write(scrubbed_text, target)
     except WriteBackViolation as exc:
         raise ToolError(str(exc), code="write_back_violation") from exc
 
@@ -227,7 +288,7 @@ def write_file(
     )
     restored = _restore_or_error(vault, content, target)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_parent_dirs(target, guard)
         with open_verified(
             target, "w", guard=guard, operation="write", confirmed=confirmed
         ) as handle:
@@ -236,7 +297,7 @@ def write_file(
         raise ToolDenied(str(exc), code="path_denied") from exc
     except PathConfirmationRequired as exc:
         raise ToolConfirmationDenied(str(exc)) from exc
-    except OSError as exc:
+    except (OSError, UnicodeEncodeError) as exc:
         raise ToolError(f"cannot write {target}: {exc}", code="write_error") from exc
     if conn is not None:
         file_ledger.sync_after_write(
@@ -286,6 +347,10 @@ def replace_text(
             original = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
+    except UnicodeDecodeError as exc:
+        raise ToolError(
+            f"cannot decode {target} as UTF-8: {exc}", code="read_error"
+        ) from exc
     except OSError as exc:
         raise ToolError(f"cannot read {target}: {exc}", code="read_error") from exc
 
@@ -309,7 +374,7 @@ def replace_text(
             handle.write(updated)
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
-    except OSError as exc:
+    except (OSError, UnicodeEncodeError) as exc:
         raise ToolError(f"cannot write {target}: {exc}", code="write_error") from exc
     if conn is not None:
         # A localized replace does not expose the whole file to the model:

@@ -53,17 +53,60 @@ def is_sensitive_env_name(name: str) -> bool:
     return bool(_SENSITIVE_NAME_RE.search(upper))
 
 
-def clean_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return a copy of ``os.environ`` without credentials.
+# Environment variables allowed to pass to subprocesses (strict allowlist).
+_ALLOWED_ENV_NAMES = frozenset(
+    {
+        # Windows / PowerShell essentials
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "USERNAME",
+        "USERDOMAIN",
+        "PSMODULEPATH",
+        # POSIX essentials
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+    }
+)
 
-    Names ending in ``_KEY`` / ``_TOKEN`` / ``_SECRET`` (and password/credential
-    variants) as well as ``AWS_*`` and ``OPENAI_*`` are removed.  Required
-    system variables are carried over and ``PYTHONUTF8=1`` is always set.
+
+def clean_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a minimal allowlisted environment without credentials.
+
+    Only OS/shell-essential variables are carried over (no ``PYTHONPATH``,
+    ``PYTHONHOME``, ``PYTHONSTARTUP``, ``PYTEST_*`` or arbitrary application
+    secrets); ``PYTHONUTF8=1`` is always set.
     """
     env = {
         key: value
         for key, value in os.environ.items()
-        if not is_sensitive_env_name(key)
+        if key.upper() in _ALLOWED_ENV_NAMES and not is_sensitive_env_name(key)
     }
 
     # Make sure the essential Windows variables survive even if a caller runs

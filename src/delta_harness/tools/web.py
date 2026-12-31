@@ -176,8 +176,15 @@ def validate_web_url(
     if literal_ip is not None:
         return raw
     if transport is not None and resolver is None:
-        # Dependency-injected transports are used by offline tests; literal
-        # IP/hostname checks above still apply, and live calls use real DNS.
+        # Only the offline test MockTransport may bypass DNS; any real custom
+        # transport must provide an explicit resolver so public-IP validation
+        # cannot be skipped by accident.
+        if not isinstance(transport, httpx.MockTransport):
+            raise ToolError(
+                "custom transport requires an explicit resolver for DNS/public "
+                "address validation",
+                code="network_error",
+            )
         return raw
     effective_resolver = resolver or _default_resolver
     effective_port = port or (443 if parsed.scheme.lower() == "https" else 80)
@@ -361,8 +368,14 @@ def _resolve_validated_addresses(
     if literal is not None:
         return validated, (str(literal),)
     if transport is not None and resolver is None:
-        # Offline tests inject a mock transport; no real DNS is consulted and
-        # there is no network socket to pin.
+        # Offline MockTransport tests do not open sockets; other custom
+        # transports fail closed without explicit DNS validation.
+        if not isinstance(transport, httpx.MockTransport):
+            raise ToolError(
+                "custom transport requires an explicit resolver for DNS/public "
+                "address validation",
+                code="network_error",
+            )
         return validated, ()
     effective_resolver = resolver or _default_resolver
     effective_port = port or (443 if parsed.scheme.lower() == "https" else 80)
@@ -632,23 +645,49 @@ def websearch(
             client=client,
             pinned=pinned,
         ) as http:
-            response = http.get(validated_url, params={"q": scrubbed_query})
+            (
+                response_status,
+                response_headers,
+                body,
+                _truncated,
+                response_encoding,
+            ) = _stream_get_bounded(
+                http,
+                validated_url,
+                max_bytes=DEFAULT_MAX_FETCH_BYTES,
+                params={"q": scrubbed_query},
+            )
     except httpx.HTTPError as exc:
         raise ToolError(
             f"web search failed: {vault.scrub(str(exc)).text}"[:500],
             code="web_error",
         ) from exc
-    if 300 <= response.status_code < 400:
+    if 300 <= response_status < 400:
         raise ToolError(
-            f"web search redirected unexpectedly (HTTP {response.status_code})",
+            f"web search redirected unexpectedly (HTTP {response_status})",
             code="http_error",
         )
-    if response.status_code >= 400:
+    if response_status >= 400:
         raise ToolError(
-            f"web search failed with HTTP {response.status_code}",
+            f"web search failed with HTTP {response_status}",
             code="http_error",
         )
-    results = _parse_search_html(response.text)[:max_results]
+    mime = response_headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if not _allowed_content_type(mime):
+        raise ToolError(
+            f"unsupported content-type: {mime or 'unknown'}",
+            code="unsupported_content_type",
+        )
+    if _looks_binary(body):
+        raise ToolError(
+            "binary content is not supported",
+            code="unsupported_content_type",
+        )
+    try:
+        html_text = body.decode(response_encoding or "utf-8", "replace")
+    except LookupError:
+        html_text = body.decode("utf-8", "replace")
+    results = _parse_search_html(html_text)[:max_results]
     if not results:
         return "No results found."
     lines: list[str] = []
@@ -684,7 +723,7 @@ def _validate_fetch_bytes(max_bytes: int) -> int:
 
 def _allowed_content_type(mime: str) -> bool:
     if not mime:
-        return True
+        return False
     allowed_exact = {
         "application/json",
         "application/ld+json",
@@ -701,6 +740,46 @@ def _allowed_content_type(mime: str) -> bool:
     if mime.endswith("+json") or mime.endswith("+xml"):
         return True
     return False
+
+
+def _looks_binary(data: bytes) -> bool:
+    return b"\x00" in data[:4096]
+
+
+def _stream_get_bounded(
+    http: httpx.Client,
+    url: str,
+    *,
+    max_bytes: int,
+    params: Mapping[str, str] | None = None,
+) -> tuple[int, httpx.Headers, bytes, bool, str | None]:
+    """GET *url* while reading at most ``max_bytes`` of the response body."""
+    with http.stream("GET", url, params=params) as response:
+        status = int(response.status_code)
+        headers = httpx.Headers(response.headers)
+        encoding = response.encoding
+        if status in {301, 302, 303, 307, 308} or status >= 400:
+            return status, headers, b"", False, encoding
+        chunks: list[bytes] = []
+        total = 0
+        truncated = False
+        for chunk in response.iter_bytes():
+            if not chunk:
+                continue
+            remaining = max_bytes - total
+            if len(chunk) > remaining:
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                    total += remaining
+                truncated = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total >= max_bytes:
+                # We may have reached exactly max_bytes; check for more data
+                # on the next iteration to mark truncation accurately.
+                continue
+        return status, headers, b"".join(chunks), truncated, encoding
 
 
 def webfetch(
@@ -738,7 +817,11 @@ def webfetch(
     )
     current = scrubbed_url
     visited: set[str] = set()
-    response: httpx.Response | None = None
+    response_status: int | None = None
+    response_headers = httpx.Headers()
+    selected = b""
+    truncated = False
+    response_encoding: str | None = None
     try:
         for redirect_index in range(MAX_REDIRECTS + 1):
             validate_web_allowlist(current, config, tool="webfetch")
@@ -755,10 +838,20 @@ def webfetch(
                 client=client,
                 pinned=pinned,
             ) as http:
-                response = http.get(current)
-            if response.status_code not in {301, 302, 303, 307, 308}:
+                (
+                    response_status,
+                    response_headers,
+                    selected,
+                    truncated,
+                    response_encoding,
+                ) = _stream_get_bounded(
+                    http,
+                    current,
+                    max_bytes=max_bytes,
+                )
+            if response_status not in {301, 302, 303, 307, 308}:
                 break
-            location = response.headers.get("location")
+            location = response_headers.get("location")
             if not location:
                 raise ToolError(
                     "redirect response has no Location header",
@@ -777,26 +870,28 @@ def webfetch(
             f"web fetch failed: {vault.scrub(str(exc)).text}"[:500],
             code="web_error",
         ) from exc
-    if response is None:
+    if response_status is None:
         raise ToolError("web fetch failed without a response", code="web_error")
-    if response.status_code >= 400:
+    if response_status >= 400:
         raise ToolError(
-            f"web fetch failed with HTTP {response.status_code} for "
+            f"web fetch failed with HTTP {response_status} for "
             f"{vault.scrub(current).text}",
             code="http_error",
         )
-    content_type_header = response.headers.get("content-type", "")
+    content_type_header = response_headers.get("content-type", "")
     mime = content_type_header.split(";", 1)[0].strip().lower()
     if not _allowed_content_type(mime):
         raise ToolError(
             f"unsupported content-type: {mime or 'unknown'}",
             code="unsupported_content_type",
         )
-    content = response.content or b""
-    truncated = len(content) > max_bytes
-    selected = content[:max_bytes]
+    if _looks_binary(selected):
+        raise ToolError(
+            "binary content is not supported",
+            code="unsupported_content_type",
+        )
     try:
-        text = selected.decode(response.encoding or "utf-8", "replace")
+        text = selected.decode(response_encoding or "utf-8", "replace")
     except LookupError:
         text = selected.decode("utf-8", "replace")
     if mime in {"text/html", "application/xhtml+xml"}:
@@ -804,7 +899,7 @@ def webfetch(
     header = "\n".join(
         [
             f"URL: {vault.scrub(current).text}",
-            f"Status: {response.status_code}",
+            f"Status: {response_status}",
             f"Content-Type: {mime or 'unknown'}",
             "",
         ]

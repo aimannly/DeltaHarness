@@ -140,6 +140,10 @@ def read_zoom(
             raw_content = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
+    except UnicodeDecodeError as exc:
+        raise ToolError(
+            f"cannot decode {target} as UTF-8: {exc}", code="read_error"
+        ) from exc
     except OSError as exc:
         raise ToolError(f"cannot read {target}: {exc}", code="read_error") from exc
 

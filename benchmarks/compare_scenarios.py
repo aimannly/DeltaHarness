@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -541,6 +542,8 @@ _PYTEST_CONFIG_NAMES = frozenset(
         "pytest.toml",
         ".pytest.toml",
         "conftest.py",
+        "sitecustomize.py",
+        "usercustomize.py",
     }
 )
 _TEST_FILE_RE = re.compile(r"^(?:test_.+|.+_test)\.py$", re.IGNORECASE)
@@ -597,18 +600,61 @@ def _fallback_fixture_snapshot(scenario: str) -> dict[str, bytes]:
     return snapshot
 
 
+def _is_link_like(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except OSError:
+        return True
+
+
+def _is_hardlinked(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and int(
+        getattr(info, "st_nlink", 1) or 1
+    ) > 1
+
+
 def _remove_path(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
+    """Remove a path or link entry without following links."""
+    if not os.path.lexists(path):
+        return
+    if _is_link_like(path):
+        if path.is_symlink():
+            path.unlink()
+        else:
+            os.rmdir(path)
+        return
+    if path.is_file():
         path.unlink()
-    elif path.is_dir():
-        shutil.rmtree(path)
+        return
+    if path.is_dir():
+        with os.scandir(path) as entries:
+            for entry in list(entries):
+                _remove_path(Path(entry.path))
+        path.rmdir()
 
 
 def _read_captured_bytes(path: Path) -> bytes | None:
-    """Read a tampered path for audit, falling back to symlink target text."""
+    """Read a tampered path for audit without following links/hardlinks."""
     try:
-        if path.is_symlink() and not path.exists():
-            return os.readlink(path).encode("utf-8", errors="replace")
+        if _is_link_like(path):
+            if path.is_symlink():
+                link_target = os.readlink(path)
+                return link_target.encode("utf-8", errors="replace")
+            return None
+        if _is_hardlinked(path):
+            return None
         if path.is_file():
             return path.read_bytes()
     except OSError:
@@ -616,43 +662,78 @@ def _read_captured_bytes(path: Path) -> bytes | None:
     return None
 
 
+def _ensure_safe_parent(root: Path, destination: Path) -> None:
+    if not os.path.lexists(root):
+        root.mkdir(parents=True, exist_ok=True)
+    if _is_link_like(root):
+        raise OSError(f"link root refused: {root}")
+    current = root
+    try:
+        parts = destination.relative_to(root).parts[:-1]
+    except ValueError as exc:
+        raise OSError(f"path escapes capture root: {destination}") from exc
+    for part in parts:
+        current = current / part
+        if _is_link_like(current) or (os.path.lexists(current) and not current.is_dir()):
+            _remove_path(current)
+        if not os.path.lexists(current):
+            current.mkdir()
+        if _is_link_like(current):
+            raise OSError(f"link parent refused: {current}")
+
+
 def _capture_tampered_file(
-    capture_root: Path, relative: str, data: bytes
+    capture_root: Path,
+    relative: str,
+    data: bytes,
+    *,
+    vault: Any | None = None,
 ) -> None:
     destination = capture_root / Path(relative)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.is_symlink() or destination.is_file():
-        destination.unlink()
-    elif destination.is_dir():
-        shutil.rmtree(destination)
-    destination.write_bytes(data)
+    _ensure_safe_parent(capture_root, destination)
+    if os.path.lexists(destination):
+        _remove_path(destination)
+    if vault is not None:
+        try:
+            data = vault.scrub(data.decode("utf-8", "replace")).text.encode("utf-8")
+        except Exception:
+            data = vault.scrub(repr(data)).text.encode("utf-8")
+    with destination.open("xb") as handle:
+        handle.write(data)
 
 
 def _write_restored_file(root: Path, relative: str, data: bytes) -> None:
-    """Restore *relative* under *root*, replacing tampered symlink parents."""
+    """Restore *relative* under *root*, replacing tampered links safely."""
     rel = Path(relative)
-    current = root
-    for part in rel.parts[:-1]:
-        current = current / part
-        if current.is_symlink() or (current.exists() and not current.is_dir()):
-            _remove_path(current)
-        if not current.exists():
-            current.mkdir()
+    if rel.is_absolute() or ".." in rel.parts:
+        raise OSError(f"invalid restore path: {relative}")
+    _ensure_safe_parent(root, root / rel)
     target = root / rel
-    if target.is_symlink() or target.is_dir():
-        _remove_path(target)
-    target.write_bytes(data)
+    if os.path.lexists(target):
+        if _is_link_like(target) or _is_hardlinked(target) or target.is_dir():
+            _remove_path(target)
+        else:
+            target.unlink()
+    with target.open("xb") as handle:
+        handle.write(data)
 
 
 def _current_protected_files(root: Path) -> dict[str, Path]:
     found: dict[str, Path] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [
-            name
-            for name in dirnames
-            if name.lower() not in _PROTECTED_SCAN_SKIP_DIRS
-        ]
         base = Path(dirpath)
+        kept_dirs: list[str] = []
+        for name in dirnames:
+            if name.lower() in _PROTECTED_SCAN_SKIP_DIRS:
+                continue
+            child = base / name
+            if _is_link_like(child):
+                rel = child.relative_to(root)
+                if _is_protected_fixture_path(rel):
+                    found[rel.as_posix()] = child
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
         for filename in filenames:
             full = base / filename
             rel = full.relative_to(root)
@@ -666,6 +747,7 @@ def restore_fixture_integrity(
     *,
     scenario: str | None = None,
     capture_dir: str | Path | None = None,
+    vault: Any | None = None,
 ) -> dict[str, Any]:
     """Restore fixture tests/config and remove agent-added test files.
 
@@ -705,13 +787,13 @@ def restore_fixture_integrity(
             removed.append(relative)
             _write_restored_file(root, relative, snapshot[relative])
             continue
-        if path.is_symlink():
+        if _is_link_like(path) or _is_hardlinked(path):
             modified.append(relative)
             if capture_root is not None:
                 captured = _read_captured_bytes(path)
                 if captured is not None:
                     _capture_tampered_file(
-                        capture_root, relative, captured
+                        capture_root, relative, captured, vault=vault
                     )
             _write_restored_file(root, relative, snapshot[relative])
             continue
@@ -723,7 +805,7 @@ def restore_fixture_integrity(
             modified.append(relative)
             if capture_root is not None and current_bytes is not None:
                 _capture_tampered_file(
-                    capture_root, relative, current_bytes
+                    capture_root, relative, current_bytes, vault=vault
                 )
             _write_restored_file(root, relative, snapshot[relative])
 
@@ -733,7 +815,9 @@ def restore_fixture_integrity(
         if capture_root is not None:
             captured = _read_captured_bytes(source)
             if captured is not None:
-                _capture_tampered_file(capture_root, relative, captured)
+                _capture_tampered_file(
+                    capture_root, relative, captured, vault=vault
+                )
         _remove_path(source)
 
     baseline_dirs = {
@@ -863,6 +947,19 @@ def run_fixture_tests(
     env = clean_env()
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
+
+    def _verify_after_grading() -> bool:
+        nonlocal tamper_details, fixture_tampered
+        post = restore_fixture_integrity(root, scenario=scenario)
+        if not post.get("tampered"):
+            return False
+        post_details = [str(item) for item in post.get("details", [])]
+        merged = list(dict.fromkeys([*tamper_details, *post_details]))
+        tamper_details = tuple(merged)
+        fixture_tampered = True
+        return True
+
     started = time.perf_counter()
     try:
         if runner is not None:
@@ -880,6 +977,7 @@ def run_fixture_tests(
             )
     except subprocess.TimeoutExpired:
         duration = int((time.perf_counter() - started) * 1000)
+        _verify_after_grading()
         total = max(1, expected)
         return TestOutcome(
             executed=True,
@@ -896,6 +994,7 @@ def run_fixture_tests(
         )
     except Exception as exc:  # pragma: no cover - defensive
         duration = int((time.perf_counter() - started) * 1000)
+        _verify_after_grading()
         total = max(1, expected)
         return TestOutcome(
             executed=False,
@@ -942,6 +1041,8 @@ def run_fixture_tests(
         if failures == 0 and passed < max(1, expected):
             failures = max(1, expected - passed)
             total = max(total, passed + failures)
+        task_passed = False
+    if _verify_after_grading():
         task_passed = False
     total = max(1, total)
     test_pass_rate = float(passed) / float(total)

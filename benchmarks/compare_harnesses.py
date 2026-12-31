@@ -149,6 +149,83 @@ def _run_process(
 # --- OpenCode config / commands / pinned provisioning -----------------------
 
 
+def _is_link_like(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except OSError:
+        return True
+
+
+def _remove_path_safe(path: Path) -> None:
+    if not os.path.lexists(path):
+        return
+    if _is_link_like(path):
+        try:
+            if path.is_symlink():
+                path.unlink()
+            else:
+                os.rmdir(path)
+        except OSError:
+            pass
+        return
+    if path.is_dir():
+        try:
+            with os.scandir(path) as entries:
+                for entry in list(entries):
+                    _remove_path_safe(Path(entry.path))
+        except OSError:
+            return
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def quarantine_opencode_workspace(
+    workspace: str | Path, *, keep_dcp_config: bool = False
+) -> list[str]:
+    """Remove project-local OpenCode plugins/configs before a benchmark run."""
+    root = Path(workspace)
+    removed: list[str] = []
+    for name in ("opencode.jsonc", "opencode.json", "opencode.json.bak"):
+        candidate = root / name
+        if os.path.lexists(candidate):
+            _remove_path_safe(candidate)
+            removed.append(name)
+    opencode_dir = root / ".opencode"
+    if os.path.lexists(opencode_dir):
+        if _is_link_like(opencode_dir):
+            _remove_path_safe(opencode_dir)
+            removed.append(".opencode")
+        elif opencode_dir.is_dir():
+            for entry in list(os.scandir(opencode_dir)):
+                entry_path = Path(entry.path)
+                if keep_dcp_config and entry.name == "dcp.jsonc" and not _is_link_like(entry_path):
+                    continue
+                _remove_path_safe(entry_path)
+                removed.append(f".opencode/{entry.name}")
+            if not keep_dcp_config:
+                try:
+                    os.rmdir(opencode_dir)
+                    removed.append(".opencode")
+                except OSError:
+                    pass
+    return removed
+
+
 def build_opencode_config(
     config: Mapping[str, Any],
     model_id: str,
@@ -225,8 +302,13 @@ def build_dcp_config() -> dict[str, Any]:
 
 
 def write_dcp_config(workspace: str | Path) -> Path:
-    path = Path(workspace) / ".opencode" / "dcp.jsonc"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    directory = Path(workspace) / ".opencode"
+    if os.path.lexists(directory) and _is_link_like(directory):
+        _remove_path_safe(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "dcp.jsonc"
+    if os.path.lexists(path):
+        _remove_path_safe(path)
     path.write_text(
         json.dumps(build_dcp_config(), indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -242,15 +324,20 @@ def write_opencode_config(
     *,
     plugin_dir: str | Path | None = None,
 ) -> Path:
-    path = Path(workspace) / "opencode.json"
+    root = Path(workspace)
+    is_dcp = harness == HARNESS_OPENCODE_DCP
+    quarantine_opencode_workspace(root, keep_dcp_config=is_dcp)
+    path = root / "opencode.json"
+    if os.path.lexists(path):
+        _remove_path_safe(path)
     payload = build_opencode_config(
         config, model_id, harness, plugin_dir=plugin_dir
     )
     path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    if harness == HARNESS_OPENCODE_DCP:
-        write_dcp_config(workspace)
+    if is_dcp:
+        write_dcp_config(root)
     return path
 
 
@@ -362,6 +449,11 @@ def _opencode_command_env(
     env = _live_process_env()
     env["OPENCODE_CONFIG"] = str(Path(config_path).resolve())
     home = opencode_run_home(workspace)
+    config_dir = home / "config" / "opencode"
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    env["APPDATA"] = str(home / "appdata")
+    env["LOCALAPPDATA"] = str(home / "localappdata")
     for key, subdir in (
         ("XDG_CONFIG_HOME", "config"),
         ("XDG_DATA_HOME", "data"),
@@ -371,6 +463,8 @@ def _opencode_command_env(
         target = home / subdir
         target.mkdir(parents=True, exist_ok=True)
         env[key] = str(target)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    env["OPENCODE_CONFIG_DIR"] = str(config_dir)
     if tools_dir is not None:
         node_modules = Path(tools_dir).resolve() / "node_modules"
         if node_modules.is_dir():
@@ -589,6 +683,11 @@ def resolve_opencode_toolchain(
     ``@opencode/cli@2.6.4`` and fails loudly when given a different version.
     """
     root = Path(tools_dir).resolve()
+    cwd_resolved = Path.cwd().resolve()
+    if root == ROOT or ROOT in root.parents or root == cwd_resolved or cwd_resolved in root.parents:
+        raise RuntimeError(
+            "tools_dir must be a clean directory outside the repository/workspace"
+        )
     root.mkdir(parents=True, exist_ok=True)
     plugin_dir = root / "node_modules" / "@tarquinen" / "opencode-dcp"
     plugin_version = _read_package_version(plugin_dir / "package.json")
@@ -627,15 +726,27 @@ def resolve_opencode_toolchain(
             f"npm is required to provision {OPENCODE_CLI_SPEC} and {DCP_PLUGIN_SPEC}"
         )
     package_json = root / "package.json"
-    if not package_json.exists():
-        package_json.write_text(
-            json.dumps(
-                {"name": "delta-harness-bench-tools", "private": True}, indent=2
-            )
-            + "\n",
-            encoding="utf-8",
+    if os.path.lexists(package_json):
+        _remove_path_safe(package_json)
+    package_json.write_text(
+        json.dumps(
+            {"name": "delta-harness-bench-tools", "private": True}, indent=2
         )
+        + "\n",
+        encoding="utf-8",
+    )
+    for name in (".npmrc", "package-lock.json"):
+        candidate = root / name
+        if os.path.lexists(candidate):
+            _remove_path_safe(candidate)
     try:
+        npm_env = clean_env(
+            {
+                "NPM_CONFIG_IGNORE_SCRIPTS": "true",
+                "NPM_CONFIG_AUDIT": "false",
+                "NPM_CONFIG_FUND": "false",
+            }
+        )
         proc = _run_process(
             [
                 npm,
@@ -644,11 +755,14 @@ def resolve_opencode_toolchain(
                 str(root),
                 "--no-save",
                 "--no-package-lock",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
                 OPENCODE_CLI_SPEC,
                 DCP_PLUGIN_SPEC,
             ],
             cwd=root,
-            env=clean_env(),
+            env=npm_env,
             timeout=900,
         )
     except (OSError, subprocess.SubprocessError) as exc:

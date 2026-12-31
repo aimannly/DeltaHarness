@@ -21,7 +21,7 @@ from typing import Any, Callable
 from rich.text import Text
 
 from delta_harness import onboarding
-from delta_harness.auth import resolve_auth_entry
+from delta_harness.auth import register_config_secrets, resolve_auth_entry
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import (
     ConfigError,
@@ -2593,11 +2593,45 @@ if _TEXTUAL_AVAILABLE:
             self._search_matches: list[Any] = []
             self.adapter = tui_adapter.EventAdapter()
             self.state = CockpitState()
+            state_workspace = Path(self._config_workspace)
+            state_config: dict[str, Any] | None = None
+            state_patterns_file: str | None = None
+            try:
+                resolved_state = resolve_config(self._config_path)
+                state_config = dict(resolved_state.data)
+                state_workspace = Path(resolved_state.workspace)
+                vault_cfg = (
+                    state_config.get("vault", {})
+                    if isinstance(state_config.get("vault"), dict)
+                    else {}
+                )
+                raw_patterns = (
+                    vault_cfg.get("custom_patterns_file")
+                    if isinstance(vault_cfg, dict)
+                    else None
+                )
+                if raw_patterns:
+                    pattern_path = Path(str(raw_patterns))
+                    if not pattern_path.is_absolute():
+                        pattern_path = state_workspace / pattern_path
+                    state_patterns_file = str(pattern_path)
+            except Exception:
+                try:
+                    loaded = load_config(self._config_path)
+                    state_config = dict(loaded)
+                except Exception:
+                    state_config = None
             self._state_vault = LocalTokenVault(
-                repo_root=self._workspace or self._config_path.parent,
+                repo_root=state_workspace,
                 include_repo_git_shas=False,
                 include_lockfile_hashes=False,
+                custom_patterns_file=state_patterns_file,
             )
+            if state_config is not None:
+                try:
+                    register_config_secrets(state_config, self._state_vault)
+                except Exception:
+                    pass
             self.worker: _SessionWorker | None = None
             self._processed_events: list[ev.UIEvent] = []
             self._streamed_text: str = ""

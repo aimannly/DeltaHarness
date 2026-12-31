@@ -274,33 +274,43 @@ def build_frozen_layer(
 # --- Window Layer -----------------------------------------------------------
 
 
-def _row_to_message(row: sqlite3.Row | Sequence[Any]) -> dict[str, Any]:
+def _row_to_message(
+    row: sqlite3.Row | Sequence[Any],
+    vault: LocalTokenVault | None = None,
+) -> dict[str, Any]:
     # Query columns: role, content_scrubbed, tool_calls_json_scrubbed, tool_call_id
     role = str(row[0])
     content = str(row[1]) if row[1] is not None else ""
     tool_calls_json = row[2]
     tool_call_id = row[3]
 
+    def _scrubbed(message: dict[str, Any]) -> dict[str, Any]:
+        if vault is None:
+            return message
+        return vault.scrub_message(message)
+
     if role == "tool":
         message: dict[str, Any] = {"role": "tool", "content": content}
         if tool_call_id:
             message["tool_call_id"] = str(tool_call_id)
-        return message
+        return _scrubbed(message)
     if role == "assistant" and tool_calls_json:
         try:
             tool_calls = json.loads(str(tool_calls_json))
         except (json.JSONDecodeError, TypeError):
             tool_calls = []
         if isinstance(tool_calls, list) and tool_calls:
-            return {
-                "role": "assistant",
-                "content": content if content else None,
-                "tool_calls": tool_calls,
-            }
-        return {"role": "assistant", "content": content}
+            return _scrubbed(
+                {
+                    "role": "assistant",
+                    "content": content if content else None,
+                    "tool_calls": tool_calls,
+                }
+            )
+        return _scrubbed({"role": "assistant", "content": content})
     if role == "system_jit":
-        return {"role": "system", "content": content}
-    return {"role": role, "content": content}
+        return _scrubbed({"role": "system", "content": content})
+    return _scrubbed({"role": role, "content": content})
 
 
 def _group_units(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -343,7 +353,7 @@ def build_window_layer(
     condition explicitly.  Earlier contiguous units are added newest-first
     while the budget allows, preserving complete tool call/result pairs.
     """
-    _ = (epoch_number, vault)
+    _ = epoch_number
     rows = conn.execute(
         "SELECT role, content_scrubbed, tool_calls_json_scrubbed, tool_call_id "
         "FROM execution_transcript "
@@ -352,7 +362,7 @@ def build_window_layer(
         (session_id, lane),
     ).fetchall()
 
-    messages = [_row_to_message(row) for row in rows]
+    messages = [_row_to_message(row, vault) for row in rows]
     if not messages:
         return Layer(name="window", messages=(), token_estimate=0)
 

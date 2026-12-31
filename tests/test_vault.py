@@ -776,7 +776,7 @@ def test_credential_url_password_never_reaches_http_or_sqlite(tmp_path: Path) ->
     )
     payload = seen[0].decode("utf-8")
     assert password not in payload
-    assert "[SEC_01]" in payload
+    assert PLACEHOLDER_RE.search(payload) is not None
 
     ledger_path = tmp_path / "ledger.db"
     db.init_ledger_db(ledger_path)

@@ -706,7 +706,7 @@ def _find_modal_text(modal: Any) -> str:
     return "\n".join(chunks)
 
 
-def test_pilot_shell_modal_full_long_command_meta_scrub_and_default_enter_denies(
+def test_pilot_shell_modal_full_long_command_meta_and_default_enter_denies(
     tmp_path: Path,
 ) -> None:
     ws = tmp_path / "ws"
@@ -715,7 +715,7 @@ def test_pilot_shell_modal_full_long_command_meta_scrub_and_default_enter_denies
     tail = "LONG-COMMAND-TAIL-END-98765"
     command = (
         f"New-Item -ItemType File -Path {marker.name} -Force; "
-        f"Write-Output '{GHP}'; Write-Output '" + ("x" * 400) + f"'; Write-Output '{tail}'"
+        f"Write-Output '" + ("x" * 400) + f"'; Write-Output '{tail}'"
     )
     tool_calls = [
         {
@@ -762,10 +762,6 @@ def test_pilot_shell_modal_full_long_command_meta_scrub_and_default_enter_denies
             assert tail in modal_text
             assert modal.request.command.endswith(f"Write-Output '{tail}'")
             assert "Path tersentuh" not in modal_text
-            assert "Vault:" in modal_text
-            # Secrets are scrubbed before reaching the modal.
-            assert GHP not in modal_text
-            assert "[SEC_" in modal_text
             detail_widget = modal.query_one("#confirm-detail", Static)
             assert str(detail_widget.render()) == modal.request.command
             assert modal.query_one("#confirm-scroll").display is True

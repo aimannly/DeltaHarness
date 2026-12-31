@@ -448,6 +448,84 @@ def test_literal_key_in_git_tracked_config_warns_without_key(
     )
 
 
+def test_literal_key_warnings_and_status_never_execute_git_fsmonitor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from delta_harness.cli import app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    marker = workspace / "fsmonitor-marker.txt"
+    literal = "sk-literal-" + "Q7w6E5r4T3y2U1i0O9p8A7s6D5f4G3h2"
+    cfg = {
+        "providers": {
+            "custom": {
+                "type": "openai-compatible",
+                "base_url": "http://localhost:9999/v1",
+                "api_key": literal,
+            }
+        },
+        "models": {
+            "planner": {
+                "provider": "custom",
+                "id": "p",
+                "context_limit": 1000,
+                "output_limit": 100,
+            },
+            "executor": {
+                "provider": "custom",
+                "id": "e",
+                "context_limit": 1000,
+                "output_limit": 100,
+            },
+        },
+    }
+    config_path = workspace / "harness.config.json"
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    try:
+        subprocess.run(["git", "init", "-q"], cwd=workspace, check=True, timeout=20)
+        subprocess.run(
+            ["git", "add", "harness.config.json"],
+            cwd=workspace,
+            check=True,
+            timeout=20,
+        )
+        marker_posix = marker.as_posix()
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(workspace),
+                "config",
+                "core.fsmonitor",
+                f"echo ran > '{marker_posix}'; echo 0",
+            ],
+            check=True,
+            timeout=20,
+        )
+    except Exception as exc:  # pragma: no cover - git should exist in dev env
+        pytest.skip(f"git unavailable: {exc}")
+
+    warnings = literal_key_warnings(
+        cfg, config_path=config_path, workspace=workspace
+    )
+    assert warnings
+    assert "custom" in "\n".join(warnings)
+    assert not marker.exists(), "git core.fsmonitor executed while checking tracked config"
+
+    monkeypatch.chdir(workspace)
+    result = CliRunner().invoke(app, ["status", "--config", str(config_path)])
+    assert result.exit_code == 0, result.output
+    assert "provider custom" in result.output
+    assert literal not in result.output
+    assert not marker.exists(), "git core.fsmonitor executed by status"
+
+    LocalTokenVault(repo_root=workspace).scrub("commit test")
+    assert not marker.exists(), "git core.fsmonitor executed by vault startup"
+
+
 def test_normalize_usage_per_provider_variants() -> None:
     anthropic = normalize_usage(
         {
