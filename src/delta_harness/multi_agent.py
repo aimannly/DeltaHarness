@@ -31,7 +31,10 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from delta_harness.compiler.jit_rules import sanitize_untrusted_text
+from delta_harness.compiler.jit_rules import (
+    sanitize_untrusted_text,
+    wrap_untrusted_tool_result,
+)
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.ledger import db
 from delta_harness.tools.base import ToolError
@@ -920,7 +923,9 @@ class MultiAgentOrchestrator:
                         worker_conn=worker_conn,
                         worker_ws=worker_ws,
                     )
-                    result_scrubbed = self.vault.scrub(tool_text)
+                    result_scrubbed = self.vault.scrub(
+                        wrap_untrusted_tool_result(name, call_id, tool_text)
+                    )
                     messages.append(
                         {
                             "role": "assistant",
@@ -1263,6 +1268,98 @@ class MultiAgentOrchestrator:
             "baseline": baseline,
         }
 
+    def _merge_journal_path(self, agent_task_id: str) -> Path:
+        return self._worker_dir(agent_task_id) / "merge-journal.json"
+
+    def _merge_backup_dir(self, agent_task_id: str) -> Path:
+        return self._worker_dir(agent_task_id) / "merge-backup"
+
+    def _restore_merge_journal(
+        self, agent_task_id: str, entries: list[dict[str, Any]]
+    ) -> list[str]:
+        """Restore workspace targets to their pre-merge state."""
+        backup_dir = self._merge_backup_dir(agent_task_id).resolve()
+        restored: list[str] = []
+        for entry in reversed(entries):
+            relative = self._normalize_target(str(entry.get("relative") or ""))
+            target = self.workspace / relative
+            self._validate_merge_path(target, relative)
+            existed = bool(entry.get("existed"))
+            backup_file = str(entry.get("backup_file") or "")
+            if existed:
+                if not backup_file:
+                    continue
+                backup_path = (backup_dir / backup_file).resolve()
+                if backup_dir not in backup_path.parents:
+                    continue
+                if not backup_path.is_file() or _is_link_like(backup_path):
+                    continue
+                data = backup_path.read_bytes()
+                self._ensure_merge_parent(target, relative)
+                self._validate_merge_path(target, relative)
+                tmp = target.with_name(
+                    target.name
+                    + f".merge-restore-{agent_task_id}-{uuid.uuid4().hex[:8]}.tmp"
+                )
+                try:
+                    with open_verified(
+                        tmp,
+                        "wb",
+                        guard=self.path_guard,
+                        operation="write",
+                        confirmed=True,
+                    ) as handle:
+                        handle.write(data)
+                    self._validate_merge_path(target, relative)
+                    os.replace(tmp, target)
+                finally:
+                    if os.path.lexists(tmp):
+                        _safe_remove_tree(tmp)
+                restored.append(relative)
+            else:
+                if (
+                    os.path.lexists(target)
+                    and not _is_link_like(target)
+                    and target.is_file()
+                    and not _is_hardlinked_file(target)
+                ):
+                    os.unlink(target)
+                    restored.append(relative)
+        return restored
+
+    def _recover_merge_journal(self, agent_task_id: str) -> None:
+        journal_path = self._merge_journal_path(agent_task_id)
+        if not journal_path.is_file():
+            return
+        try:
+            payload = json.loads(journal_path.read_text(encoding="utf-8"))
+            entries = payload.get("entries") if isinstance(payload, dict) else None
+            if not isinstance(entries, list):
+                entries = []
+            self._restore_merge_journal(
+                agent_task_id, [item for item in entries if isinstance(item, dict)]
+            )
+        finally:
+            if journal_path.is_file():
+                journal_path.unlink()
+            backup_dir = self._merge_backup_dir(agent_task_id)
+            if backup_dir.exists():
+                _safe_remove_tree(backup_dir)
+
+    def _recover_pending_merge_journals(self) -> None:
+        if not self.agents_root.is_dir():
+            return
+        for journal in sorted(
+            self.agents_root.glob("*/merge-journal.json")
+        ):
+            task_id = journal.parent.parent.name
+            try:
+                self._recover_merge_journal(task_id)
+            except Exception:
+                # Best-effort recovery: do not hide a corrupt journal on the
+                # current merge; the original error will surface if it matters.
+                continue
+
     def merge(
         self,
         task_id: str,
@@ -1270,6 +1367,7 @@ class MultiAgentOrchestrator:
         strategy: str = "fail_on_conflict",
     ) -> dict[str, Any]:
         self._is_supervisor()
+        self._recover_pending_merge_journals()
         agent_task_id = str(task_id or "").strip()
         record = self._tasks.get(agent_task_id)
         if record is None:
@@ -1313,7 +1411,13 @@ class MultiAgentOrchestrator:
             )
         merged: list[str] = []
         conflicts: list[dict[str, Any]] = []
-        # Validate every artifact before touching the main workspace.
+        prepared: list[dict[str, Any]] = []
+        artifact_root = self._artifact_dir(agent_task_id)
+        worker_ws = self._worker_workspace(agent_task_id)
+        allowed_roots = [artifact_root.resolve(), worker_ws.resolve()]
+        # Validate every artifact (paths, links, regular files, hashes) before
+        # touching the main workspace: a failure in any artifact aborts the
+        # batch with zero partial writes.
         for relative_raw, meta in sorted(artifacts.items()):
             relative = self._normalize_target(relative_raw)
             target = self.workspace / relative
@@ -1321,57 +1425,9 @@ class MultiAgentOrchestrator:
             if meta.get("change") == "deleted":
                 if os.path.lexists(target) and target.is_file():
                     merged.append(relative)
-                continue
-            current_sha = (
-                _hash_bytes(target.read_bytes())
-                if os.path.lexists(target) and target.is_file()
-                else None
-            )
-            base_sha = meta.get("base_sha256")
-            if current_sha != base_sha and strategy != "last_write_wins":
-                conflicts.append(
-                    {
-                        "path": relative,
-                        "base_sha256": base_sha,
-                        "current_sha256": current_sha,
-                        "worker_sha256": meta.get("sha256"),
-                    }
+                prepared.append(
+                    {"relative": relative, "target": target, "delete": True}
                 )
-        if conflicts:
-            record["status"] = "conflict"
-            record["conflicts"] = conflicts
-            db.update_agent_task(
-                self.conn,
-                agent_task_id,
-                status="conflict",
-                error_message=self.vault.scrub(
-                    "merge conflict: "
-                    + ", ".join(str(item["path"]) for item in conflicts)
-                ),
-            )
-            self.conn.commit()
-            raise MultiAgentError(
-                "merge conflict on "
-                + ", ".join(str(item["path"]) for item in conflicts),
-                code="merge_conflict",
-            )
-        merged_files: list[str] = []
-        artifact_root = self._artifact_dir(agent_task_id)
-        worker_ws = self._worker_workspace(agent_task_id)
-        allowed_roots = [artifact_root.resolve(), worker_ws.resolve()]
-        for relative_raw, meta in sorted(artifacts.items()):
-            relative = self._normalize_target(relative_raw)
-            target = self.workspace / relative
-            self._validate_merge_path(target, relative)
-            if meta.get("change") == "deleted":
-                if (
-                    os.path.lexists(target)
-                    and not _is_link_like(target)
-                    and target.is_file()
-                    and not _is_hardlinked_file(target)
-                ):
-                    os.unlink(target)
-                    merged_files.append(relative)
                 continue
             artifact_path = meta.get("artifact_path")
             candidates = []
@@ -1406,28 +1462,135 @@ class MultiAgentOrchestrator:
                 raise MultiAgentError(
                     f"artifact hash mismatch for {relative}", code="artifact_corrupted"
                 )
-            self._ensure_merge_parent(target, relative)
-            self._validate_merge_path(target, relative)
-            tmp = target.with_name(
-                target.name
-                + f".merge-{agent_task_id}-{uuid.uuid4().hex[:8]}.tmp"
+            current_sha = (
+                _hash_bytes(target.read_bytes())
+                if os.path.lexists(target) and target.is_file()
+                else None
             )
-            try:
-                with open_verified(
-                    tmp,
-                    "wb",
-                    guard=self.path_guard,
-                    operation="write",
-                    confirmed=True,
-                ) as handle:
-                    handle.write(data)
+            base_sha = meta.get("base_sha256")
+            if current_sha != base_sha and strategy != "last_write_wins":
+                conflicts.append(
+                    {
+                        "path": relative,
+                        "base_sha256": base_sha,
+                        "current_sha256": current_sha,
+                        "worker_sha256": meta.get("sha256"),
+                    }
+                )
+            prepared.append(
+                {
+                    "relative": relative,
+                    "target": target,
+                    "delete": False,
+                    "data": data,
+                }
+            )
+        if conflicts:
+            record["status"] = "conflict"
+            record["conflicts"] = conflicts
+            db.update_agent_task(
+                self.conn,
+                agent_task_id,
+                status="conflict",
+                error_message=self.vault.scrub(
+                    "merge conflict: "
+                    + ", ".join(str(item["path"]) for item in conflicts)
+                ),
+            )
+            self.conn.commit()
+            raise MultiAgentError(
+                "merge conflict on "
+                + ", ".join(str(item["path"]) for item in conflicts),
+                code="merge_conflict",
+            )
+        merged_files: list[str] = []
+        backup_dir = self._merge_backup_dir(agent_task_id)
+        journal_path = self._merge_journal_path(agent_task_id)
+        journal_entries: list[dict[str, Any]] = []
+        try:
+            if backup_dir.exists():
+                _safe_remove_tree(backup_dir)
+            for index, item in enumerate(prepared):
+                relative = str(item["relative"])
+                target = Path(item["target"])
+                existed = (
+                    os.path.lexists(target)
+                    and not _is_link_like(target)
+                    and target.is_file()
+                    and not _is_hardlinked_file(target)
+                )
+                backup_file: str | None = None
+                if existed:
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    backup_file = f"backup-{index}.bin"
+                    (backup_dir / backup_file).write_bytes(target.read_bytes())
+                journal_entries.append(
+                    {
+                        "relative": relative,
+                        "existed": bool(existed),
+                        "backup_file": backup_file,
+                    }
+                )
+            journal_path.parent.mkdir(parents=True, exist_ok=True)
+            journal_path.write_text(
+                json.dumps(
+                    {"task_id": agent_task_id, "entries": journal_entries},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            for item in prepared:
+                relative = str(item["relative"])
+                target = Path(item["target"])
                 self._validate_merge_path(target, relative)
-                os.replace(tmp, target)
-            except Exception:
-                if os.path.lexists(tmp):
-                    _safe_remove_tree(tmp)
-                raise
-            merged_files.append(relative)
+                if item.get("delete"):
+                    if (
+                        os.path.lexists(target)
+                        and not _is_link_like(target)
+                        and target.is_file()
+                        and not _is_hardlinked_file(target)
+                    ):
+                        os.unlink(target)
+                        merged_files.append(relative)
+                    continue
+                data = bytes(item["data"])
+                self._ensure_merge_parent(target, relative)
+                self._validate_merge_path(target, relative)
+                tmp = target.with_name(
+                    target.name
+                    + f".merge-{agent_task_id}-{uuid.uuid4().hex[:8]}.tmp"
+                )
+                try:
+                    with open_verified(
+                        tmp,
+                        "wb",
+                        guard=self.path_guard,
+                        operation="write",
+                        confirmed=True,
+                    ) as handle:
+                        handle.write(data)
+                    self._validate_merge_path(target, relative)
+                    os.replace(tmp, target)
+                except Exception:
+                    if os.path.lexists(tmp):
+                        _safe_remove_tree(tmp)
+                    raise
+                merged_files.append(relative)
+        except Exception:
+            try:
+                self._restore_merge_journal(agent_task_id, journal_entries)
+            finally:
+                if journal_path.is_file():
+                    journal_path.unlink()
+                if backup_dir.exists():
+                    _safe_remove_tree(backup_dir)
+            raise
+        else:
+            if journal_path.is_file():
+                journal_path.unlink()
+            if backup_dir.exists():
+                _safe_remove_tree(backup_dir)
         self.locks.release_all(task_id=agent_task_id)
         db.update_agent_task(
             self.conn,
@@ -1438,6 +1601,8 @@ class MultiAgentOrchestrator:
                     {
                         "merged": merged_files,
                         "strategy": strategy,
+                        "content_trust": "untrusted",
+                        "atomic_preflight": True,
                         "summary": record.get("summary", ""),
                         "artifacts": {
                             path: {
@@ -1463,6 +1628,8 @@ class MultiAgentOrchestrator:
             "merged_files": merged_files,
             "conflicts": [],
             "strategy": strategy,
+            "content_trust": "untrusted",
+            "atomic_preflight": True,
         }
 
     async def wait(self, task_id: str) -> dict[str, Any]:
@@ -1531,7 +1698,8 @@ def spawn_subagent(
             "status": final.get("status"),
             "assigned_agent": final.get("assigned_agent"),
             "artifacts": sorted((final.get("artifacts") or {}).keys()),
-            "summary": final.get("summary", ""),
+            "summary": sanitize_untrusted_text(str(final.get("summary", ""))),
+            "summary_trust": "untrusted",
             "error": final.get("error"),
         },
         ensure_ascii=False,

@@ -1337,12 +1337,15 @@ def test_full_tool_loop_read_write_replace_receipt_and_shell(tmp_path: Path) -> 
     ]
     assert "[SEC_" in tool_messages[0]["content"]
     assert GHP not in tool_messages[0]["content"]
+    assert '<untrusted_tool_result tool="read_file"' in tool_messages[0]["content"]
     assert "wrote notes/out.txt" in tool_messages[1]["content"]
     assert "replaced 1 occurrence(s)" in tool_messages[2]["content"]
-    assert tool_messages[3]["content"].startswith("[RCPT-01] read_file: big.txt")
+    assert (
+        "[RCPT-01] read_file: big.txt" in tool_messages[3]["content"]
+    )
     assert "big-line-010" in tool_messages[4]["content"]
-    assert tool_messages[5]["content"].startswith(
-        f"[RCPT-02] shell: {shell_command} | exit: 0"
+    assert (
+        f"[RCPT-02] shell: {shell_command} | exit: 0" in tool_messages[5]["content"]
     )
     assert GHP not in json.dumps(tool_messages, ensure_ascii=False)
 
@@ -1960,7 +1963,8 @@ def test_checkpoint_block2_and_repo_map_snapshot_lifecycle(tmp_path: Path) -> No
         assert "NEXT_STEP_CHECKPOINT" in joined0
         assert "[[JIT_CHECKPOINT]]" not in joined0
         assert any(
-            m["role"] == "system"
+            m["role"] == "user"
+            and "<untrusted_data" in (m.get("content") or "")
             and "NEXT_STEP_CHECKPOINT" in (m.get("content") or "")
             for m in messages0
         )
@@ -2029,7 +2033,10 @@ def test_jit_rules_topk_retention_and_reinjection_after_flush(tmp_path: Path) ->
         joined0 = json.dumps(call0["messages"], ensure_ascii=False)
         assert "CARD_AUTH_MARKER" in joined0
         assert "CARD_SECRET_MARKER" not in joined0
-        assert call0["messages"][-1]["role"] == "system"
+        assert call0["messages"][-1]["role"] == "user"
+        assert call0["messages"][-1]["content"].startswith(
+            '<untrusted_data source="AGENTS.md#auth-guidance"'
+        )
         assert "CARD_AUTH_MARKER" in call0["messages"][-1]["content"]
 
         # Within the same epoch the active card stays even though the new
@@ -2057,7 +2064,10 @@ def test_jit_rules_topk_retention_and_reinjection_after_flush(tmp_path: Path) ->
         joined2 = json.dumps(call2["messages"], ensure_ascii=False)
         assert "CARD_SECRET_MARKER" in joined2
         assert "CARD_AUTH_MARKER" not in joined2
-        assert call2["messages"][-1]["role"] == "system"
+        assert call2["messages"][-1]["role"] == "user"
+        assert call2["messages"][-1]["content"].startswith(
+            '<untrusted_data source="AGENTS.md#secret-guidance"'
+        )
         assert "CARD_SECRET_MARKER" in call2["messages"][-1]["content"]
 
         rows = session.conn.execute(

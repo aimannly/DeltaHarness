@@ -303,7 +303,7 @@ uv run pytest -q
 ```
 
 Suite tes berjalan offline (tanpa 9Router/API key). Baseline saat ini:
-**1102 passed, 4 skipped** (~7,3 menit; 4 skip = symlink tidak diizinkan Windows).
+**1168 passed, 4 skipped** (~7,6 menit; 4 skip = symlink tidak diizinkan Windows).
 
 ## Menjalankan CLI/TUI
 

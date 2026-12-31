@@ -534,9 +534,17 @@ def patch_symbol(
     confirmed = _check_write(
         target, guard, summary=summary, confirm_fn=confirm_fn
     )
-    _check_read(target, guard)
+    _check_read(
+        target,
+        guard,
+        summary=f"read {path}",
+        confirm_fn=confirm_fn,
+        confirmed=confirmed,
+    )
     try:
-        with open_verified(target, "r", guard=guard, operation="read") as handle:
+        with open_verified(
+            target, "r", guard=guard, operation="read", confirmed=confirmed
+        ) as handle:
             raw_original = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc

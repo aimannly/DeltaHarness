@@ -35,6 +35,7 @@ from delta_harness.tools.path_guard import (
     PathGuard,
     canonicalize,
     normalize_for_guard,
+    validate_raw_path,
 )
 
 __all__ = ["delete_path", "glob_files", "list_dir"]
@@ -90,6 +91,7 @@ def glob_files(
     session_id: str = "session-1",
     config: Mapping[str, Any] | None = None,
     workspace: str | os.PathLike[str] | None = None,
+    confirm_fn: ConfirmFn | None = None,
     epoch_number: int = 1,
     lane: str = "executor",
     turn_id: int | None = None,
@@ -121,7 +123,7 @@ def glob_files(
     vault = _vault_or_default(vault)
     base_root = _base_root(workspace)
     target = _resolve(path or ".", workspace)
-    _check_read(target, guard)
+    _check_read(target, guard, summary=f"glob {pattern_text} in {path}", confirm_fn=confirm_fn)
     if not target.exists():
         raise ToolError(
             f"glob path does not exist: {path}", code="path_not_found"
@@ -148,7 +150,7 @@ def glob_files(
         rel = _relative_display(child, base_root)
         if is_watched_ignored(rel, ignore_patterns):
             return
-        if guard.check(child, operation="read").denied:
+        if not guard.check(child, operation="read").allowed:
             return
         if not is_watched_ignored(rel, (pattern_text,)):
             return
@@ -177,7 +179,7 @@ def glob_files(
                 rel = _relative_display(child, base_root)
                 if is_watched_ignored(rel, ignore_patterns):
                     continue
-                if guard.check(child, operation="read").denied:
+                if not guard.check(child, operation="read").allowed:
                     continue
                 kept_dirs.append(name)
             dirs[:] = kept_dirs
@@ -221,6 +223,7 @@ def list_dir(
     session_id: str = "session-1",
     config: Mapping[str, Any] | None = None,
     workspace: str | os.PathLike[str] | None = None,
+    confirm_fn: ConfirmFn | None = None,
     epoch_number: int = 1,
     lane: str = "executor",
     turn_id: int | None = None,
@@ -240,7 +243,7 @@ def list_dir(
     vault = _vault_or_default(vault)
     base_root = _base_root(workspace)
     target = _resolve(path or ".", workspace)
-    _check_read(target, guard)
+    _check_read(target, guard, summary=f"list_dir {path}", confirm_fn=confirm_fn)
     if not target.exists():
         raise ToolError(
             f"directory does not exist: {path}", code="path_not_found"
@@ -281,7 +284,7 @@ def list_dir(
             rel = _relative_display(child, base_root)
             if is_watched_ignored(rel, ignore_patterns):
                 continue
-            if guard.check(child, operation="read").denied:
+            if not guard.check(child, operation="read").allowed:
                 continue
             if len(entries) >= limit:
                 truncated = True
@@ -409,6 +412,12 @@ def delete_path(
     raw_path = os.fspath(path) if isinstance(path, os.PathLike) else path
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ToolError("path must be a non-empty string", code="invalid_arguments")
+    invalid = validate_raw_path(raw_path)
+    if invalid is not None:
+        raise ToolDenied(
+            f"access denied (invalid_path:{invalid}): {raw_path}",
+            code="path_denied",
+        )
     cfg = _load_cfg(config)
     guard = _guard_or_default(guard, workspace, cfg)
     vault = _vault_or_default(vault)

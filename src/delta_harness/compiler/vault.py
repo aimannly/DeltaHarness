@@ -93,6 +93,20 @@ def shannon_entropy(value: str) -> float:
 
 _PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
+    re.compile(
+        r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{16,}(?![A-Za-z0-9_])"
+    ),
+    re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{16,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
+    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{16,}(?![0-9A-Za-z_-])"),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}"
+        r"(?![A-Za-z0-9])"
+    ),
+    re.compile(r"(?<![A-Za-z0-9])whsec_[A-Za-z0-9]{16,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])pypi-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9])ya29\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![0-9A-Z])"),
     re.compile(
@@ -104,6 +118,15 @@ _PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
 # used as a cheap fail-closed prefilter before running the full regex.
 _PREFIX_MARKERS: tuple[tuple[str, ...], ...] = (
     ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+    ("github_pat_",),
+    ("glpat-",),
+    ("npm_",),
+    ("xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"),
+    ("AIza",),
+    ("sk_live_", "sk_test_", "rk_live_", "rk_test_"),
+    ("whsec_",),
+    ("pypi-",),
+    ("ya29.",),
     ("sk-",),
     ("AKIA",),
     ("eyJ",),
@@ -315,8 +338,41 @@ def sanitize_surrogates(text: str) -> str:
         )
 
 _BASE64_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9_\-+/])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9_\-+/])"
+    r"(?<![A-Za-z0-9_\-+/])[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9_\-+/])"
 )
+
+_SENSITIVE_ORIGIN_NAMES = frozenset(
+    {
+        "env",
+        "local.env",
+        "environment.json",
+        "auth.json",
+        "credentials.json",
+        "credentials.jsonc",
+        "secrets.json",
+        "secrets.jsonc",
+        "tokens.txt",
+        "tokens.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "opencode.json",
+        "opencode.jsonc",
+        "harness.config.json",
+        "harness.config.jsonc",
+        "config.json",
+        "config.jsonc",
+        "settings.json",
+        "appsettings.json",
+        "notes.txt",
+        "generic.txt",
+    }
+)
+_STRICT_ORIGIN_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./+=-])[A-Za-z0-9_./+=-]{10,}(?![A-Za-z0-9_./+=-])"
+)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 _KEYWORD_STOPVALUES = {
     "true",
@@ -331,6 +387,49 @@ _KEYWORD_STOPVALUES = {
     "redacted",
 }
 _KEYWORD_STOP_PREFIXES = ("[SEC_", "$", "{", "%", "<")
+_PATHLIKE_VALUE_RE = re.compile(
+    r"(?i)^(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+"
+    r"\.(?:jsonc?|txt|md|rst|py|js|jsx|ts|tsx|log|toml|ya?ml|env|ini|cfg|conf|"
+    r"key|pem|pfx|db|sqlite3?|csv|xml|html?|css|sh|ps1|bat|cmd|lock)$"
+)
+_NEUTRAL_ASSIGN_RE = re.compile(
+    r"""(?ix)
+    (?<![A-Za-z0-9_])
+    (?P<keyword>value|note|other)
+    (?![A-Za-z0-9_])
+    \s*[:=]\s*
+    (?:
+        "(?P<dquoted>[^"\r\n]{6,})"
+      | '(?P<squoted>[^'\r\n]{6,})'
+      | (?P<value>[^\s"',;<>()\[\]{}]{6,})
+    )
+    """
+)
+
+
+def _looks_like_path_value(value: str) -> bool:
+    return _PATHLIKE_VALUE_RE.fullmatch(str(value or "").strip()) is not None
+
+
+def _looks_like_low_entropy_token(value: str) -> bool:
+    text = str(value or "").strip()
+    if len(text) < 12 or len(text) > 128:
+        return False
+    if any(ch.isspace() for ch in text):
+        return False
+    if _looks_like_path_value(text):
+        return False
+    if text.lower() in _KEYWORD_STOPVALUES:
+        return False
+    if text.startswith(_KEYWORD_STOP_PREFIXES):
+        return False
+    if not all(ch.isalnum() or ch in "_-./+=" for ch in text):
+        return False
+    if len(set(text)) <= 2:
+        return True
+    letters = sum(1 for ch in text if ch.isalpha())
+    digits = sum(1 for ch in text if ch.isdigit())
+    return letters >= 2 and digits >= 2 and shannon_entropy(text) < 3.8
 
 
 def _normalize_json_key(key: str) -> str:
@@ -755,6 +854,121 @@ def _canonical_path(path: str | os.PathLike[str]) -> str:
     return os.path.normcase(resolved)
 
 
+def _is_sensitive_origin(origin: str | None) -> bool:
+    if not origin:
+        return False
+    normalized = normalize_origin = str(origin).replace("\\", "/")
+    parts = [part.lower() for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    basename = parts[-1]
+    if basename in _SENSITIVE_ORIGIN_NAMES:
+        return True
+    if basename.startswith(".env"):
+        return True
+    if len(parts) >= 2 and parts[-2] == ".git" and basename == "config":
+        return True
+    if ".delta_harness" in parts:
+        return True
+    return False
+
+
+def _decode_escapes_with_maps(
+    text: str,
+) -> tuple[str, list[int], list[int]] | None:
+    """Decode ``\\uXXXX``/``\\xHH``/``%XX``/``%uXXXX`` while tracking offsets."""
+    lowered = text.lower()
+    if "\\u" not in lowered and "\\x" not in lowered and "%" not in text:
+        return None
+    decoded: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    changed = False
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        consumed = 0
+        decoded_char: str | None = None
+        if ch == "\\" and index + 1 < length:
+            marker = text[index + 1]
+            if marker in ("u", "U") and index + 5 < length:
+                digits = text[index + 2 : index + 6]
+                if all(c in _HEX_DIGITS for c in digits):
+                    try:
+                        decoded_char = chr(int(digits, 16))
+                        consumed = 6
+                    except ValueError:
+                        decoded_char = None
+            elif marker in ("x", "X") and index + 3 < length:
+                digits = text[index + 2 : index + 4]
+                if all(c in _HEX_DIGITS for c in digits):
+                    try:
+                        decoded_char = chr(int(digits, 16))
+                        consumed = 4
+                    except ValueError:
+                        decoded_char = None
+            elif marker == "\\":
+                if (
+                    index + 7 < length
+                    and text[index + 2] in ("u", "U")
+                    and all(c in _HEX_DIGITS for c in text[index + 3 : index + 7])
+                ):
+                    try:
+                        decoded_char = chr(int(text[index + 3 : index + 7], 16))
+                        consumed = 7
+                    except ValueError:
+                        decoded_char = None
+                elif (
+                    index + 5 < length
+                    and text[index + 2] in ("x", "X")
+                    and all(c in _HEX_DIGITS for c in text[index + 3 : index + 5])
+                ):
+                    try:
+                        decoded_char = chr(int(text[index + 3 : index + 5], 16))
+                        consumed = 5
+                    except ValueError:
+                        decoded_char = None
+                if decoded_char is None and consumed == 0:
+                    decoded_char = "\\"
+                    consumed = 2
+            if decoded_char is None and consumed == 0:
+                decoded_char = ch
+                consumed = 1
+        elif ch == "%":
+            if index + 5 < length and text[index + 1] in ("u", "U"):
+                digits = text[index + 2 : index + 6]
+                if all(c in _HEX_DIGITS for c in digits):
+                    try:
+                        decoded_char = chr(int(digits, 16))
+                        consumed = 6
+                    except ValueError:
+                        decoded_char = None
+            if decoded_char is None and index + 2 < length:
+                digits = text[index + 1 : index + 3]
+                if all(c in _HEX_DIGITS for c in digits):
+                    try:
+                        decoded_char = chr(int(digits, 16))
+                        consumed = 3
+                    except ValueError:
+                        decoded_char = None
+            if decoded_char is None:
+                decoded_char = ch
+                consumed = 1
+        else:
+            decoded_char = ch
+            consumed = 1
+        if consumed > 1 and decoded_char != text[index : index + consumed]:
+            changed = True
+        decoded.append(decoded_char or "")
+        starts.append(index)
+        ends.append(index + consumed)
+        index += consumed
+    if not changed:
+        return None
+    return "".join(decoded), starts, ends
+
+
 class LocalTokenVault:
     """Session-local mapping of secrets to ``[SEC_XX]`` handles."""
 
@@ -766,7 +980,7 @@ class LocalTokenVault:
         redact_entropy_min_hex: float = 3.0,
         redact_entropy_min_base64: float = 4.5,
         hex_min_length: int = 16,
-        base64_min_length: int = 20,
+        base64_min_length: int = 16,
         include_repo_git_shas: bool = True,
         include_lockfile_hashes: bool = True,
         custom_patterns_file: str | os.PathLike[str] | None = None,
@@ -867,6 +1081,62 @@ class LocalTokenVault:
     def is_allowlisted(self, value: str) -> bool:
         return value in self._allowlist_exact or value.lower() in self._allowlist_lower
 
+    def _prefix_spans(self, text: str) -> list[tuple[int, int, int]]:
+        spans: list[tuple[int, int, int]] = []
+        for pattern, markers in zip(_PREFIX_PATTERNS, _PREFIX_MARKERS):
+            if not any(marker in text for marker in markers):
+                continue
+            for match in pattern.finditer(text):
+                if match.start() == match.end():
+                    continue
+                spans.append((match.start(), match.end(), 3))
+        return spans
+
+    def _entropy_spans(self, text: str) -> list[tuple[int, int, int]]:
+        spans: list[tuple[int, int, int]] = []
+        for match in _HEX_CANDIDATE_RE.finditer(text):
+            value = match.group(0)
+            if len(value) < self._hex_min_length:
+                continue
+            # Router request IDs (``req-<uuid4 hex>``) are correlation handles,
+            # not secrets; keep them stable unless a registered secret matches
+            # (registered spans above still win). Same-hex content elsewhere
+            # remains redacted.
+            if (
+                len(value) == 32
+                and match.start() >= 4
+                and text[match.start() - 4 : match.start()].lower() == "req-"
+            ):
+                continue
+            if shannon_entropy(value) < self._hex_entropy_min:
+                continue
+            spans.append((match.start(), match.end(), 1))
+        for match in _BASE64_CANDIDATE_RE.finditer(text):
+            value = match.group(0)
+            raw_value = value.rstrip("=")
+            length = len(raw_value)
+            if length < self._base64_min_length:
+                continue
+            entropy = shannon_entropy(raw_value)
+            if length <= 22:
+                # 16-22 char tokens are common real API-key lengths.  Accept
+                # high-ish entropy candidates with mixed character classes,
+                # while keeping ordinary English words (lower entropy) safe.
+                if entropy < min(self._base64_entropy_min, 3.95):
+                    continue
+                has_lower = any(ch.islower() for ch in raw_value)
+                has_upper = any(ch.isupper() for ch in raw_value)
+                has_digit = any(ch.isdigit() for ch in raw_value)
+                classes = int(has_lower) + int(has_upper) + int(has_digit)
+                if classes < 3 and not (
+                    entropy >= 4.2 and (has_digit or (has_lower and has_upper))
+                ):
+                    continue
+            elif entropy < self._base64_entropy_min:
+                continue
+            spans.append((match.start(), match.end(), 1))
+        return spans
+
     # --- Scrubbing ---------------------------------------------------------
 
     def register_secret(
@@ -923,11 +1193,23 @@ class LocalTokenVault:
             for match in _CREDENTIAL_URL_RE.finditer(cleaned):
                 candidates.append((match.start("password"), match.end("password"), 4))
 
-        for pattern, markers in zip(_PREFIX_PATTERNS, _PREFIX_MARKERS):
-            if not any(marker in cleaned for marker in markers):
-                continue
-            for match in pattern.finditer(cleaned):
-                candidates.append((match.start(), match.end(), 3))
+        candidates.extend(self._prefix_spans(cleaned))
+
+        # Also detect secrets written with Unicode/hex/percent escapes such as
+        # ``\u0067hp_...`` or ``\u0073\u006b-...`` and map the redacted span
+        # back to the raw escaped form so no prefix fragments remain.
+        decoded = _decode_escapes_with_maps(cleaned)
+        if decoded is not None:
+            decoded_text, starts, ends = decoded
+            for start, end, priority in (
+                self._prefix_spans(decoded_text) + self._entropy_spans(decoded_text)
+            ):
+                if start >= len(starts) or end <= start:
+                    continue
+                raw_start = starts[start]
+                raw_end = ends[min(end - 1, len(ends) - 1)]
+                if raw_end > raw_start:
+                    candidates.append((raw_start, raw_end, priority))
 
         # Prefilters below use an exact substring check only for ASCII text.
         # Non-ASCII text keeps the original regex scan because ``re.IGNORECASE``
@@ -958,6 +1240,8 @@ class LocalTokenVault:
                     continue
                 if value.startswith(_KEYWORD_STOP_PREFIXES):
                     continue
+                if _looks_like_path_value(value):
+                    continue
                 candidates.append((start, end, 2))
 
         if ascii_lower is None or any(
@@ -979,35 +1263,52 @@ class LocalTokenVault:
                     continue
                 if value.startswith(_KEYWORD_STOP_PREFIXES):
                     continue
+                if _looks_like_path_value(value):
+                    continue
+                candidates.append((start, end, 2))
+
+        if ascii_lower is None or any(
+            stem in ascii_lower for stem in ("value", "note", "other")
+        ):
+            for match in _NEUTRAL_ASSIGN_RE.finditer(cleaned):
+                if match.group("dquoted") is not None:
+                    start, end = match.span("dquoted")
+                    value = match.group("dquoted")
+                elif match.group("squoted") is not None:
+                    start, end = match.span("squoted")
+                    value = match.group("squoted")
+                else:
+                    start, end = match.span("value")
+                    value = match.group("value")
+                if not _looks_like_low_entropy_token(value):
+                    continue
                 candidates.append((start, end, 2))
 
         _collect_json_candidates(cleaned, candidates)
 
-        for match in _HEX_CANDIDATE_RE.finditer(cleaned):
-            value = match.group(0)
-            if len(value) < self._hex_min_length:
-                continue
-            # Router request IDs (``req-<uuid4 hex>``) are correlation handles,
-            # not secrets; keep them stable unless a registered secret matches
-            # (registered spans above still win). Same-hex content elsewhere
-            # remains redacted.
-            if (
-                len(value) == 32
-                and match.start() >= 4
-                and cleaned[match.start() - 4 : match.start()].lower() == "req-"
-            ):
-                continue
-            if shannon_entropy(value) < self._hex_entropy_min:
-                continue
-            candidates.append((match.start(), match.end(), 1))
+        candidates.extend(self._entropy_spans(cleaned))
 
-        for match in _BASE64_CANDIDATE_RE.finditer(cleaned):
-            value = match.group(0)
-            if len(value.rstrip("=")) < self._base64_min_length:
-                continue
-            if shannon_entropy(value.rstrip("=")) < self._base64_entropy_min:
-                continue
-            candidates.append((match.start(), match.end(), 1))
+        if _is_sensitive_origin(origin):
+            for match in _STRICT_ORIGIN_TOKEN_RE.finditer(cleaned):
+                start, end = match.span()
+                token = cleaned[start:end]
+                while end > start and cleaned[end - 1] == ".":
+                    end -= 1
+                token = cleaned[start:end]
+                if len(token) < 12 or self.is_allowlisted(token):
+                    continue
+                has_letter = any(ch.isalpha() for ch in token)
+                has_digit = any(ch.isdigit() for ch in token)
+                has_lower = any(ch.islower() for ch in token)
+                has_upper = any(ch.isupper() for ch in token)
+                entropy = shannon_entropy(token)
+                homogeneous = len(set(token)) == 1 and 16 <= len(token) <= 32
+                if (
+                    (has_letter and has_digit)
+                    or (entropy >= 3.8 and (has_digit or (has_lower and has_upper)))
+                    or homogeneous
+                ):
+                    candidates.append((start, end, 2))
 
         # Earliest span wins; for equal start prefer priority then length.
         candidates.sort(key=lambda item: (item[0], -item[2], -(item[1] - item[0])))

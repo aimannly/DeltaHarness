@@ -12,6 +12,8 @@ remain responsible for committing/transaction boundaries.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
@@ -93,6 +95,25 @@ def init_ledger_db(db_path: str | Path) -> Path:
         }
         if "provider" not in binding_columns:
             conn.execute("ALTER TABLE lane_bindings ADD COLUMN provider TEXT")
+            changed = True
+        plan_columns = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(plan_artifacts)").fetchall()
+        }
+        if "plan_sha256" not in plan_columns:
+            conn.execute(
+                "ALTER TABLE plan_artifacts "
+                "ADD COLUMN plan_sha256 TEXT NOT NULL DEFAULT ''"
+            )
+            changed = True
+        if "approved_by" not in plan_columns:
+            conn.execute("ALTER TABLE plan_artifacts ADD COLUMN approved_by TEXT")
+            changed = True
+        if "approved_at" not in plan_columns:
+            conn.execute("ALTER TABLE plan_artifacts ADD COLUMN approved_at TEXT")
+            changed = True
+        if "approval_hash" not in plan_columns:
+            conn.execute("ALTER TABLE plan_artifacts ADD COLUMN approval_hash TEXT")
             changed = True
         if changed:
             conn.commit()
@@ -294,6 +315,51 @@ def update_task(
     conn.execute(f"UPDATE tasks SET {', '.join(parts)} WHERE task_id = ?", params)
 
 
+def plan_artifact_hash(
+    plan_markdown: str,
+    target_files_json: str,
+    *,
+    plan_id: str = "",
+    version: int = 0,
+) -> str:
+    """Stable internal hash binding approval to plan content + identity."""
+    payload = json.dumps(
+        {
+            "plan_id": str(plan_id),
+            "version": int(version),
+            "plan_markdown": str(plan_markdown),
+            "target_files": str(target_files_json),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def plan_approval_hash(
+    *,
+    session_id: str,
+    plan_id: str,
+    version: int,
+    plan_sha256: str,
+    approved_by: str,
+    approved_at: str,
+) -> str:
+    payload = json.dumps(
+        {
+            "session_id": str(session_id),
+            "plan_id": str(plan_id),
+            "version": int(version),
+            "plan_sha256": str(plan_sha256),
+            "approved_by": str(approved_by),
+            "approved_at": str(approved_at),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def update_plan_artifact_status(
     conn: sqlite3.Connection,
     *,
@@ -308,6 +374,47 @@ def update_plan_artifact_status(
         "WHERE session_id = ? AND plan_id = ? AND version = ?",
         (status, session_id, plan_id, int(version)),
     )
+
+
+def approve_plan_artifact(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    plan_id: str,
+    version: int,
+    plan_sha256: str,
+    approved_by: str,
+    approved_at: str,
+) -> str:
+    """Record explicit approval provenance + content-hash binding.
+
+    The approval hash is an internal tamper-evidence marker for local audit,
+    not a cryptographic user signature.
+    """
+    approval_hash = plan_approval_hash(
+        session_id=session_id,
+        plan_id=plan_id,
+        version=version,
+        plan_sha256=plan_sha256,
+        approved_by=approved_by,
+        approved_at=approved_at,
+    )
+    conn.execute(
+        "UPDATE plan_artifacts SET status = 'approved', plan_sha256 = ?, "
+        "approved_by = ?, approved_at = ?, approval_hash = ?, "
+        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+        "WHERE session_id = ? AND plan_id = ? AND version = ?",
+        (
+            plan_sha256,
+            approved_by,
+            approved_at,
+            approval_hash,
+            session_id,
+            plan_id,
+            int(version),
+        ),
+    )
+    return approval_hash
 
 
 def update_plan_artifact_feedback(
@@ -600,24 +707,37 @@ def insert_plan_artifact(
     user_feedback_scrubbed: ScrubbedText | None = None,
     token_estimate: int = 0,
     task_id: str | None = None,
+    plan_sha256: str | None = None,
 ) -> None:
+    target_text = _scrubbed(target_files_json, "target_files_json")
+    plan_text = _scrubbed(plan_markdown_scrubbed, "plan_markdown_scrubbed")
+    feedback_text = _scrubbed_optional(
+        user_feedback_scrubbed, "user_feedback_scrubbed"
+    )
+    content_hash = plan_sha256 or plan_artifact_hash(
+        plan_text,
+        target_text,
+        plan_id=plan_id,
+        version=version,
+    )
     conn.execute(
         "INSERT INTO plan_artifacts "
         "(plan_id, session_id, version, planner_model, status, "
         "target_files_json, plan_markdown_scrubbed, user_feedback_scrubbed, "
-        "token_estimate, task_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "token_estimate, task_id, plan_sha256) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             plan_id,
             session_id,
             version,
             planner_model,
             status,
-            _scrubbed(target_files_json, "target_files_json"),
-            _scrubbed(plan_markdown_scrubbed, "plan_markdown_scrubbed"),
-            _scrubbed_optional(user_feedback_scrubbed, "user_feedback_scrubbed"),
+            target_text,
+            plan_text,
+            feedback_text,
             token_estimate,
             task_id,
+            content_hash,
         ),
     )
 

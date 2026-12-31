@@ -70,6 +70,7 @@
   },
   "planner_executor": {
     "require_plan_approval": true,
+    "require_build_confirmation": false,
     "max_plan_tokens": 800,
     "escalate_after_same_error": 2,
     "max_escalations": 2,

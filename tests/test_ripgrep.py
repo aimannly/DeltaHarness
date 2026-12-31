@@ -392,8 +392,10 @@ def test_ripgrep_does_not_follow_symlink_or_junction_outside_workspace(
             config=make_config(),
             workspace=workspace,
         )
-        assert result == ""
         assert "must not appear" not in result
+        assert result.strip() == (
+            "... [path_guard] skipped 2 denied/protected path(s)"
+        )
     finally:
         for link in cleanup:
             _remove_link(link)

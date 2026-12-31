@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import IO, Any
 from urllib.parse import unquote
 
-from delta_harness.auth import api_key_ref_kind
 from delta_harness.config import find_config, load_raw_config
 
 __all__ = [
@@ -32,6 +31,7 @@ __all__ = [
     "PathGuardError",
     "canonicalize",
     "open_verified",
+    "validate_raw_path",
 ]
 
 DEFAULT_DENY_PATTERNS: tuple[str, ...] = (
@@ -48,6 +48,83 @@ DEFAULT_DENY_PATTERNS: tuple[str, ...] = (
     "**/*.tfstate*",
 )
 
+# Built-in secret/config names that are always denied for read/write/delete,
+# even when the project supplies a custom ``guard.deny_paths`` list.  These
+# cover the sensitive file classes reported in the v0.5 security matrix.
+BUILTIN_DENY_PATTERNS: tuple[str, ...] = (
+    "**/env",
+    "**/*.env",
+    "**/local.env",
+    "**/environment.json",
+    "**/id_rsa",
+    "**/id_rsa.*",
+    "**/id_ed25519",
+    "**/id_ed25519.*",
+    "**/id_ecdsa",
+    "**/id_ecdsa.*",
+    "**/id_dsa",
+    "**/id_dsa.*",
+    "**/credentials.json",
+    "**/credentials.jsonc",
+    "**/secrets.json",
+    "**/secrets.jsonc",
+    "**/tokens.txt",
+    "**/tokens.json",
+)
+
+# Sensitive config-like files: reading requires confirmation unless the file
+# contains a literal credential (then it is denied), writing requires
+# confirmation, and deleting still asks for confirmation.
+SENSITIVE_CONFIG_NAMES: frozenset[str] = frozenset(
+    {
+        "config.json",
+        "config.jsonc",
+        "settings.json",
+        "appsettings.json",
+        "opencode.json",
+        "opencode.jsonc",
+    }
+)
+
+# Files that are always denied for writes (and deletes via the write policy).
+SENSITIVE_CONFIG_NEVER_WRITE: tuple[str, ...] = (
+    "**/opencode.json",
+    "**/opencode.jsonc",
+)
+
+# Basenames whose origin should use fail-closed redaction inside the vault
+# (including low-entropy token-like values) because they commonly hold
+# credentials or test fixtures with secret values.
+SENSITIVE_ORIGIN_NAMES: frozenset[str] = frozenset(
+    {
+        "env",
+        "local.env",
+        "environment.json",
+        "auth.json",
+        "credentials.json",
+        "credentials.jsonc",
+        "secrets.json",
+        "secrets.jsonc",
+        "tokens.txt",
+        "tokens.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "opencode.json",
+        "opencode.jsonc",
+        "harness.config.json",
+        "harness.config.jsonc",
+        "config.json",
+        "config.jsonc",
+        "settings.json",
+        "appsettings.json",
+        ".git/config",
+        "notes.txt",
+        "generic.txt",
+    }
+)
+
 NEVER_WRITE_PATTERNS: tuple[str, ...] = (
     "harness.config.json",
     "**/harness.config.json",
@@ -59,6 +136,7 @@ NEVER_WRITE_PATTERNS: tuple[str, ...] = (
     "**/.delta_harness/**",
     "auth.json",
     "**/auth.json",
+    *SENSITIVE_CONFIG_NEVER_WRITE,
 )
 
 PROTECTED_PATTERNS: tuple[str, ...] = (
@@ -92,6 +170,14 @@ PROTECTED_PATTERNS: tuple[str, ...] = (
     "**/package.json",
     "pyproject.toml",
     "**/pyproject.toml",
+    "config.json",
+    "**/config.json",
+    "config.jsonc",
+    "**/config.jsonc",
+    "settings.json",
+    "**/settings.json",
+    "appsettings.json",
+    "**/appsettings.json",
 )
 
 _SHORT_NAME_RE = re.compile(r"~\d+(?:\.|$)")
@@ -152,6 +238,14 @@ def _validate_raw_path(raw: str) -> str | None:
     if os.name == "nt" and _has_windows_short_alias(raw):
         return "short_name_8_3"
     return None
+
+
+def validate_raw_path(path: str | os.PathLike[str]) -> str | None:
+    """Public raw-path validator used before any normalization (delete tool)."""
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raise TypeError("path must be str or os.PathLike[str]")
+    return _validate_raw_path(raw)
 
 
 def _has_windows_short_alias(raw: str) -> bool:
@@ -241,27 +335,67 @@ def _match_patterns(
     return None
 
 
+def _is_literal_config_value(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    if lowered.startswith(("{env:", "{auth:", "[sec_", "$", "%")):
+        return False
+    if lowered in {
+        "true",
+        "false",
+        "null",
+        "none",
+        "undefined",
+        "changeme",
+        "placeholder",
+        "redacted",
+    }:
+        return False
+    return True
+
+
 def _config_file_has_literal_key(canonical: str) -> bool:
+    """Return True when a JSON/JSONC config contains a literal secret value.
+
+    Reused for ``harness.config.*`` and generic sensitive JSON/JSONC configs:
+    recursively inspects mappings/lists for secret-like keys (``api_key``,
+    ``token``, ``password``, ``credentials``...) whose value is a literal
+    string rather than an ``{env:...}``/``{auth:...}`` reference or vault
+    placeholder.
+    """
     try:
         data = load_raw_config(canonical)
     except Exception:
         return False
-    containers: list[Mapping[str, Any]] = []
-    if isinstance(data, Mapping):
-        containers.append(data)
-        providers = data.get("providers")
-        if isinstance(providers, Mapping):
-            for entry in providers.values():
-                if isinstance(entry, Mapping):
-                    containers.append(entry)
-        gateway = data.get("gateway")
-        if isinstance(gateway, Mapping):
-            containers.append(gateway)
-    for container in containers:
-        ref = container.get("api_key")
-        if ref is not None and api_key_ref_kind(ref) == "literal":
-            return True
-    return False
+    try:
+        from delta_harness.compiler.vault import _is_sensitive_json_key
+    except Exception:  # pragma: no cover - defensive
+        _is_sensitive_json_key = lambda key: key.lower() in {  # type: ignore[assignment]
+            "api_key",
+            "token",
+            "secret",
+            "password",
+            "credentials",
+        }
+
+    def walk(node: Any) -> bool:
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                if isinstance(key, str) and _is_sensitive_json_key(key):
+                    if _is_literal_config_value(value):
+                        return True
+                if walk(value):
+                    return True
+            return False
+        if isinstance(node, (list, tuple)):
+            return any(walk(item) for item in node)
+        return False
+
+    return walk(data)
 
 
 @dataclass(frozen=True)
@@ -314,8 +448,11 @@ class PathGuard:
                 configured = guard_cfg.get("deny_paths")
                 if configured is not None:
                     deny_paths = configured
-        self._deny_patterns = tuple(
+        configured_deny = tuple(
             deny_paths if deny_paths is not None else DEFAULT_DENY_PATTERNS
+        )
+        self._deny_patterns = tuple(
+            dict.fromkeys((*configured_deny, *BUILTIN_DENY_PATTERNS))
         )
         self._protected_patterns = tuple(
             protected_patterns
@@ -391,6 +528,7 @@ class PathGuard:
         normalized_canonical = normalize_for_guard(canonical)
         parts = [part for part in normalized_canonical.replace("\\", "/").split("/") if part]
         basename = (parts[-1] if parts else "").lower()
+        lower_parts = [part.lower() for part in parts]
         if operation == "read":
             if basename == "auth.json":
                 return PathCheckResult(
@@ -407,7 +545,30 @@ class PathGuard:
                         decision="deny",
                         reason="config_contains_key",
                     )
-            if any(part.lower() == ".delta_harness" for part in parts[:-1]):
+            if basename in SENSITIVE_CONFIG_NAMES:
+                if _config_file_has_literal_key(canonical):
+                    return PathCheckResult(
+                        canonical_path=canonical,
+                        operation=operation,
+                        decision="deny",
+                        reason="config_contains_key",
+                    )
+                return PathCheckResult(
+                    canonical_path=canonical,
+                    operation=operation,
+                    decision="confirm",
+                    reason="sensitive_config",
+                    matched_pattern=basename,
+                )
+            if any(part == ".git" for part in lower_parts):
+                return PathCheckResult(
+                    canonical_path=canonical,
+                    operation=operation,
+                    decision="confirm",
+                    reason="protected_path",
+                    matched_pattern=".git",
+                )
+            if any(part == ".delta_harness" for part in lower_parts):
                 if (
                     basename == "auth.json"
                     or basename.endswith(
@@ -434,6 +595,13 @@ class PathGuard:
                         decision="deny",
                         reason="delta_harness_sensitive",
                     )
+                return PathCheckResult(
+                    canonical_path=canonical,
+                    operation=operation,
+                    decision="confirm",
+                    reason="delta_harness_read",
+                    matched_pattern=".delta_harness",
+                )
 
         matched = _match_patterns(
             self._deny_patterns, canonical, self._root_canonical
@@ -458,6 +626,16 @@ class PathGuard:
                     decision="deny",
                     reason="never_write",
                     matched_pattern=matched,
+                )
+            if basename in SENSITIVE_CONFIG_NAMES and _config_file_has_literal_key(
+                canonical
+            ):
+                return PathCheckResult(
+                    canonical_path=canonical,
+                    operation=operation,
+                    decision="deny",
+                    reason="config_contains_key",
+                    matched_pattern=basename,
                 )
             matched = _match_patterns(
                 self._protected_patterns, canonical, self._root_canonical

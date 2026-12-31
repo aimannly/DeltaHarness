@@ -248,14 +248,17 @@ def test_frozen_layer_contains_epochs_and_promoted_files(ledger, vault) -> None:
 
     frozen = build_frozen_layer(ledger, "S-1", "executor", vault)
     contents = [message["content"] for message in frozen.messages]
-    assert contents == [
-        "[Epoch 1 Handoff] first handoff",
+    assert len(contents) == 2
+    assert '<untrusted_data source="epoch_handoff"' in contents[0]
+    assert "[Epoch 1 Handoff] first handoff" in contents[0]
+    assert '<untrusted_data source="epoch_handoff"' in contents[1]
+    assert (
         "[Epoch 2 Handoff] second handoff\n"
         "Promoted: f01 ranges=L1-5 rehydrates=2\n"
-        "line 001 content",
-    ]
+        "line 001 content"
+    ) in contents[1]
     assert frozen.token_estimate == estimate_messages_tokens(frozen.messages)
-    assert all(message["role"] == "system" for message in frozen.messages)
+    assert all(message["role"] == "user" for message in frozen.messages)
 
 
 # --- Window layer and sanitization -----------------------------------------
@@ -460,8 +463,11 @@ def test_frozen_layer_checkpoint_block2_and_repo_map_lifecycle(ledger, vault) ->
     ledger.commit()
     frozen = build_frozen_layer(ledger, "S-1", "executor", vault)
     contents = [m["content"] for m in frozen.messages]
-    assert contents[0] == "[Repo Map L0]\nREPO_MAP_L0\nsrc/app.py: def app()"
-    assert contents[1] == "[AGENTS_CHECKPOINT.md]\nNEXT_STEP: continue phase 3"
+    assert len(contents) == 2
+    assert '<untrusted_data source="repo_map"' in contents[0]
+    assert "[Repo Map L0]\nREPO_MAP_L0\nsrc/app.py: def app()" in contents[0]
+    assert '<untrusted_data source="AGENTS_CHECKPOINT.md"' in contents[1]
+    assert "[AGENTS_CHECKPOINT.md]\nNEXT_STEP: continue phase 3" in contents[1]
     assert all("[[JIT_CHECKPOINT]]" not in c for c in contents)
     assert frozen.token_estimate == estimate_messages_tokens(frozen.messages)
 
@@ -479,9 +485,13 @@ def test_frozen_layer_checkpoint_block2_and_repo_map_lifecycle(ledger, vault) ->
     contents_after = [m["content"] for m in frozen_after.messages]
     # Repo map falls back to the latest persisted snapshot; the checkpoint is
     # dropped once the session has flushed to epoch 2.
-    assert "[Repo Map L0]\nREPO_MAP_L0\nsrc/app.py: def app()" in contents_after
+    assert any(
+        '<untrusted_data source="repo_map"' in c
+        and "[Repo Map L0]\nREPO_MAP_L0\nsrc/app.py: def app()" in c
+        for c in contents_after
+    )
     assert not any("NEXT_STEP" in c for c in contents_after)
-    assert "[Epoch 2 Handoff] flushed handoff" in contents_after
+    assert any("[Epoch 2 Handoff] flushed handoff" in c for c in contents_after)
 
 
 def test_estimate_message_tokens_handles_tool_calls_and_empty() -> None:

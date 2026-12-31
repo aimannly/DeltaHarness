@@ -166,8 +166,12 @@ def test_protected_files_need_confirmation_for_write(
     guard: PathGuard, workspace: Path, relative: str
 ) -> None:
     target = workspace / relative
-    # Reads are allowed without confirmation.
-    assert guard.check_read(target).allowed
+    # .git/config now requires confirmation for reads; other protected files
+    # remain readable but writes require confirmation.
+    if relative == ".git/config":
+        assert guard.check_read(target).requires_confirmation
+    else:
+        assert guard.check_read(target).allowed
     result = guard.check_write(target)
     assert result.requires_confirmation
     assert result.reason == "protected_path"

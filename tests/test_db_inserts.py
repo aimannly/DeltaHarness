@@ -419,6 +419,28 @@ def test_lane_binding_and_plan_task_update_helpers(
     db.update_plan_artifact_status(
         ledger, session_id="S-1", plan_id="PLAN-01", version=1, status="approved"
     )
+    plan_row = ledger.execute(
+        "SELECT plan_sha256 FROM plan_artifacts WHERE plan_id = 'PLAN-01'"
+    ).fetchone()
+    assert plan_row["plan_sha256"] == db.plan_artifact_hash(
+        "plan", "[]", plan_id="PLAN-01", version=1
+    )
+    approval_hash = db.approve_plan_artifact(
+        ledger,
+        session_id="S-1",
+        plan_id="PLAN-01",
+        version=1,
+        plan_sha256=plan_row["plan_sha256"],
+        approved_by="test-user",
+        approved_at="2026-01-01T00:00:00.000Z",
+    )
+    plan_row = ledger.execute(
+        "SELECT approved_by, approved_at, approval_hash FROM plan_artifacts "
+        "WHERE plan_id = 'PLAN-01'"
+    ).fetchone()
+    assert plan_row["approved_by"] == "test-user"
+    assert plan_row["approved_at"] == "2026-01-01T00:00:00.000Z"
+    assert plan_row["approval_hash"] == approval_hash
     with pytest.raises(TypeError, match="user_feedback_scrubbed"):
         db.update_plan_artifact_feedback(
             ledger,

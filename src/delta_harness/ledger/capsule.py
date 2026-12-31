@@ -26,7 +26,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from delta_harness.compiler.jit_rules import CHECKPOINT_SNAPSHOT_MARKER
+from delta_harness.compiler.jit_rules import (
+    CHECKPOINT_SNAPSHOT_MARKER,
+    ensure_untrusted_data,
+    wrap_untrusted_data,
+    wrap_untrusted_tool_result,
+)
 from delta_harness.compiler.vault import LocalTokenVault
 
 __all__ = [
@@ -227,6 +232,17 @@ def build_frozen_layer(
     latest_repo_map: str = ""
     checkpoint_messages: list[dict[str, Any]] = []
     handoff_messages: list[dict[str, Any]] = []
+    try:
+        user_turn_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM execution_transcript "
+                "WHERE session_id = ? AND lane = ? AND role = 'user'",
+                (session_id, lane),
+            ).fetchone()[0]
+            or 0
+        )
+    except sqlite3.Error:
+        user_turn_count = 0
     for epoch_num, repo_map_raw, handoff, _flush_reason in epochs:
         if repo_map_raw and str(repo_map_raw).strip():
             latest_repo_map = str(repo_map_raw)
@@ -234,22 +250,35 @@ def build_frozen_layer(
             continue
         handoff_text = str(handoff)
         if handoff_text.startswith(CHECKPOINT_SNAPSHOT_MARKER):
-            # Turn-1 checkpoint lives in Block 2 (init snapshot) and is
-            # dropped automatically after the first epoch flush.
-            if int(epoch_num) == 1 and latest_epoch <= 1:
+            # Turn-1 checkpoint lives in Block 2 (init snapshot) and is only
+            # injected on the first user turn of a session (read-once TTL),
+            # and dropped automatically after the first epoch flush.
+            if (
+                int(epoch_num) == 1
+                and latest_epoch <= 1
+                and user_turn_count <= 1
+            ):
                 content = handoff_text[len(CHECKPOINT_SNAPSHOT_MARKER) :]
                 if content.strip():
                     scrubbed = vault.scrub(content)
                     if scrubbed.text.strip():
                         checkpoint_messages.append(
-                            {"role": "system", "content": scrubbed.text}
+                            {
+                                "role": "user",
+                                "content": ensure_untrusted_data(
+                                    "AGENTS_CHECKPOINT.md", scrubbed.text
+                                ),
+                            }
                         )
             continue
         scrubbed = vault.scrub(handoff_text)
         handoff_messages.append(
             {
-                "role": "system",
-                "content": f"[Epoch {epoch_num} Handoff] {scrubbed.text}",
+                "role": "user",
+                "content": ensure_untrusted_data(
+                    "epoch_handoff",
+                    f"[Epoch {epoch_num} Handoff] {scrubbed.text}",
+                ),
             }
         )
     if latest_repo_map:
@@ -257,8 +286,11 @@ def build_frozen_layer(
         if scrubbed_map.text.strip():
             messages.append(
                 {
-                    "role": "system",
-                    "content": f"[Repo Map L0]\n{scrubbed_map.text}",
+                    "role": "user",
+                    "content": wrap_untrusted_data(
+                        "repo_map",
+                        f"[Repo Map L0]\n{scrubbed_map.text}",
+                    ),
                 }
             )
     messages.extend(checkpoint_messages)
@@ -290,6 +322,43 @@ def _row_to_message(
         return vault.scrub_message(message)
 
     if role == "tool":
+        content = str(content or "")
+        if "<untrusted_tool_result" not in content.lower():
+            # Legacy persisted rows (and structured JSON payloads) are still
+            # labelled untrusted; JSON stays valid JSON with envelope metadata.
+            stripped = content.strip()
+            structured = False
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(stripped)
+                    structured = isinstance(parsed, (dict, list))
+                except (TypeError, ValueError):
+                    structured = False
+            if structured:
+                try:
+                    parsed_content = json.loads(stripped)
+                except (TypeError, ValueError):
+                    parsed_content = None
+                already_marked = isinstance(parsed_content, dict) and isinstance(
+                    parsed_content.get("_untrusted_tool_result"), dict
+                )
+                if not already_marked:
+                    try:
+                        from delta_harness.compiler import jit_rules as _jit
+
+                        marked = _jit.mark_untrusted_tool_result_json(
+                            "tool", str(tool_call_id or ""), content
+                        )
+                    except Exception:
+                        marked = None
+                    if marked is not None:
+                        content = marked
+            else:
+                from delta_harness.compiler import jit_rules as _jit
+
+                content = _jit.wrap_untrusted_tool_result(
+                    "tool", str(tool_call_id or ""), content
+                )
         message: dict[str, Any] = {"role": "tool", "content": content}
         if tool_call_id:
             message["tool_call_id"] = str(tool_call_id)
@@ -309,7 +378,12 @@ def _row_to_message(
             )
         return _scrubbed({"role": "assistant", "content": content})
     if role == "system_jit":
-        return _scrubbed({"role": "system", "content": content})
+        return _scrubbed(
+            {
+                "role": "user",
+                "content": ensure_untrusted_data("jit_rules", content),
+            }
+        )
     return _scrubbed({"role": role, "content": content})
 
 

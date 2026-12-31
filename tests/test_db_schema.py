@@ -426,3 +426,43 @@ def test_task_id_foreign_key_targets_tasks(tmp_path, table: str) -> None:
         assert task_fk[0]["on_delete"].upper() == "SET NULL"
     finally:
         conn.close()
+
+
+def test_ledger_migration_adds_plan_approval_binding_columns(tmp_path) -> None:
+    db_path = tmp_path / "legacy_plan.db"
+    legacy_sql = LEDGER_SCHEMA_PATH.read_text(encoding="utf-8").replace(
+        "    plan_sha256 TEXT NOT NULL DEFAULT '',\n"
+        "    approved_by TEXT,\n"
+        "    approved_at TEXT,\n"
+        "    approval_hash TEXT,\n",
+        "",
+    )
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(legacy_sql)
+        before = {
+            row[1] for row in conn.execute("PRAGMA table_info(plan_artifacts)")
+        }
+        assert "plan_sha256" not in before
+        assert "approved_by" not in before
+        assert "approved_at" not in before
+        assert "approval_hash" not in before
+    finally:
+        conn.close()
+
+    init_ledger_db(db_path)
+    init_ledger_db(db_path)
+    conn = connect(db_path)
+    try:
+        columns = {
+            row["name"]: row
+            for row in conn.execute("PRAGMA table_info(plan_artifacts)")
+        }
+        assert columns["plan_sha256"]["type"] == "TEXT"
+        assert columns["plan_sha256"]["notnull"] == 1
+        assert columns["plan_sha256"]["dflt_value"] == "''"
+        assert columns["approved_by"]["type"] == "TEXT"
+        assert columns["approved_at"]["type"] == "TEXT"
+        assert columns["approval_hash"]["type"] == "TEXT"
+    finally:
+        conn.close()

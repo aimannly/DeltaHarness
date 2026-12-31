@@ -333,7 +333,9 @@ def test_fr16_fr17_fr20_use_same_schema_aware_estimate(tmp_path: Path) -> None:
 def make_guard(tmp_path: Path) -> Any:
     from delta_harness.guard import BudgetGuard
 
-    return BudgetGuard(load_config(CONFIG_PATH), usage_db_path=None)
+    cfg = load_config(CONFIG_PATH)
+    cfg.setdefault("runtime", {})["global_usage_db"] = None
+    return BudgetGuard(cfg, usage_db_path=None)
 
 
 def test_budget_warnings_fire_once_at_50_and_80_task(tmp_path: Path) -> None:

@@ -718,8 +718,18 @@ def test_sec31_delta_harness_sensitive_reads_denied_after_normalization(
         vault=vault,
         config=cfg,
         workspace=ws,
+        confirm_fn=_always_yes,
     )
     assert "ARTIFACT-NOTE" in allowed
+    with pytest.raises(ToolDenied):
+        read_file(
+            ".delta_harness/checkpoint.txt",
+            guard=guard,
+            vault=vault,
+            config=cfg,
+            workspace=ws,
+            confirm_fn=lambda _prompt: False,
+        )
     with pytest.raises(ToolDenied):
         write_file(
             ".delta_harness/checkpoint.txt",

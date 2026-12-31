@@ -115,6 +115,33 @@ def _normalized_resolver_addresses(result: Any) -> list[str]:
     return addresses
 
 
+def _host_has_digits_or_hex_labels(host: str) -> bool:
+    return all(
+        re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)", label) is not None
+        for label in host.split(".")
+    )
+
+
+def _is_noncanonical_ipv4_host(host: str) -> bool:
+    """Detect integer/hex/octal/short IPv4 forms before DNS resolution."""
+    if not host:
+        return False
+    if "%" in host:
+        return True
+    if ":" in host:
+        return False
+    labels = host.split(".")
+    if not (1 <= len(labels) <= 4):
+        return False
+    if not _host_has_digits_or_hex_labels(host):
+        return False
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return True
+    return False
+
+
 def _validate_web_url_parts(
     url: str,
 ) -> tuple[str, Any, str, int | None, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
@@ -152,6 +179,11 @@ def _validate_web_url_parts(
     if host == "localhost" or host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
         raise ToolError(
             f"local or internal host is not allowed: {host}", code="url_not_allowed"
+        )
+    if _is_noncanonical_ipv4_host(host):
+        raise ToolError(
+            f"non-canonical IP address is not allowed: {host}",
+            code="url_not_allowed",
         )
     try:
         literal_ip = ipaddress.ip_address(host)

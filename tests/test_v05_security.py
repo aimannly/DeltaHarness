@@ -661,20 +661,26 @@ def test_read_file_read_zoom_and_ripgrep_reject_literal_config_and_auth_json(
             )
         assert exc_rg.value.code == "path_denied"
 
-    assert ripgrep(
+    filtered = ripgrep(
         "literal-tool-secret",
         guard=guard,
         vault=vault,
         config=load_config(CONFIG_PATH),
         workspace=workspace,
-    ) == ""
-    assert ripgrep(
+    )
+    assert "literal-tool-secret" not in filtered
+    assert "[path_guard] skipped" in filtered
+    assert "denied/protected path(s)" in filtered
+    needle_result = ripgrep(
         "NEEDLE",
         guard=guard,
         vault=vault,
         config=load_config(CONFIG_PATH),
         workspace=workspace,
-    ).strip() == "visible.py:1:NEEDLE = 1"
+    )
+    assert "visible.py:1:NEEDLE = 1" in needle_result
+    assert "NEEDLE" not in needle_result.replace("visible.py:1:NEEDLE = 1", "")
+    assert "skipped" in needle_result
     # rg backend re-checks the guard as well, so a widened file list still
     # cannot leak guarded files.
     assert ripgrep_mod._rg_search(

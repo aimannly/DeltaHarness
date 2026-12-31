@@ -27,6 +27,8 @@ from delta_harness.tools.ast_zoom import (
     zoom_source,
 )
 from delta_harness.tools.base import (
+    ConfirmFn,
+    ToolConfirmationDenied,
     ToolDenied,
     ToolError,
     ephemeral_ledger,
@@ -39,7 +41,12 @@ from delta_harness.tools.files import (
     _resolve,
     _vault_or_default,
 )
-from delta_harness.tools.path_guard import PathDenied, PathGuard, open_verified
+from delta_harness.tools.path_guard import (
+    PathConfirmationRequired,
+    PathDenied,
+    PathGuard,
+    open_verified,
+)
 
 __all__ = ["read_zoom", "zoom_source"]
 
@@ -105,6 +112,7 @@ def read_zoom(
     session_id: str = "session-1",
     config: Mapping[str, Any] | None = None,
     workspace: str | os.PathLike[str] | None = None,
+    confirm_fn: ConfirmFn | None = None,
     epoch_number: int = 1,
     lane: str = "executor",
     turn_id: int | None = None,
@@ -134,12 +142,21 @@ def read_zoom(
     guard = _guard_or_default(guard, workspace, cfg)
     vault = _vault_or_default(vault)
     target = _resolve(path, workspace)
-    _check_read(target, guard)
+    confirmed = _check_read(
+        target,
+        guard,
+        summary=f"read_zoom {path}",
+        confirm_fn=confirm_fn,
+    )
     try:
-        with open_verified(target, "r", guard=guard, operation="read") as handle:
+        with open_verified(
+            target, "r", guard=guard, operation="read", confirmed=confirmed
+        ) as handle:
             raw_content = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
+    except PathConfirmationRequired as exc:
+        raise ToolConfirmationDenied(str(exc)) from exc
     except UnicodeDecodeError as exc:
         raise ToolError(
             f"cannot decode {target} as UTF-8: {exc}", code="read_error"

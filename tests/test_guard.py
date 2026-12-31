@@ -29,7 +29,9 @@ CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.jso
 
 
 def make_config() -> dict:
-    return load_config(CONFIG_PATH)
+    cfg = load_config(CONFIG_PATH)
+    cfg.setdefault("runtime", {})["global_usage_db"] = None
+    return cfg
 
 
 def make_usage_db(path: Path) -> Path:

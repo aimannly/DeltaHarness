@@ -35,7 +35,7 @@ def default_confirm(prompt: str) -> bool:
     try:
         print(prompt, flush=True)
         answer = input("Continue? [y/N]: ")
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt, OSError):
         return False
     return answer.strip().lower() in {"y", "yes"}
 

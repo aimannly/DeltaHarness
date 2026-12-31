@@ -27,6 +27,7 @@ from delta_harness.compiler.vault import LocalTokenVault
 from delta_harness.procenv import clean_env
 from delta_harness.tools import receipts
 from delta_harness.tools.base import (
+    ConfirmFn,
     ToolDenied,
     ToolError,
     ephemeral_ledger,
@@ -99,7 +100,7 @@ def _allowed_file(
         return False
     if not _matches_glob(rel, glob_pattern):
         return False
-    return not guard.check(path, operation="read").denied
+    return guard.check(path, operation="read").allowed
 
 
 def _discover_files(
@@ -109,12 +110,13 @@ def _discover_files(
     base_root: Path,
     ignore_patterns: Sequence[str],
     glob_pattern: str | None,
-) -> list[Path]:
+) -> tuple[list[Path], int]:
+    skipped = 0
     if not target.exists():
         raise ToolError(f"search path does not exist: {target}", code="path_not_found")
     if target.is_file():
         if _is_link_like(target):
-            return []
+            return [], 0
         if _allowed_file(
             target,
             guard=guard,
@@ -122,19 +124,19 @@ def _discover_files(
             ignore_patterns=ignore_patterns,
             glob_pattern=glob_pattern,
         ):
-            return [target]
-        return []
+            return [target], 0
+        return [], 0
     if not target.is_dir():
         raise ToolError(
             f"search path is not a file or directory: {target}",
             code="invalid_arguments",
         )
     if _is_link_like(target):
-        return []
+        return [], 0
     if is_watched_ignored(
         _relative_display(target, base_root), ignore_patterns
     ):
-        return []
+        return [], 0
 
     discovered: list[Path] = []
     for current, dirs, names in os.walk(target, topdown=True, followlinks=False):
@@ -146,8 +148,12 @@ def _discover_files(
                 continue
             rel = _relative_display(child, base_root)
             if is_watched_ignored(rel, ignore_patterns):
+                if not guard.check(child, operation="read").allowed:
+                    skipped += 1
                 continue
-            if guard.check(child, operation="read").denied:
+            decision = guard.check(child, operation="read")
+            if not decision.allowed:
+                skipped += 1
                 continue
             kept_dirs.append(name)
         dirs[:] = kept_dirs
@@ -155,16 +161,20 @@ def _discover_files(
             child = current_path / name
             if _is_link_like(child) or not child.is_file():
                 continue
-            if _allowed_file(
-                child,
-                guard=guard,
-                base_root=base_root,
-                ignore_patterns=ignore_patterns,
-                glob_pattern=glob_pattern,
-            ):
-                discovered.append(child)
+            rel = _relative_display(child, base_root)
+            if is_watched_ignored(rel, ignore_patterns):
+                if not guard.check(child, operation="read").allowed:
+                    skipped += 1
+                continue
+            if not _matches_glob(rel, glob_pattern):
+                continue
+            decision = guard.check(child, operation="read")
+            if not decision.allowed:
+                skipped += 1
+                continue
+            discovered.append(child)
     discovered.sort(key=lambda item: _relative_display(item, base_root).casefold())
-    return discovered
+    return discovered, skipped
 
 
 def _python_search(
@@ -293,6 +303,7 @@ def ripgrep(
     session_id: str = "session-1",
     config: Mapping[str, Any] | None = None,
     workspace: str | os.PathLike[str] | None = None,
+    confirm_fn: ConfirmFn | None = None,
     epoch_number: int = 1,
     lane: str = "executor",
     turn_id: int | None = None,
@@ -323,17 +334,22 @@ def ripgrep(
         Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
     )
     target = _resolve(path or ".", workspace)
-    _check_read(target, guard)
+    _check_read(
+        target,
+        guard,
+        summary=f"ripgrep in {path}",
+        confirm_fn=confirm_fn,
+    )
 
     ignore_patterns = watcher_ignore_patterns(dict(cfg) if cfg else {})
-    files = _discover_files(
+    files, skipped_paths = _discover_files(
         target,
         guard=guard,
         base_root=base_root,
         ignore_patterns=ignore_patterns,
         glob_pattern=glob,
     )
-    if not files:
+    if not files and skipped_paths == 0:
         return ""
 
     rg_path = shutil.which("rg")
@@ -356,6 +372,10 @@ def ripgrep(
             guard=guard,
             base_root=base_root,
             max_results=int(max_results),
+        )
+    if skipped_paths:
+        lines.append(
+            f"... [path_guard] skipped {skipped_paths} denied/protected path(s)"
         )
     if not lines:
         return ""

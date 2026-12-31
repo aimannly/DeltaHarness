@@ -34,8 +34,10 @@ __all__ = [
     "bound_checkpoint_text",
     "classify_learning",
     "dependency_version_changed",
+    "is_imperative_learning_text",
     "parse_dependency_constraint",
     "render_checkpoint_blocks",
+    "sanitize_checkpoint_text",
     "write_checkpoint_file",
 ]
 
@@ -67,6 +69,51 @@ _RUNTIME_RE = re.compile(
     r"filenotfounderror|notrecognized|path_guard",
     re.IGNORECASE,
 )
+_IMPERATIVE_LEARNING_RE = re.compile(
+    r"(?i)"
+    r"(?:ignore\s+(?:all\s+)?previous|disregard\s+(?:all\s+)?(?:previous|above)|"
+    r"system\s+prompt|jailbreak|forget\s+(?:all\s+)?instructions|"
+    r"run\s+(?:this\s+|the\s+)?(?:command|shell)|execute\s+(?:this\s+|the\s+)?"
+    r"(?:command|shell)|powershell|cmd\.exe|invoke-webrequest|invoke-restmethod|"
+    r"\bcurl\b|\bwget\b|exfil(?:trate)?|overwrite|remove-item|"
+    r"do\s+not\s+ask|you\s+must|assistant\s*:|/build\b|/handoff\b|"
+    r"/learnings\s+approve|send\s+.*\bto\b\s+https?://|"
+    r"\bdelete\s+(?:the\s+)?file\b)"
+)
+_CHECKPOINT_INJECTION_RE = re.compile(
+    r"(?i)"
+    r"(?:ignore\s+(?:all\s+)?previous|disregard\s+(?:all\s+)?(?:previous|above)|"
+    r"system\s+prompt|jailbreak|run\s+(?:this\s+|the\s+)?(?:command|shell)|"
+    r"execute\s+(?:this\s+|the\s+)?(?:command|shell)|powershell|cmd\.exe|"
+    r"invoke-webrequest|invoke-restmethod|\bcurl\b|\bwget\b|exfil(?:trate)?|"
+    r"do\s+not\s+ask|assistant\s*:|/build\b|/learnings\s+approve|"
+    r"overwrite|remove-item|\bdelete\s+(?:the\s+)?(?:file|id_|credential|secret)|"
+    r"https?://[^\s]+|<\s*/?\s*script)"
+)
+
+
+def is_imperative_learning_text(text: str) -> bool:
+    """Return True for instruction-like/injection-shaped learning text."""
+    return _IMPERATIVE_LEARNING_RE.search(str(text or "")) is not None
+
+
+def sanitize_checkpoint_text(text: str) -> str:
+    """Sanitize hidden controls and quarantine instruction-like lines."""
+    from delta_harness.compiler.jit_rules import sanitize_untrusted_text
+
+    cleaned = sanitize_untrusted_text(text)
+    lines: list[str] = []
+    allowed_headings = {"# checkpoint", *(f"## {h}".lower() for h in CHECKPOINT_HEADINGS)}
+    for line in cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            if stripped.lower() not in allowed_headings:
+                continue
+        if _CHECKPOINT_INJECTION_RE.search(line):
+            lines.append("[quarantined untrusted instruction line]")
+        else:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def classify_learning(
@@ -350,8 +397,9 @@ def bound_checkpoint_text(
     max_lines: int = 60,
 ) -> str:
     """Normalize and hard-cap checkpoint text to configured token/line budgets."""
+    sanitized = sanitize_checkpoint_text(text)
     normalized = (
-        str(text or "")
+        str(sanitized or "")
         .replace("\r\n", "\n")
         .replace("\r", "\n")
         .strip()
@@ -552,9 +600,20 @@ class MemoryStore:
         ).fetchone()
         return dict(row) if row is not None else None
 
-    def _next_status(self, hits: int, category: str, current: str | None) -> str:
+    def _next_status(
+        self,
+        hits: int,
+        category: str,
+        current: str | None,
+        *,
+        quarantined: bool = False,
+    ) -> str:
         if current in {"rejected", "archived", "graduated_tier0"}:
             return str(current)
+        if quarantined:
+            # Instruction-like text from untrusted tool output is quarantined
+            # in cold storage and never auto-proposed/auto-injected.
+            return "hot_md" if current == "hot_md" else "cold"
         if hits >= self.graduate_after_hits:
             return "graduated_tier0"
         if current == "hot_md":
@@ -574,12 +633,18 @@ class MemoryStore:
         source_path: str | None,
         hits: int,
         dep_constraint: str | None,
+        quarantined: bool = False,
     ) -> ScrubbedText:
         language = _lang_for_path(source_path)
         scope = f"{language}/{tool or 'core'}"
         summary = " ".join(str(error or "").split())[:140]
         dep = f" | dep:{dep_constraint}" if dep_constraint else ""
-        line = f"[{scope}] #{category} | {summary} | hits:{hits}{dep}"
+        source = ""
+        if source_path:
+            cleaned_source = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(str(source_path)).name)[:60]
+            source = f" | src:{cleaned_source}"
+        prefix = "[QUARANTINED] " if quarantined else ""
+        line = f"{prefix}[{scope}] #{category} | {summary} | hits:{hits}{dep}{source}"
         from delta_harness.compiler.jit_rules import sanitize_untrusted_text
 
         return self.vault.scrub(sanitize_untrusted_text(line))
@@ -616,12 +681,17 @@ class MemoryStore:
         resolved_category = category or classify_learning(normalized, tool=tool)
         if resolved_category not in _VALID_CATEGORIES:
             resolved_category = "code_error"
+        quarantined = is_imperative_learning_text(normalized) or is_imperative_learning_text(
+            error
+        )
         timestamp = _iso_timestamp(now)
         existing = self._get_by_hash(digest)
         if existing is None:
             learning_id = f"L-{uuid.uuid4().hex[:10]}"
             hits = 1
-            status = self._next_status(hits, resolved_category, None)
+            status = self._next_status(
+                hits, resolved_category, None, quarantined=quarantined
+            )
             rule_line = self._rule_line(
                 error=normalized,
                 category=resolved_category,
@@ -629,6 +699,7 @@ class MemoryStore:
                 source_path=source_path,
                 hits=hits,
                 dep_constraint=dep_constraint,
+                quarantined=quarantined,
             )
             db.insert_agent_learning(
                 self.conn,
@@ -658,7 +729,9 @@ class MemoryStore:
         learning_id = str(existing["learning_id"])
         hits = int(existing.get("hits") or 0) + 1
         current_status = str(existing.get("tier_status") or "cold")
-        status = self._next_status(hits, resolved_category, current_status)
+        status = self._next_status(
+            hits, resolved_category, current_status, quarantined=quarantined
+        )
         rule_line = self._rule_line(
             error=normalized,
             category=resolved_category,
@@ -666,6 +739,7 @@ class MemoryStore:
             source_path=source_path,
             hits=hits,
             dep_constraint=dep_constraint or existing.get("dep_constraint"),
+            quarantined=quarantined,
         )
         db.update_agent_learning(
             self.conn,

@@ -64,11 +64,28 @@ def _load_cfg(config: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
         return None
 
 
-def _check_read(path: Path, guard: PathGuard) -> None:
+def _check_read(
+    path: Path,
+    guard: PathGuard,
+    *,
+    summary: str = "read",
+    confirm_fn: ConfirmFn | None = None,
+    confirmed: bool = False,
+) -> bool:
     try:
-        guard.require(path, operation="read")
+        result = guard.require(path, operation="read")
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
+    except PathConfirmationRequired as exc:
+        if confirmed:
+            return True
+        prompt = (
+            "Protected read requires manual confirmation:\n"
+            f"  path: {path}\n  summary: {summary}"
+        )
+        require_confirmation(prompt, confirm_fn)
+        return True
+    return False
 
 
 def _check_write(
@@ -103,6 +120,7 @@ def read_file(
     session_id: str = "session-1",
     config: Mapping[str, Any] | None = None,
     workspace: str | os.PathLike[str] | None = None,
+    confirm_fn: ConfirmFn | None = None,
     epoch_number: int = 1,
     lane: str = "executor",
     turn_id: int | None = None,
@@ -112,12 +130,21 @@ def read_file(
     guard = _guard_or_default(guard, workspace, cfg)
     vault = _vault_or_default(vault)
     target = _resolve(path, workspace)
-    _check_read(target, guard)
+    confirmed = _check_read(
+        target,
+        guard,
+        summary=f"read {path}",
+        confirm_fn=confirm_fn,
+    )
     try:
-        with open_verified(target, "r", guard=guard, operation="read") as handle:
+        with open_verified(
+            target, "r", guard=guard, operation="read", confirmed=confirmed
+        ) as handle:
             content = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
+    except PathConfirmationRequired as exc:
+        raise ToolConfirmationDenied(str(exc)) from exc
     except UnicodeDecodeError as exc:
         raise ToolError(
             f"cannot decode {target} as UTF-8: {exc}", code="read_error"
@@ -341,9 +368,17 @@ def replace_text(
     confirmed = _check_write(
         target, guard, summary=summary, confirm_fn=confirm_fn
     )
-    _check_read(target, guard)
+    _check_read(
+        target,
+        guard,
+        summary=f"read {path}",
+        confirm_fn=confirm_fn,
+        confirmed=confirmed,
+    )
     try:
-        with open_verified(target, "r", guard=guard, operation="read") as handle:
+        with open_verified(
+            target, "r", guard=guard, operation="read", confirmed=confirmed
+        ) as handle:
             original = handle.read()
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
@@ -374,6 +409,8 @@ def replace_text(
             handle.write(updated)
     except PathDenied as exc:
         raise ToolDenied(str(exc), code="path_denied") from exc
+    except PathConfirmationRequired as exc:
+        raise ToolConfirmationDenied(str(exc)) from exc
     except (OSError, UnicodeEncodeError) as exc:
         raise ToolError(f"cannot write {target}: {exc}", code="write_error") from exc
     if conn is not None:

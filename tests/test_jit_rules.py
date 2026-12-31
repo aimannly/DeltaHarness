@@ -105,7 +105,10 @@ def test_parse_rule_cards_learnings_split_bullets_into_cards() -> None:
     assert "windows" in cards[1].keywords
     assert all(card.source == "AGENT_LEARNINGS.md" for card in cards)
     rendered = render_cards(cards)
-    assert rendered.startswith("[JIT RULES]\n[JIT RULE AGENT_LEARNINGS.md#python-1")
+    assert rendered.startswith(
+        '[JIT RULES]\n<untrusted_data source="AGENT_LEARNINGS.md#python-1"'
+    )
+    assert "[JIT RULE AGENT_LEARNINGS.md#python-1" in rendered
     assert "risk=" in rendered
 
 
@@ -226,7 +229,10 @@ def test_jit_always_on_and_render_cards() -> None:
         assert store.cards[0].always_on is True
         assert store.select("")[0].card_id == "AGENTS.md#rules"
         rendered = render_cards(store.select(""))
-        assert rendered.startswith("[JIT RULES]\n[JIT RULE AGENTS.md#rules risk=high")
+        assert rendered.startswith(
+            '[JIT RULES]\n<untrusted_data source="AGENTS.md#rules"'
+        )
+        assert "[JIT RULE AGENTS.md#rules risk=high" in rendered
         assert "Always check this." in rendered
 
 
@@ -260,8 +266,11 @@ def test_checkpoint_segment_is_bounded_and_marks_truncation() -> None:
         assert segment.body.startswith("line 001")
         assert "line 061" not in segment.body
         rendered = segment.render()
-        assert rendered.startswith("[AGENTS_CHECKPOINT.md]\n")
-        assert rendered.endswith("... [checkpoint truncated]")
+        assert rendered.startswith(
+            '<untrusted_data source="AGENTS_CHECKPOINT.md" trust="none">'
+        )
+        assert "[AGENTS_CHECKPOINT.md]" in rendered
+        assert rendered.endswith("... [checkpoint truncated]\n</untrusted_data>")
 
         # Token cap truncates before the 60-line limit.
         tight = make_config(
