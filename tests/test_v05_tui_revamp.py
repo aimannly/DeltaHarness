@@ -222,7 +222,7 @@ def test_render_hero_hint_theme_top_status_and_palette_overlay() -> None:
     assert len(hero.splitlines()) >= 4
     assert "DeltaHarness" in hero
     assert "v0.5" in hero
-    assert "OpenCode × Claude" in hero
+    assert "OpenCode × Claude" not in hero
     assert "kenari/muse-ember-1-1" in hero
     assert "/ commands" in hero
     assert "ctrl+b sidebar" in hero
@@ -382,7 +382,7 @@ def test_pilot_hero_hides_after_first_message_and_mascot_states(
             assert hero.display is True
             hero_text = str(hero.render())
             assert "DeltaHarness" in hero_text
-            assert "OpenCode × Claude" in hero_text
+            assert "OpenCode × Claude" not in hero_text
             assert "ws" in hero_text
             assert "/ commands" in hero_text
             badge = app.query_one("#composer-mascot")

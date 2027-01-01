@@ -1025,8 +1025,6 @@ def render_hero(
         [
             ("DeltaHarness ", f"bold {TEXT}"),
             ("v0.5", DIM),
-            ("  ·  ", DIM),
-            ("OpenCode × Claude", ACCENT),
         ],
         [
             (_model_segment(state), MUTED),
