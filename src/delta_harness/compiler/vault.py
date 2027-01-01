@@ -11,6 +11,7 @@ import base64
 import bisect
 import hashlib
 import json
+import keyword
 import math
 import os
 import re
@@ -501,6 +502,38 @@ _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _PLAIN_LOW_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])[A-Za-z0-9]{12,128}(?![A-Za-z0-9_])"
 )
+_PYTHON_KEYWORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(
+        re.escape(word) for word in sorted(keyword.kwlist, key=len, reverse=True)
+    )
+    + r")(?![A-Za-z0-9_])"
+)
+# Candidate collectors never flag keywords shorter than 6 characters; only
+# those need a full-document safe span (and the substring prefilter keeps
+# token-heavy logs cheap to scrub).
+_SAFE_KEYWORD_SPAN_WORDS = tuple(
+    word for word in keyword.kwlist if len(word) >= 6
+)
+_SAFE_KEYWORD_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(
+        re.escape(word)
+        for word in sorted(_SAFE_KEYWORD_SPAN_WORDS, key=len, reverse=True)
+    )
+    + r")(?![A-Za-z0-9_])"
+)
+_ATTRIBUTE_REFERENCE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*\.)+"
+    r"[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])"
+)
+_CALL_REFERENCE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?=\s*\()"
+)
+_SNAKE_CASE_REFERENCE_RE = re.compile(r"[a-z_][a-z0-9_]*")
+_QUOTED_SPAN_RE = re.compile(
+    r'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\''
+)
 
 
 def _decode_benign_hex_text(value: str) -> str | None:
@@ -642,6 +675,36 @@ def _looks_like_low_entropy_token(value: str) -> bool:
     if unique <= 13:
         return True
     return shannon_entropy(text) < 3.8
+
+
+def _is_reference_like_value(value: str, following: str = "") -> bool:
+    """Return True when a right-hand value is a code reference, not a literal.
+
+    Python keywords (e.g. ``lambda``), dotted attribute chains
+    (``obj.attr`` / ``plan.api_key``), call/index callees and snake_case
+    identifier names are references.  Redacting them only because the left
+    side looks sensitive destroys context without protecting a secret.
+    Quoted literals and high-entropy/low-entropy token-like values are still
+    handled by the callers.
+    """
+    text = str(value or "").strip().rstrip(".,;:")
+    if not text:
+        return False
+    if following in {"(", "["}:
+        return True
+    if _PYTHON_KEYWORD_RE.fullmatch(text):
+        return True
+    if _ATTRIBUTE_REFERENCE_RE.fullmatch(text):
+        return True
+    if _SNAKE_CASE_REFERENCE_RE.fullmatch(text):
+        if len(set(text)) <= 2:
+            return False
+        if any(ch.isdigit() for ch in text) and "_" not in text:
+            return False
+        if _looks_like_low_entropy_token(text):
+            return False
+        return True
+    return False
 
 
 def _looks_like_token_candidate(value: str) -> bool:
@@ -1380,6 +1443,39 @@ def _safe_literal_spans(text: str) -> list[tuple[int, int]]:
         spans.extend(
             match.span() for match in _HEX_DIR_SAFE_RE.finditer(text)
         )
+    reference_spans: list[tuple[int, int]] = []
+    if any(word in text for word in _SAFE_KEYWORD_SPAN_WORDS):
+        reference_spans.extend(
+            match.span() for match in _SAFE_KEYWORD_SPAN_RE.finditer(text)
+        )
+    if "." in text:
+        for match in _ATTRIBUTE_REFERENCE_RE.finditer(text):
+            candidate = match.group(0)
+            if _looks_like_path_value(candidate):
+                continue
+            if any(
+                len(segment) > 32
+                or _looks_like_token_candidate(segment)
+                or _HEX_CANDIDATE_RE.search(segment) is not None
+                for segment in candidate.split(".")
+            ):
+                continue
+            reference_spans.append(match.span())
+    if "(" in text:
+        reference_spans.extend(
+            match.span("name") for match in _CALL_REFERENCE_RE.finditer(text)
+        )
+    if reference_spans:
+        if '"' in text or "'" in text:
+            quoted_spans = _merge_spans(
+                [match.span() for match in _QUOTED_SPAN_RE.finditer(text)]
+            )
+            reference_spans = [
+                span
+                for span in reference_spans
+                if not _spans_overlap(span[0], span[1], quoted_spans)
+            ]
+        spans.extend(reference_spans)
     return _merge_spans(spans)
 
 
@@ -2075,6 +2171,7 @@ class LocalTokenVault:
             for match in _KEYWORD_ASSIGN_RE.finditer(cleaned):
                 if _is_safe_keyword_match(cleaned, match):
                     continue
+                quoted = True
                 if match.group("dquoted") is not None:
                     start, end = match.span("dquoted")
                     value = match.group("dquoted")
@@ -2082,12 +2179,15 @@ class LocalTokenVault:
                     start, end = match.span("squoted")
                     value = match.group("squoted")
                 else:
+                    quoted = False
                     start, end = match.span("value")
                     value = match.group("value")
                     if match.group("scheme") is not None:
                         start = match.start("scheme")
                 following = cleaned[end : end + 1]
                 if following in {"(", "["}:
+                    continue
+                if not quoted and _is_reference_like_value(value, following):
                     continue
                 if value.lower() in _KEYWORD_STOPVALUES:
                     continue
@@ -2105,6 +2205,7 @@ class LocalTokenVault:
             for match in _KEYWORD_SPACE_RE.finditer(cleaned):
                 if _is_safe_keyword_match(cleaned, match):
                     continue
+                quoted = True
                 if match.group("dquoted") is not None:
                     start, end = match.span("dquoted")
                     value = match.group("dquoted")
@@ -2112,8 +2213,13 @@ class LocalTokenVault:
                     start, end = match.span("squoted")
                     value = match.group("squoted")
                 else:
+                    quoted = False
                     start, end = match.span("value")
                     value = match.group("value")
+                if not quoted and _is_reference_like_value(
+                    value, cleaned[end : end + 1]
+                ):
+                    continue
                 if value.lower() in _KEYWORD_STOPVALUES:
                     continue
                 if value.startswith(_KEYWORD_STOP_PREFIXES):
@@ -2127,6 +2233,7 @@ class LocalTokenVault:
         neutral_scan_needed = ascii_lower is None or ("=" in cleaned or ":" in cleaned)
         if neutral_scan_needed:
             for match in _NEUTRAL_ASSIGN_RE.finditer(cleaned):
+                quoted = True
                 if match.group("dquoted") is not None:
                     start, end = match.span("dquoted")
                     value = match.group("dquoted")
@@ -2134,8 +2241,13 @@ class LocalTokenVault:
                     start, end = match.span("squoted")
                     value = match.group("squoted")
                 else:
+                    quoted = False
                     start, end = match.span("value")
                     value = match.group("value")
+                if not quoted and _is_reference_like_value(
+                    value, cleaned[end : end + 1]
+                ):
+                    continue
                 keyword = _normalize_json_key(match.group("keyword") or "")
                 if keyword in {
                     "hex",

@@ -946,6 +946,56 @@ def test_keyword_plural_forms_are_redacted(text: str) -> None:
     assert PLACEHOLDER_RE.search(result.text)
 
 
+def test_vault_does_not_redact_python_lambda_and_attribute_refs() -> None:
+    vault = make_vault()
+    samples = [
+        "key=lambda k: k",
+        "f(lambda x: x)",
+        "lambda: 1",
+        "def f():\n    return lambda x: x",
+        "d = {'k': lambda x: x}",
+        "x = lambda",
+        "secret = lambda value: value",
+    ]
+    for text in samples:
+        result = vault.scrub(text)
+        assert result.text == text
+        assert "lambda" in result.text
+        assert PLACEHOLDER_RE.search(result.text) is None
+
+    # Real high-entropy literals and explicitly registered secrets stay redacted.
+    literal = make_vault().scrub(f"value={GHP}")
+    assert GHP not in literal.text
+    assert PLACEHOLDER_RE.search(literal.text)
+
+    registered_value = "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6"
+    vault.register_secret(registered_value)
+    registered = vault.scrub(f"note {registered_value}")
+    assert registered_value not in registered.text
+    assert PLACEHOLDER_RE.search(registered.text)
+
+
+def test_vault_attribute_reference_not_redacted() -> None:
+    vault = make_vault()
+    samples = [
+        "secret = obj.attr",
+        "secret = plan.api_key",
+        "y = obj.attr",
+        "secret = module.submodule.attribute",
+        "secret = foo_long_name123(bar)",
+        "secret = my_variable",
+    ]
+    for text in samples:
+        result = vault.scrub(text)
+        assert result.text == text
+        assert PLACEHOLDER_RE.search(result.text) is None
+
+    # A literal secret on the right side is still redacted.
+    literal = make_vault().scrub(f'X = "{SK}"')
+    assert SK not in literal.text
+    assert PLACEHOLDER_RE.search(literal.text)
+
+
 def test_custom_toml_patterns_redact_and_preserve_origin_writeback(tmp_path: Path) -> None:
     patterns = tmp_path / "vault_patterns.toml"
     patterns.write_text(
