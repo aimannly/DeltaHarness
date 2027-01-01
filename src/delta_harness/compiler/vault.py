@@ -163,7 +163,7 @@ _KEYWORD_ASSIGN_RE = re.compile(
     (?:
         "(?P<dquoted>[^"\r\n]{6,})"
       | '(?P<squoted>[^'\r\n]{6,})'
-      | (?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?
+      | (?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)[ \t]+)?
         (?P<value>[^\s"',;<>()\[\]{}]{6,})
     )
     """
@@ -308,7 +308,8 @@ _HEX_CANDIDATE_RE = re.compile(
 )
 _HEX_RUN_RE = re.compile(
     r"(?<![0-9A-Za-z])(?:0[xX])?"
-    r"(?:[0-9A-Fa-f]{2}(?:[ \t\r\n:_-]*[0-9A-Fa-f]{2}){7,})"
+    r"[0-9A-Fa-f]{2}"
+    r"(?:(?:[ \t\r\n:_,;-]*)(?:0[xX])?[0-9A-Fa-f]{2}){7,}"
     r"(?![0-9A-Za-z])"
 )
 _NUMERIC_ENTITY_RE = re.compile(r"&#(?:[xX][0-9A-Fa-f]+|[0-9]+);?")
@@ -321,7 +322,23 @@ _SAFE_SHA40_RE = re.compile(
 )
 _SAFE_TIMESTAMP_RE = re.compile(
     r"(?<![0-9A-Za-z])\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}"
-    r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?(?![0-9A-Za-z])"
+    r"(?::\d{2}(?:\.\d+)?)?(?:Z|UTC|[+-]\d{2}:?\d{2})?)?(?![0-9A-Za-z])"
+)
+_SAFE_HASH_LABEL_RE = re.compile(
+    r"(?ix)\b(?:sha-?(?:1|224|256|384|512)|md5|hash|digest|checksum)"
+    r"\s*[:=]\s*[\"']?(?P<value>[0-9a-f]{32,128})(?![0-9A-Za-z])"
+)
+_SAFE_ID_LABEL_RE = re.compile(
+    r"(?im)^[ \t]*(?:plainid\d*|id(?:_[A-Za-z0-9]+)*|uuid)"
+    r"\s*[:=]\s*[\"']?(?P<value>[A-Za-z0-9_.:-]{8,})"
+)
+_SAFE_PLAIN_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:usr|order)[_-][A-Za-z0-9]{8,}(?![A-Za-z0-9])"
+)
+_HEX_DIR_SAFE_RE = re.compile(r"(?<=[\\/])[0-9A-Fa-f]{16,}(?=[\\/])")
+_UNTRUSTED_MARKER_KEY = "_untrusted_tool_result"
+_UNTRUSTED_MARKER_RE = re.compile(
+    r"(?<![A-Za-z0-9_])_untrusted_tool_result(?![A-Za-z0-9_])"
 )
 _REFERENCE_SPAN_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\$\{[^}\r\n]+\}"),
@@ -409,7 +426,7 @@ def _registered_hex_pattern(secret: str) -> str:
     if not raw:
         return r"(?!)"
     pieces = [f"(?:0[xX])?{byte:02x}" for byte in raw]
-    separator = r"(?:[ \t\r\n:_-]*)"
+    separator = r"(?:[ \t\r\n:_,;-]*)"
     return "(?:" + separator.join(pieces) + ")"
 
 
@@ -481,6 +498,31 @@ _STRICT_ORIGIN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./+=-])[A-Za-z0-9_./+=-]{10,}(?![A-Za-z0-9_./+=-])"
 )
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_PLAIN_LOW_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z0-9]{12,128}(?![A-Za-z0-9_])"
+)
+
+
+def _decode_benign_hex_text(value: str) -> str | None:
+    """Decode even-length plain hex that maps to printable text, else None."""
+    text = str(value or "")
+    if len(text) < 4 or len(text) % 2:
+        return None
+    if any(ch not in _HEX_DIGITS for ch in text):
+        return None
+    try:
+        raw = bytes.fromhex(text)
+        decoded = raw.decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not decoded:
+        return None
+    if any(
+        (ord(ch) < 32 and ch not in "\t\r\n") or ord(ch) == 127
+        for ch in decoded
+    ):
+        return None
+    return decoded
 
 _KEYWORD_STOPVALUES = {
     "true",
@@ -522,19 +564,28 @@ _TOML_MULTILINE_HEADER_RE = re.compile(
 _BLOCK_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./+=-])[A-Za-z0-9_./+=-]{6,}(?![A-Za-z0-9_./+=-])"
 )
+_LOW_TOKEN_ALLOWED_RE = re.compile(r"[A-Za-z0-9_./+=-]{12,128}")
+_TOKEN_ALLOWED_RE = re.compile(r"[A-Za-z0-9_./+=-]{12,256}")
+_PATH_TAIL_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}(?:$|[?#])")
 
 
 def _looks_like_path_value(value: str) -> bool:
     text = str(value or "").strip()
-    if _PATHLIKE_VALUE_RE.fullmatch(text) is not None:
+    if not text:
+        return False
+    if text.startswith(("/", "./", "../", "~/", "\\\\")):
         return True
     if "\\" in text:
         return True
-    if re.match(r"^[A-Za-z]:[\\/]", text):
+    if len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] in "/\\":
         return True
-    if "/" in text and re.search(r"\.[A-Za-z0-9]{1,8}(?:$|[?#])", text):
+    has_dot = "." in text
+    has_slash = "/" in text
+    if not has_dot and not has_slash:
+        return False
+    if has_dot and _PATHLIKE_VALUE_RE.fullmatch(text) is not None:
         return True
-    if text.startswith(("/", "./", "../", "~/", "\\\\")):
+    if has_slash and _PATH_TAIL_EXT_RE.search(text) is not None:
         return True
     return False
 
@@ -543,15 +594,21 @@ def _is_safe_literal_token(token: str) -> bool:
     text = str(token or "").strip().rstrip(".,;:")
     if not text:
         return True
-    if _SAFE_UUID_RE.fullmatch(text):
+    first = text[0]
+    if first in "$%":
         return True
-    if _SAFE_SHA40_RE.fullmatch(text):
+    if first == "{" and text.startswith(("{env:", "{auth:", "{{")):
         return True
-    if _SAFE_TIMESTAMP_RE.fullmatch(text):
+    if first == "$" and text.startswith("${"):
+        return True
+    length = len(text)
+    if length == 36 and _SAFE_UUID_RE.fullmatch(text):
+        return True
+    if length == 40 and _SAFE_SHA40_RE.fullmatch(text):
+        return True
+    if first.isdigit() and length >= 10 and _SAFE_TIMESTAMP_RE.fullmatch(text):
         return True
     if _looks_like_path_value(text):
-        return True
-    if text.startswith(("${", "{env:", "{auth:", "{{", "$", "%")):
         return True
     return False
 
@@ -560,7 +617,7 @@ def _looks_like_low_entropy_token(value: str) -> bool:
     text = str(value or "").strip()
     if len(text) < 12 or len(text) > 128:
         return False
-    if any(ch.isspace() for ch in text):
+    if _LOW_TOKEN_ALLOWED_RE.fullmatch(text) is None:
         return False
     if _looks_like_path_value(text) or _is_safe_literal_token(text):
         return False
@@ -568,13 +625,23 @@ def _looks_like_low_entropy_token(value: str) -> bool:
         return False
     if text.startswith(_KEYWORD_STOP_PREFIXES):
         return False
-    if not all(ch.isalnum() or ch in "_-./+=" for ch in text):
-        return False
-    if len(set(text)) <= 2:
+    unique = len(set(text))
+    if unique <= 2:
         return True
-    letters = sum(1 for ch in text if ch.isalpha())
-    digits = sum(1 for ch in text if ch.isdigit())
-    return letters >= 2 and digits >= 2 and shannon_entropy(text) < 3.8
+    if unique < 4:
+        return False
+    letters = 0
+    digits = 0
+    for ch in text:
+        if ch.isalpha():
+            letters += 1
+        elif ch.isdigit():
+            digits += 1
+    if letters < 2 or digits < 2:
+        return False
+    if unique <= 13:
+        return True
+    return shannon_entropy(text) < 3.8
 
 
 def _looks_like_token_candidate(value: str) -> bool:
@@ -587,15 +654,13 @@ def _looks_like_token_candidate(value: str) -> bool:
     text = str(value or "").strip()
     if len(text) < 12 or len(text) > 256:
         return False
-    if any(ch.isspace() for ch in text):
+    if _TOKEN_ALLOWED_RE.fullmatch(text) is None:
         return False
     if _looks_like_path_value(text) or _is_safe_literal_token(text):
         return False
     if text.lower() in _KEYWORD_STOPVALUES:
         return False
     if text.startswith(_KEYWORD_STOP_PREFIXES):
-        return False
-    if not all(ch.isalnum() or ch in "_-./+=" for ch in text):
         return False
     if _looks_like_low_entropy_token(text):
         return True
@@ -1290,6 +1355,31 @@ def _safe_literal_spans(text: str) -> list[tuple[int, int]]:
         )
     for pattern in (_SAFE_UUID_RE, _SAFE_SHA40_RE, _SAFE_TIMESTAMP_RE):
         spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
+    if _UNTRUSTED_MARKER_KEY in text:
+        spans.extend(
+            (match.start(), match.end())
+            for match in _UNTRUSTED_MARKER_RE.finditer(text)
+        )
+    lowered = text.lower()
+    if (":" in text or "=" in text) and any(
+        marker in lowered
+        for marker in ("sha", "md5", "hash", "digest", "checksum")
+    ):
+        spans.extend(
+            match.span("value") for match in _SAFE_HASH_LABEL_RE.finditer(text)
+        )
+    if (":" in text or "=" in text) and ("id" in lowered or "uuid" in lowered):
+        spans.extend(
+            match.span("value") for match in _SAFE_ID_LABEL_RE.finditer(text)
+        )
+    if "usr_" in lowered or "order-" in lowered:
+        spans.extend(
+            match.span() for match in _SAFE_PLAIN_ID_RE.finditer(text)
+        )
+    if "/" in text or "\\" in text:
+        spans.extend(
+            match.span() for match in _HEX_DIR_SAFE_RE.finditer(text)
+        )
     return _merge_spans(spans)
 
 
@@ -1561,6 +1651,7 @@ class LocalTokenVault:
 
     def _entropy_spans(self, text: str) -> list[tuple[int, int, int]]:
         spans: list[tuple[int, int, int]] = []
+        hex_unique_floor = 2 ** self._hex_entropy_min
         for match in _HEX_CANDIDATE_RE.finditer(text):
             value = match.group(0)
             if len(value) < self._hex_min_length:
@@ -1579,6 +1670,9 @@ class LocalTokenVault:
                 continue
             if _SAFE_SHA40_RE.fullmatch(value) or _SAFE_TIMESTAMP_RE.fullmatch(value):
                 continue
+            # Max entropy is log2(unique); cheap prefilter for low-variety runs.
+            if len(set(value)) < hex_unique_floor:
+                continue
             if shannon_entropy(value) < self._hex_entropy_min:
                 continue
             spans.append((match.start(), match.end(), 1))
@@ -1596,35 +1690,53 @@ class LocalTokenVault:
                 and text[match.start() - 4 : match.start()].lower() == "req-"
             ):
                 continue
-            entropy = shannon_entropy(raw_value)
+            unique = len(set(raw_value))
             if length <= 22:
                 # 16-22 char tokens are common real API-key lengths.  Accept
                 # high-ish entropy candidates with mixed character classes,
                 # while keeping ordinary English words (lower entropy) safe.
-                if entropy < min(self._base64_entropy_min, 3.95):
+                low_floor = min(self._base64_entropy_min, 3.95)
+                if unique < math.ceil(2 ** low_floor):
                     continue
                 has_lower = any(ch.islower() for ch in raw_value)
                 has_upper = any(ch.isupper() for ch in raw_value)
                 has_digit = any(ch.isdigit() for ch in raw_value)
                 classes = int(has_lower) + int(has_upper) + int(has_digit)
-                if classes < 3 and not (
-                    entropy >= 4.2 and (has_digit or (has_lower and has_upper))
-                ):
+                if classes < 3 and unique < math.ceil(2 ** 4.20):
+                    continue
+                entropy = shannon_entropy(raw_value)
+                if entropy < low_floor:
+                    continue
+                if classes < 3 and entropy < 4.20:
                     continue
             else:
-                # Smooth the old 22/23 boundary jump: 24+ char lower/digit
+                # Smooth the old 22_23 boundary jump: 24+ char lower/digit
                 # tokens with ~4.39 entropy are realistic keys, while
-                # ALLCAPS_WITH_UNDERSCORES constants, prose and path-like
-                # slash tokens stay below the 4.30 floor or fail class check.
-                min_entropy = min(self._base64_entropy_min, 4.30)
-                if entropy < min_entropy:
-                    continue
+                # ALLCAPS_WITH_UNDERSCORES constants and prose stay below the
+                # 4.30 floor.  Case-only high-entropy tokens (all-lower or
+                # all-upper) are real secrets too; uppercase values without
+                # underscores use a lower floor (random uppercase keys around
+                # ~3.8 entropy) while ALLCAPS_WITH_UNDERSCORES stays excluded.
                 has_lower = any(ch.islower() for ch in raw_value)
                 has_upper = any(ch.isupper() for ch in raw_value)
                 has_digit = any(ch.isdigit() for ch in raw_value)
-                if has_upper and not has_lower and not has_digit:
+                all_upper_alpha = (
+                    has_upper
+                    and not has_lower
+                    and not has_digit
+                    and "_" not in raw_value
+                    and raw_value.isalpha()
+                )
+                if all_upper_alpha:
+                    min_entropy = min(self._base64_entropy_min, 3.50)
+                else:
+                    min_entropy = min(self._base64_entropy_min, 4.30)
+                if unique < math.ceil(2 ** min_entropy):
                     continue
-                if has_upper and not has_lower and "_" in raw_value:
+                entropy = shannon_entropy(raw_value)
+                if entropy < min_entropy:
+                    continue
+                if has_upper and not has_lower and not has_digit and "_" in raw_value:
                     continue
             spans.append((match.start(), match.end(), 1))
         return spans
@@ -1655,10 +1767,13 @@ class LocalTokenVault:
         safe_spans: Sequence[tuple[int, int]] | None = None,
     ) -> list[tuple[int, int, int]]:
         spans: list[tuple[int, int, int]] = []
+        local_safe = safe_spans
         for match in _HEX_RUN_RE.finditer(text):
-            raw = match.group(0).strip()
-            if raw[:2].lower() == "0x":
-                raw = raw[2:]
+            if local_safe is None:
+                local_safe = _safe_literal_spans(text)
+            if _spans_overlap(match.start(), match.end(), local_safe):
+                continue
+            raw = re.sub(r"(?i)0x", "", match.group(0).strip())
             digits = re.sub(r"[^0-9A-Fa-f]", "", raw)
             if len(digits) < 16 or len(digits) % 2:
                 continue
@@ -1673,7 +1788,9 @@ class LocalTokenVault:
                 spans.append((match.start(), match.end(), 5))
         for match in _BASE64_CANDIDATE_RE.finditer(text):
             if safe_spans is None:
-                safe_spans = _safe_literal_spans(text)
+                if local_safe is None:
+                    local_safe = _safe_literal_spans(text)
+                safe_spans = local_safe
             if _spans_overlap(match.start(), match.end(), safe_spans):
                 continue
             raw = match.group(0).rstrip("=")
@@ -1978,6 +2095,8 @@ class LocalTokenVault:
                     continue
                 if _looks_like_path_value(value):
                     continue
+                if _spans_overlap(start, end, get_safe_spans()):
+                    continue
                 candidates.append((start, end, 2))
 
         if ascii_lower is None or any(
@@ -2001,28 +2120,11 @@ class LocalTokenVault:
                     continue
                 if _looks_like_path_value(value):
                     continue
+                if _spans_overlap(start, end, get_safe_spans()):
+                    continue
                 candidates.append((start, end, 2))
 
-        neutral_scan_needed = ascii_lower is None or (
-            (":" in cleaned or "=" in cleaned)
-            and (
-                any(stem in ascii_lower for stem in _NEUTRAL_REDACT_KEYS)
-                or "_" in cleaned
-                or "-" in cleaned
-                or "." in cleaned
-            )
-        )
-        if ascii_lower is not None and neutral_scan_needed:
-            # Check the normalized form once instead of once per key.
-            if not any(stem in ascii_lower for stem in _NEUTRAL_REDACT_KEYS):
-                normalized_lower = (
-                    ascii_lower.replace("_", "")
-                    .replace("-", "")
-                    .replace(".", "")
-                )
-                neutral_scan_needed = any(
-                    stem in normalized_lower for stem in _NEUTRAL_REDACT_KEYS
-                )
+        neutral_scan_needed = ascii_lower is None or ("=" in cleaned or ":" in cleaned)
         if neutral_scan_needed:
             for match in _NEUTRAL_ASSIGN_RE.finditer(cleaned):
                 if match.group("dquoted") is not None:
@@ -2070,9 +2172,51 @@ class LocalTokenVault:
                     continue
                 if not _looks_like_low_entropy_token(value):
                     continue
+                decoded_hex = _decode_benign_hex_text(value)
+                if (
+                    decoded_hex is not None
+                    and not self._decoded_text_sensitive(decoded_hex)
+                ):
+                    continue
                 if _spans_overlap(start, end, get_safe_spans()):
                     continue
                 candidates.append((start, end, 2))
+
+        # Standalone low-entropy token-like values in free text (e.g.
+        # ``notsecure123``) leak through context-only heuristics.  Skip pure
+        # hex/base64 runs (hex is handled by entropy thresholds above) so
+        # existing low-entropy digest controls stay untouched.
+        if len(cleaned) >= 12:
+            for match in _PLAIN_LOW_TOKEN_RE.finditer(cleaned):
+                token = match.group(0)
+                if token.isalpha():
+                    # Homogeneous/repeated-letter filler (``x*24``) is common
+                    # in source and logs; code/identifier-like alpha tokens
+                    # are handled by entropy/prefix scans.  Only mixed
+                    # letter+digit or low-variety alnum tokens belong here.
+                    if len(set(token)) <= 2:
+                        continue
+                    if len(set(token)) > 2:
+                        continue
+                else:
+                    unique = len(set(token))
+                    if unique > 2:
+                        letters = 0
+                        digits = 0
+                        for ch in token:
+                            if ch.isalpha():
+                                letters += 1
+                            elif ch.isdigit():
+                                digits += 1
+                        if letters < 2 or digits < 2:
+                            continue
+                if not _looks_like_low_entropy_token(token):
+                    continue
+                if all(ch in _HEX_DIGITS for ch in token.rstrip("=")):
+                    continue
+                if _spans_overlap(match.start(), match.end(), get_safe_spans()):
+                    continue
+                candidates.append((match.start(), match.end(), 2))
 
         for start, end, priority in self._entropy_spans(cleaned):
             if not _spans_overlap(start, end, get_safe_spans()):

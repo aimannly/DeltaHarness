@@ -576,9 +576,12 @@ class _SessionWorker:
         return True
 
     def _emit_local_notice(self, text: str) -> None:
-        vault = LocalTokenVault(
-            include_repo_git_shas=False, include_lockfile_hashes=False
-        )
+        session = self.session
+        vault = getattr(session, "vault", None)
+        if vault is None:
+            vault = LocalTokenVault(
+                include_repo_git_shas=False, include_lockfile_hashes=False
+            )
         self.adapter(
             tui_adapter.make_warning_event(
                 vault, _scrub(vault, text), source="cockpit", transient=True

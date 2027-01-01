@@ -159,10 +159,13 @@ def sensitive_name_kind(
         for part in (path_parts or ())
         if str(part or "")
     ]
-    # Directory-scoped credential files.
+    # Directory-scoped credential files (including prefix variants).
     if lower_parts:
         parts_without_file = lower_parts[:-1] if lower_parts[-1] == normalized else lower_parts
-        if ".kube" in parts_without_file and base == "config":
+        if (
+            ".kube" in parts_without_file
+            or any(re.search(r"(?:^|[._-])kube$", part) for part in parts_without_file)
+        ) and base == "config":
             return "secret"
         if ".docker" in parts_without_file and base in {
             "config.json",
@@ -195,21 +198,53 @@ def sensitive_name_kind(
         base.startswith(".env")
         or base.startswith("env.")
         or base.startswith("environment.")
+        or base.endswith(".env")
     ):
         return "secret"
     if base.endswith(_SENSITIVE_SECRET_EXTENSIONS):
         return "secret"
     if re.match(r"^id[_-]?(?:rsa|ed25519|ecdsa|dsa|key|id)", base):
         return "secret"
-    if re.match(r"^(?:credentials?|secrets|tokens?)(?:$|[._-])", base):
+    # Prefix/suffix near-misses such as ``my_id_rsa``, ``db_secrets.py``,
+    # ``my_authorized_keys``, ``my_pgpass``, ``my_kubeconfig``, and
+    # ``my_env.production``.  Tokens must be separated by a filename
+    # boundary so benign names like ``notes.txt`` / ``src/app.py`` stay
+    # allowed while embedded secret segments are still classified.
+    if re.search(
+        r"(?:^|[._-])(?:id[_-]?(?:rsa|ed25519|ecdsa|dsa)|idrsa)(?:$|[._-])",
+        base,
+    ):
+        return "secret"
+    if re.search(r"(?:^|[._-])authorized_keys\d*(?:$|[._-])", base):
+        return "secret"
+    if re.search(r"(?:^|[._-])\.?pgpass(?:$|[._-])", base):
+        return "secret"
+    if re.search(r"(?:^|[._-])kubeconfig(?:$|[._-])", base):
+        return "secret"
+    if re.search(
+        r"(?:^|[._-])(?:credentials?|secrets|tokens?)(?:$|[._-])", base
+    ):
+        return "secret"
+    if re.search(r"(?:^|[._-])(?:env|environment)(?:$|[._-])", base):
         return "secret"
     if base in {"pgpass", "pgpass.conf"}:
         return "secret"
+    # Config-like names with optional prefixes and backup suffixes
+    # (``my_config.json``, ``my_harness.config.json``,
+    # ``my_opencode.json``, ``my_appsettings.Development.json``).
     if re.match(r"^appsettings(?:\.[^/]+)?\.jsonc?$", base):
+        return "config"
+    if re.search(r"(?:^|[._-])appsettings(?:\.[^/]+)?\.jsonc?$", base):
         return "config"
     if re.match(r"^(?:config|settings)(?:\.[^/]+)?\.jsonc?$", base):
         return "config"
+    if re.search(r"(?:^|[._-])(?:config|settings)(?:\.[^/]+)?\.jsonc?$", base):
+        return "config"
     if base in SENSITIVE_CONFIG_NAMES:
+        return "config"
+    if re.search(r"(?:^|[._-])harness\.config\.jsonc?$", base):
+        return "config"
+    if re.search(r"(?:^|[._-])opencode\.jsonc?(?:$|[._-])", base):
         return "config"
     if base in {"harness.config.json", "harness.config.jsonc"}:
         return "config"

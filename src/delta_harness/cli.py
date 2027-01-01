@@ -3183,6 +3183,8 @@ class HarnessSession:
             "directory_not_empty",
             "tier0_learning",
             "plan_batch_aborted",
+            "receipt_not_found",
+            "file_ref_not_found",
         }:
             return
         if error_code is None:

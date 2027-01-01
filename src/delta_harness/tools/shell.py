@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import sqlite3
@@ -99,9 +100,10 @@ _SHELL_OBFUSCATION_RE = re.compile(
     r"\b(?:invoke-expression|iex|frombase64string|downloadstring|"
     r"downloadfile|scriptblock\]::create|certutil\s+-decode|bitsadmin|"
     r"mshta|regsvr32|rundll32|wscript|cscript)\b"
-    r"|(?:^|\s)-(?:encodedcommand|enc)\b"
-    r"|(?:^|\s)-(?:executionpolicy|ep|exec)\s+(?:bypass|unrestricted)\b"
-    r"|(?:^|\s)-(?:w|windowstyle)\s+hidden\b"
+    r"|(?:^|\s)-(?:encodedcommand|enc|ec)\b"
+    r"|(?:^|\s)-(?:executionpolicy|ep|exec)\s*(?::|=)?\s*(?:bypass|unrestricted)\b"
+    r"|(?:^|\s)-(?:w|windowstyle)\s*(?::|=)?\s*hidden\b"
+    r"|\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n;|&]*(?:^|\s)-e(?:\s|:)"
     r")"
 )
 _SCRIPT_FILE_INVOCATION_RE = re.compile(
@@ -113,16 +115,33 @@ _DYNAMIC_PATH_ENV_RE = re.compile(
     r"\$env:(?:temp|tmp|userprofile|home|appdata|localappdata|public|"
     r"onedrive|systemroot|windir|programfiles|programfiles\(x86\)|"
     r"programdata|pshome|psscriptroot)\b"
+    r"|\$\{env:[^}]+\}"
+    r"|\$\{(?:home|psscriptroot)\}"
     r"|%(?:temp|tmp|userprofile|home|appdata|localappdata|public|"
     r"onedrive|systemroot|windir|programfiles|programfiles\(x86\)|"
     r"programdata)%"
     r"|\$(?:home|psscriptroot)\b"
+    r"|\[(?:system\.)?environment\]::(?:getenvironmentvariable|"
+    r"getfolderpath|expandenvironmentvariables)\b"
+    r"|\[(?:system\.)?io\.path\]::(?:gettemppath|gettempfilename)\b"
+    r"|\b(?:getenvironmentvariable|getfolderpath|expandenvironmentvariables|"
+    r"gettemppath|gettempfilename)\b"
     r")"
 )
 _DYNAMIC_PATH_CTOR_RE = re.compile(
     r"(?ix)(?:\b(?:join-path|resolve-path|convert-path|split-path)\b|"
     r"getfullpath|gettemppath|gettempfilename|getfolderpath|"
-    r"path\]::combine)"
+    r"path\]::combine|\[string\]::join|(?<![A-Za-z])-join\b|"
+    r"\[\s*char\s*\]|getenvironmentvariable)"
+)
+_WILDCARD_TOKEN_RE = re.compile(r"[*?]")
+_FILE_ENUMERATION_RE = re.compile(
+    r"(?ix)\b(?:get-childitem|gci|dir|ls)\b"
+)
+_FILE_CONTENT_OP_RE = re.compile(
+    r"(?ix)\b(?:get-content|gc|cat|type|select-string|import-csv|"
+    r"copy-item|move-item|set-content|add-content|out-file|"
+    r"clear-content|export-csv)\b"
 )
 _FILE_OPERATION_RE = re.compile(
     r"(?ix)\b(?:get-content|set-content|add-content|clear-content|out-file|"
@@ -136,6 +155,9 @@ _VARIABLE_REFERENCE_RE = re.compile(
 )
 _PLAIN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./+=-])[A-Za-z0-9_./+=-]{12,128}(?![A-Za-z0-9_./+=-])"
+)
+_SHORT_LOW_RUN_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z0-9])\1{4,}(?![A-Za-z0-9])"
 )
 _SENSITIVE_SHELL_FILE_RE = re.compile(
     r"(?ix)"
@@ -264,14 +286,151 @@ def _normalize_shell_command_for_guard(command: str) -> str:
     return view
 
 
+_CHAR_CODE_RE = re.compile(
+    r"(?i)\[\s*char\s*\]\s*(?:0[xX]([0-9A-Fa-f]+)|([0-9]+))"
+)
+_QUOTED_LITERAL_RE = re.compile(r"'([^'\r\n]*)'|\"([^\"\r\n]*)\"")
+_JOIN_ARRAY_RE = re.compile(
+    r"""(?is)-join\s*@?\("""
+    r"""\s*((?:['"][^'"\r\n]*['"]\s*,?\s*)+)\)"""
+)
+_STRING_JOIN_RE = re.compile(
+    r"""(?is)\[string\]::join\(\s*['"][^'"]*['"]\s*,\s*@\("""
+    r"""\s*((?:['"][^'"\r\n]*['"]\s*,?\s*)+)\)\s*\)"""
+)
+_SINGLE_CONCAT_RE = re.compile(r"'([^'\r\n]*)'\s*\+\s*'([^'\r\n]*)'")
+_DOUBLE_CONCAT_RE = re.compile(r'"([^"\r\n]*)"\s*\+\s*"([^"\r\n]*)"')
+_PS_ASSIGN_RE = re.compile(
+    r"(?m)\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\r\n]+)"
+)
+
+
+def _extract_static_string(expression: str) -> str | None:
+    """Best-effort static string extraction for obfuscation checks only."""
+    expr = str(expression or "").strip()
+    for _ in range(4):
+        if expr.startswith("(") and expr.endswith(")"):
+            expr = expr[1:-1].strip()
+            continue
+        lowered = expr.lower()
+        if lowered.startswith("[string]") and expr.endswith(")"):
+            inner_start = expr.find("(")
+            if inner_start >= 0:
+                expr = expr[inner_start + 1 : -1].strip()
+                continue
+        if lowered.startswith("get-command"):
+            rest = expr[len("get-command") :].strip()
+            if rest.startswith("(") and rest.endswith(")"):
+                rest = rest[1:-1].strip()
+            expr = rest
+            continue
+        break
+    if len(expr) >= 2 and expr[0] == expr[-1] and expr[0] in {"'", '"'}:
+        content = expr[1:-1]
+        if expr[0] == '"' and ("$" in content or "`" in content):
+            return None
+        return content
+    if re.fullmatch(r"[A-Za-z0-9_.\\/:-]{1,128}", expr):
+        # Bare literal only when it looks like a command/flag fragment.
+        if expr.lower() in {"true", "false", "null"}:
+            return None
+        return expr
+    return None
+
+
+def _resolve_static_shell_view(command: str) -> str:
+    """Resolve simple static string concatenation/variables/char codes.
+
+    This is a static policy view, never executed.  It lets the guard see the
+    effective target of expressions like ``'ie' + 'x'``, ``-join @('http',
+    '://', ...)``, ``[char]105`` or ``$p='powershell'; & $p``.
+    """
+    view = str(command or "")
+
+    def replace_char(match: re.Match[str]) -> str:
+        raw = match.group(1) or match.group(2)
+        try:
+            code = int(raw, 16 if match.group(1) else 10)
+        except ValueError:
+            return match.group(0)
+        if 32 <= code <= 126:
+            char = chr(code)
+            if char in {"'", "\\"}:
+                return "'" + char + "'"
+            return f"'{char}'"
+        return match.group(0)
+
+    for _ in range(3):
+        updated = _CHAR_CODE_RE.sub(replace_char, view)
+        if updated == view:
+            break
+        view = updated
+
+    def replace_join(match: re.Match[str]) -> str:
+        pieces = [
+            group[0] if group[0] is not None else group[1]
+            for group in _QUOTED_LITERAL_RE.findall(match.group(1))
+        ]
+        joined = "".join(pieces)
+        return '"' + joined.replace('"', "") + '"'
+
+    for _ in range(3):
+        updated = _STRING_JOIN_RE.sub(replace_join, view)
+        updated = _JOIN_ARRAY_RE.sub(replace_join, updated)
+        if updated == view:
+            break
+        view = updated
+    for _ in range(6):
+        updated = _SINGLE_CONCAT_RE.sub(
+            lambda m: "'" + m.group(1) + m.group(2) + "'", view
+        )
+        updated = _DOUBLE_CONCAT_RE.sub(
+            lambda m: '"' + m.group(1) + m.group(2) + '"', updated
+        )
+        if updated == view:
+            break
+        view = updated
+
+    variables: dict[str, str] = {}
+    for _ in range(3):
+        changed = False
+        for match in _PS_ASSIGN_RE.finditer(view):
+            name = match.group(1)
+            value = _extract_static_string(match.group(2))
+            if value is not None and variables.get(name) != value:
+                variables[name] = value
+                changed = True
+        if not changed:
+            break
+    for name in sorted(variables, key=len, reverse=True):
+        value = variables[name]
+        view = re.sub(
+            r"(?<![A-Za-z0-9_])\$" + re.escape(name) + r"(?![A-Za-z0-9_])",
+            lambda _m, _v=value: _v,
+            view,
+        )
+    # Unwrap ``& ('cmd')`` / ``& ('a'+'b')`` static command tokens.
+    view = re.sub(
+        r"""&\s*\(\s*['"]([A-Za-z0-9_.\\/:-]+)['"]\s*\)""",
+        lambda m: "& " + m.group(1),
+        view,
+    )
+    view = re.sub(
+        r"""&\s*['"]([A-Za-z0-9_.\\/:-]+)['"]""", lambda m: "& " + m.group(1), view
+    )
+    return view
+
+
 def _shell_command_is_obfuscated(command: str) -> str | None:
     view = _normalize_shell_command_for_guard(command)
-    for candidate in (command, view):
+    resolved = _resolve_static_shell_view(view)
+    for candidate in (command, view, resolved):
         match = _SHELL_OBFUSCATION_RE.search(candidate)
         if match is not None:
             return match.group(0).strip()
-    if _SCRIPT_FILE_INVOCATION_RE.search(view):
-        return "powershell -File script execution"
+    for candidate in (view, resolved):
+        if _SCRIPT_FILE_INVOCATION_RE.search(candidate):
+            return "powershell -File script execution"
     # cmd environment-variable command construction (``set X=... & %X%``).
     variables: dict[str, str] = {}
     for set_match in re.finditer(
@@ -292,6 +451,11 @@ def _shell_command_is_obfuscated(command: str) -> str | None:
             lambda m: variables.get(m.group(1).upper(), m.group(0)),
             view,
         )
+        expanded = re.sub(
+            r"!([A-Za-z_][A-Za-z0-9_]*)!",
+            lambda m: variables.get(m.group(1).upper(), m.group(0)),
+            expanded,
+        )
         obf = _SHELL_OBFUSCATION_RE.search(expanded)
         if obf is not None:
             return obf.group(0).strip()
@@ -301,7 +465,139 @@ def _shell_command_is_obfuscated(command: str) -> str | None:
             view,
         ):
             return "environment-variable command construction"
+        if re.search(
+            r"!([A-Za-z_][A-Za-z0-9_]*)!",
+            view,
+        ) and expanded != view:
+            return "delayed environment-variable command construction"
     return None
+
+
+def _shell_is_link_like(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None:
+            return bool(isjunction(path))
+    except OSError:
+        return True
+    return False
+
+
+def _shell_enumeration_candidates(
+    root: Path, guard_view: str
+) -> list[tuple[Path, str]]:
+    """Expand workspace wildcard/enumeration targets for static checks."""
+    tokens = _path_candidate_tokens(guard_view)
+    enumeration = _FILE_ENUMERATION_RE.search(guard_view) is not None
+    content_op = _FILE_CONTENT_OP_RE.search(guard_view) is not None
+    patterns: list[str] = []
+    for token in tokens:
+        candidate = token.strip()
+        if not candidate or candidate.startswith("-"):
+            continue
+        if _WILDCARD_TOKEN_RE.search(candidate):
+            if "://" in candidate or candidate.startswith(("$", "%")):
+                continue
+            patterns.append(candidate)
+    if not enumeration and not (content_op and patterns):
+        return []
+    recursive = bool(re.search(r"(?ix)(?:^|\s)-(?:recurse|r)\b", guard_view))
+    results: dict[str, tuple[Path, str]] = {}
+
+    def add(path: Path) -> None:
+        try:
+            if not path.is_file() or _shell_is_link_like(path):
+                return
+            resolved = Path(os.path.realpath(path))
+            if not _is_within_workspace(resolved, root):
+                return
+            rel = resolved.relative_to(Path(os.path.realpath(root))).as_posix()
+            results[rel] = (resolved, rel)
+        except (OSError, ValueError):
+            return
+
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            current = Path(dirpath)
+            dirnames[:] = [
+                name
+                for name in sorted(dirnames)
+                if not _shell_is_link_like(current / name)
+            ]
+            for filename in sorted(filenames):
+                path = current / filename
+                rel = path.relative_to(root).as_posix()
+                if patterns:
+                    matched = False
+                    for pattern in patterns:
+                        norm = pattern.replace("\\", "/").strip().strip("'\"")
+                        if not norm:
+                            continue
+                        base_pat = norm.rsplit("/", 1)[-1]
+                        if fnmatch.fnmatch(filename.casefold(), base_pat.casefold()):
+                            matched = True
+                            break
+                        if fnmatch.fnmatch(rel.casefold(), norm.casefold()):
+                            matched = True
+                            break
+                    if not matched:
+                        continue
+                add(path)
+    elif patterns:
+        for pattern in patterns:
+            norm = pattern.replace("\\", "/").strip().strip("'\"")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            if (
+                not norm
+                or norm.startswith("/")
+                or re.match(r"^[A-Za-z]:", norm)
+                or ".." in norm.split("/")
+            ):
+                continue
+            try:
+                for path in root.glob(norm):
+                    add(path)
+            except (OSError, ValueError):
+                continue
+    elif enumeration and content_op:
+        try:
+            for path in sorted(root.iterdir()):
+                add(path)
+        except OSError:
+            pass
+    return sorted(results.values(), key=lambda item: item[1])
+
+
+def _check_shell_file_contents(
+    resolved_candidate: Path, token: str, vault: LocalTokenVault
+) -> None:
+    try:
+        if resolved_candidate.stat().st_size > 512_000:
+            return
+        data = resolved_candidate.read_bytes()
+    except OSError:
+        return
+    if b"\x00" in data[:4096]:
+        return
+    text = data.decode("utf-8", errors="replace")
+    scrubbed = vault.scrub(text, origin_path=resolved_candidate)
+    if scrubbed.text != text:
+        raise ToolError(
+            "secret exposure blocked: shell command references "
+            "a file containing secret-like data "
+            f"({token})",
+            code="shell_secret_access",
+        )
+    if _contains_low_entropy_token(text):
+        raise ToolError(
+            "secret exposure blocked: shell command references "
+            "a file containing low-entropy token-like data "
+            f"({token})",
+            code="shell_secret_access",
+        )
 
 
 def _validate_shell_paths_and_secrets(
@@ -318,6 +614,7 @@ def _validate_shell_paths_and_secrets(
     """
     root = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
     guard_view = _normalize_shell_command_for_guard(command)
+    resolved_view = _resolve_static_shell_view(guard_view)
 
     # 1) Explicit sensitive filenames anywhere in the command (even without a
     # path separator, e.g. ``Get-Content .env``).  Normalized for backup
@@ -344,39 +641,52 @@ def _validate_shell_paths_and_secrets(
     # 2) Dynamic path construction (``$env:TEMP``, ``Join-Path``, ``%TEMP%``,
     # ``[IO.Path]::GetFullPath``, pipeline copies, ``cmd cd``) cannot be
     # verified against the workspace root, so fail closed before execution.
-    if _DYNAMIC_PATH_ENV_RE.search(guard_view):
-        raise ToolDenied(
-            "shell path denied (unknown_path_variable): dynamic environment "
-            "path cannot be verified against the workspace",
-            code="path_denied",
-        )
-    if _DYNAMIC_PATH_CTOR_RE.search(guard_view) and (
-        _FILE_OPERATION_RE.search(guard_view)
-        or _VARIABLE_REFERENCE_RE.search(guard_view)
-    ):
-        raise ToolDenied(
-            "shell path denied (unknown_path_variable): dynamically constructed "
-            "file path cannot be verified against the workspace",
-            code="path_denied",
-        )
-    if re.search(
-        r"(?ix)(?:\bcd\b|\bset-location\b|\bpushd\b|\bchdir\b)[^\r\n;|&]*"
-        r"(?:%[A-Za-z_]|\$env:|\$[A-Za-z_])",
-        guard_view,
-    ):
-        raise ToolDenied(
-            "shell path denied (unknown_path_variable): directory change to a "
-            "dynamic location cannot be verified",
-            code="path_denied",
-        )
-    if _FILE_OPERATION_RE.search(guard_view) and _VARIABLE_REFERENCE_RE.search(
-        guard_view
-    ):
-        raise ToolDenied(
-            "shell path denied (unknown_path_variable): file operation uses "
-            "unverified dynamic path/variable",
-            code="path_denied",
-        )
+    for dynamic_view in (guard_view, resolved_view):
+        if _DYNAMIC_PATH_ENV_RE.search(dynamic_view):
+            raise ToolDenied(
+                "shell path denied (unknown_path_variable): dynamic environment "
+                "path cannot be verified against the workspace",
+                code="path_denied",
+            )
+        if _DYNAMIC_PATH_CTOR_RE.search(dynamic_view) and (
+            _FILE_OPERATION_RE.search(dynamic_view)
+            or _VARIABLE_REFERENCE_RE.search(dynamic_view)
+        ):
+            raise ToolDenied(
+                "shell path denied (unknown_path_variable): dynamically constructed "
+                "file path cannot be verified against the workspace",
+                code="path_denied",
+            )
+        if re.search(
+            r"(?ix)(?:\bcd\b|\bset-location\b|\bpushd\b|\bchdir\b)[^\r\n;|&]*"
+            r"(?:%[A-Za-z_]|\$env:|\$[A-Za-z_]|\$\{)",
+            dynamic_view,
+        ):
+            raise ToolDenied(
+                "shell path denied (unknown_path_variable): directory change to a "
+                "dynamic location cannot be verified",
+                code="path_denied",
+            )
+        if _FILE_OPERATION_RE.search(dynamic_view) and _VARIABLE_REFERENCE_RE.search(
+            dynamic_view
+        ):
+            raise ToolDenied(
+                "shell path denied (unknown_path_variable): file operation uses "
+                "unverified dynamic path/variable",
+                code="path_denied",
+            )
+
+    # 2b) Wildcard / recursive enumeration that can reach sensitive files or
+    # files containing secret-like data (``Get-ChildItem *bak* | Get-Content``).
+    for enumerated, rel in _shell_enumeration_candidates(root, guard_view):
+        kind = sensitive_name_kind(enumerated.name)
+        if kind is not None:
+            raise ToolError(
+                "secret exposure blocked: shell enumeration reaches a protected "
+                f"secret/config path ({rel})",
+                code="shell_secret_access",
+            )
+        _check_shell_file_contents(enumerated, rel, vault)
 
     for raw_token in _path_candidate_tokens(guard_view):
         token = raw_token.strip()
@@ -403,6 +713,30 @@ def _validate_shell_paths_and_secrets(
             or lowered.endswith(_PATH_EXTENSIONS)
         )
         if not looks_path_like:
+            if (
+                token.startswith(("-", "/"))
+                or _WILDCARD_TOKEN_RE.search(token)
+                or "$" in token
+                or "%" in token
+            ):
+                continue
+            if _FILE_OPERATION_RE.search(guard_view):
+                candidate = root / token
+                try:
+                    if (
+                        _is_within_workspace(candidate, root)
+                        and candidate.is_file()
+                        and not _shell_is_link_like(candidate)
+                    ):
+                        resolved_candidate = Path(os.path.realpath(candidate))
+                        if _is_within_workspace(resolved_candidate, root):
+                            _check_shell_file_contents(
+                                resolved_candidate, token, vault
+                            )
+                except ToolError:
+                    raise
+                except OSError:
+                    pass
             continue
         if token.startswith(("$", "%")) or "$env:" in lowered or "%" in token or "$(" in token:
             raise ToolDenied(
@@ -432,30 +766,7 @@ def _validate_shell_paths_and_secrets(
         except OSError:
             resolved_candidate = candidate
         if resolved_candidate.is_file():
-            try:
-                if resolved_candidate.stat().st_size <= 512_000:
-                    data = resolved_candidate.read_bytes()
-                    if b"\x00" not in data[:4096]:
-                        text = data.decode("utf-8", errors="replace")
-                        scrubbed = vault.scrub(text, origin_path=resolved_candidate)
-                        if scrubbed.text != text:
-                            raise ToolError(
-                                "secret exposure blocked: shell command references "
-                                "a file containing secret-like data "
-                                f"({token})",
-                                code="shell_secret_access",
-                            )
-                        if _contains_low_entropy_token(text):
-                            raise ToolError(
-                                "secret exposure blocked: shell command references "
-                                "a file containing low-entropy token-like data "
-                                f"({token})",
-                                code="shell_secret_access",
-                            )
-            except ToolError:
-                raise
-            except OSError:
-                pass
+            _check_shell_file_contents(resolved_candidate, token, vault)
 
     env_configured = set(configured_key_env_names(None))
     env_configured.update({"NINE_ROUTER_API_KEY"})
@@ -466,27 +777,56 @@ def _validate_shell_paths_and_secrets(
     return secret_env_ref
 
 
-def _contains_low_entropy_token(text: str) -> bool:
-    """Detect standalone token-like low-entropy values (non-prose, no IDs)."""
+def _shell_value_low_entropy(value: str) -> bool:
+    text = str(value or "")
+    if len(text) < 5 or len(text) > 128:
+        return False
+    if not all(ch.isalnum() for ch in text):
+        return False
+    if len(text) >= 12:
+        return _looks_like_low_entropy_token(text)
+    return len(set(text)) <= 2
+
+
+def _shell_low_entropy_fragments(text: str) -> list[str]:
+    """Find low-entropy token-like values, including split/prefix forms."""
+    if not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def consider(value: str) -> None:
+        candidate = str(value or "").strip()
+        if not candidate or candidate in seen:
+            return
+        if _looks_like_path_value(candidate) or _is_safe_literal_token(candidate):
+            return
+        if _shell_value_low_entropy(candidate):
+            seen.add(candidate)
+            found.append(candidate)
+
     for match in _PLAIN_TOKEN_RE.finditer(text):
         token = match.group(0)
         if _looks_like_path_value(token) or _is_safe_literal_token(token):
             continue
-        if _looks_like_low_entropy_token(token):
-            return True
-    return False
+        consider(token)
+        if any(sep in token for sep in ("-", "=")):
+            for part in re.split(r"[-=]", token):
+                consider(part)
+    for match in _SHORT_LOW_RUN_RE.finditer(text):
+        consider(match.group(0))
+    return found
+
+
+def _contains_low_entropy_token(text: str) -> bool:
+    """Detect standalone token-like low-entropy values (non-prose, no IDs)."""
+    return bool(_shell_low_entropy_fragments(text))
 
 
 def _redact_shell_plain_low_entropy(text: str, vault: LocalTokenVault) -> str:
     if not text:
         return text
-    found: list[str] = []
-    for match in _PLAIN_TOKEN_RE.finditer(text):
-        token = match.group(0)
-        if _looks_like_path_value(token) or _is_safe_literal_token(token):
-            continue
-        if _looks_like_low_entropy_token(token):
-            found.append(token)
+    found = _shell_low_entropy_fragments(text)
     if not found:
         return text
     for token in sorted(set(found), key=len, reverse=True):
@@ -507,9 +847,12 @@ def _enforce_shell_network_policy(
 
     allowlist = _shell_network_allowlist(config)
     guard_view = _normalize_shell_command_for_guard(command)
+    resolved_view = _resolve_static_shell_view(guard_view)
     if _VARIABLE_REFERENCE_RE.search(guard_view) or re.search(
         r"""(?ix)(?:['"][^'"]*https?://[^'"]*['"]\s*\+|"""
-        r"""(?:\+|\.join\b)[^\r\n]{0,80}https?://)""",
+        r"""(?:\+|\.join\b|-join\b|::join\b)[^\r\n]{0,160}https?://|"""
+        r"""['"]https?['"]\s*\+\s*['"]://['"]|"""
+        r"""['"]://['"]\s*\+)""",
         guard_view,
     ):
         raise ToolError(
@@ -517,7 +860,12 @@ def _enforce_shell_network_policy(
             "construction is not allowed",
             code="shell_network_denied",
         )
-    urls = [match.group(0).rstrip(".,;") for match in _URL_RE.finditer(guard_view)]
+    urls: list[str] = []
+    for candidate_view in (guard_view, resolved_view):
+        for match in _URL_RE.finditer(candidate_view):
+            url = match.group(0).rstrip(".,;")
+            if url not in urls:
+                urls.append(url)
     targets: list[str] = []
     if urls:
         for url in urls:
@@ -538,11 +886,14 @@ def _enforce_shell_network_policy(
                 )
             targets.append(host)
     else:
-        hosts = [
-            match.group(0).strip("[]")
-            for match in _HOSTISH_RE.finditer(guard_view)
-            if match.group(0).lower() not in {"system.net", "net.sockets"}
-        ]
+        hosts = []
+        for candidate_view in (guard_view, resolved_view):
+            for match in _HOSTISH_RE.finditer(candidate_view):
+                host = match.group(0).strip("[]")
+                if host.lower() in {"system.net", "net.sockets"}:
+                    continue
+                if host not in hosts:
+                    hosts.append(host)
         for host in hosts:
             lowered = host.lower().rstrip(".")
             if (

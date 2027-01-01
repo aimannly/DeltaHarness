@@ -1322,24 +1322,56 @@ class MultiAgentOrchestrator:
     def _restore_merge_journal(
         self, agent_task_id: str, entries: list[dict[str, Any]]
     ) -> list[str]:
-        """Restore workspace targets to their pre-merge state."""
+        """Restore workspace targets to their pre-merge state.
+
+        All entries are preflighted before touching the workspace.  A missing
+        or invalid backup for an ``existed=True`` entry fails closed so the
+        journal and backup are preserved for operator recovery and the merge
+        does not proceed as if recovery succeeded.
+        """
         backup_dir = self._merge_backup_dir(agent_task_id).resolve()
-        restored: list[str] = []
+        prepared: list[tuple[str, Path, bool, Path | None]] = []
         for entry in reversed(entries):
             relative = self._normalize_target(str(entry.get("relative") or ""))
             target = self.workspace / relative
             self._validate_merge_path(target, relative)
             existed = bool(entry.get("existed"))
             backup_file = str(entry.get("backup_file") or "")
+            backup_path: Path | None = None
             if existed:
                 if not backup_file:
-                    continue
-                backup_path = (backup_dir / backup_file).resolve()
-                if backup_dir not in backup_path.parents:
-                    continue
-                if not backup_path.is_file() or _is_link_like(backup_path):
-                    continue
-                data = backup_path.read_bytes()
+                    raise MultiAgentError(
+                        "cannot recover pending merge journal for "
+                        f"{agent_task_id}: missing backup_file for {relative}",
+                        code="merge_recovery_failed",
+                    )
+                candidate = (backup_dir / backup_file).resolve()
+                if backup_dir not in candidate.parents:
+                    raise MultiAgentError(
+                        "cannot recover pending merge journal for "
+                        f"{agent_task_id}: backup path escapes backup directory",
+                        code="merge_recovery_failed",
+                    )
+                if not candidate.is_file() or _is_link_like(candidate):
+                    raise MultiAgentError(
+                        "cannot recover pending merge journal for "
+                        f"{agent_task_id}: backup missing for {relative}",
+                        code="merge_recovery_failed",
+                    )
+                backup_path = candidate
+            prepared.append((relative, target, existed, backup_path))
+        restored: list[str] = []
+        for relative, target, existed, backup_path in prepared:
+            if existed:
+                assert backup_path is not None
+                try:
+                    data = backup_path.read_bytes()
+                except OSError as exc:
+                    raise MultiAgentError(
+                        "cannot recover pending merge journal for "
+                        f"{agent_task_id}: cannot read backup for {relative}: {exc}",
+                        code="merge_recovery_failed",
+                    ) from exc
                 self._ensure_merge_parent(target, relative)
                 self._validate_merge_path(target, relative)
                 tmp = target.with_name(
@@ -1378,18 +1410,32 @@ class MultiAgentOrchestrator:
             return
         try:
             payload = json.loads(journal_path.read_text(encoding="utf-8"))
-            entries = payload.get("entries") if isinstance(payload, dict) else None
-            if not isinstance(entries, list):
-                entries = []
-            self._restore_merge_journal(
-                agent_task_id, [item for item in entries if isinstance(item, dict)]
+        except (OSError, ValueError) as exc:
+            raise MultiAgentError(
+                f"cannot recover pending merge journal for {agent_task_id}: "
+                f"invalid journal ({exc})",
+                code="merge_recovery_failed",
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
+            raise MultiAgentError(
+                f"cannot recover pending merge journal for {agent_task_id}: "
+                "invalid journal structure",
+                code="merge_recovery_failed",
             )
-        finally:
-            if journal_path.is_file():
-                journal_path.unlink()
-            backup_dir = self._merge_backup_dir(agent_task_id)
-            if backup_dir.exists():
-                _safe_remove_tree(backup_dir)
+        raw_entries = payload["entries"]
+        if any(not isinstance(item, dict) for item in raw_entries):
+            raise MultiAgentError(
+                f"cannot recover pending merge journal for {agent_task_id}: "
+                "invalid journal entry",
+                code="merge_recovery_failed",
+            )
+        self._restore_merge_journal(agent_task_id, raw_entries)
+        # Cleanup happens only after the workspace was restored successfully.
+        if journal_path.is_file():
+            journal_path.unlink()
+        backup_dir = self._merge_backup_dir(agent_task_id)
+        if backup_dir.exists():
+            _safe_remove_tree(backup_dir)
 
     def _recover_pending_merge_journals(self) -> None:
         if not self.agents_root.is_dir():
@@ -1398,12 +1444,7 @@ class MultiAgentOrchestrator:
             self.agents_root.glob("*/merge-journal.json")
         ):
             task_id = journal.parent.name
-            try:
-                self._recover_merge_journal(task_id)
-            except Exception:
-                # Best-effort recovery: do not hide a corrupt journal on the
-                # current merge; the original error will surface if it matters.
-                continue
+            self._recover_merge_journal(task_id)
 
     def merge(
         self,
