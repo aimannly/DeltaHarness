@@ -23,7 +23,7 @@ from delta_harness.router import NineRouterClient, UsageMetrics
 from delta_harness.tui import events as ev
 from delta_harness.tui import palette as palette_mod
 from delta_harness.tui import render
-from delta_harness.tui.app import CockpitApp
+from delta_harness.tui.app import CockpitApp, CommandOverlayModal
 
 CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
@@ -76,7 +76,7 @@ def _find_texts(app: CockpitApp) -> str:
     chunks.append(str(app.query_one("#inspector-pane").render()))
     chunks.append(str(app.query_one("#stream-live").render()))
     chunks.append(str(app.query_one("#transcript-footer").render()))
-    chunks.append(str(app.query_one("#composer-head").render()))
+    chunks.append(str(app.query_one("#composer-hint").render()))
     transcript = app.query_one("#transcript-pane", RichLog)
     chunks.extend(strip.text for strip in transcript.lines)
     return "\n".join(chunks)
@@ -164,19 +164,39 @@ def test_pilot_full_turn_streaming_mock_transport_and_scrubbed_secret(
             assert app.state.connection == "ok"
             assert len(calls) == 1
             assert GHP not in json.dumps(calls[0], ensure_ascii=False)
-            # /context and /usage are local (no extra LLM call).
+            # /context and /usage are local (no extra LLM call) and open the
+            # centered CommandOverlayModal layer instead of the chat transcript.
             composer.value = "/context"
             await pilot.press("enter")
             await _wait_until(
                 lambda: any(e.kind == "context" for e in app.state.transcript),
                 pilot,
             )
+            await _wait_until(
+                lambda: isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            assert "Kapasitas Kapsul" in str(
+                app.screen.query_one("#overlay-body").render()
+            )
+            await pilot.press("escape")
+            await _wait_until(
+                lambda: not isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            composer.focus()
             composer.value = "/usage 1"
             await pilot.press("enter")
             await _wait_until(
                 lambda: any(e.kind == "usage" for e in app.state.transcript),
                 pilot,
             )
+            await _wait_until(
+                lambda: isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            await pilot.press("q")
+            await _wait_until(
+                lambda: not isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            composer.focus()
             await pilot.pause(0.3)
             assert len(calls) == 1
             assert "Rincian konteks" in _find_texts(app)
@@ -369,40 +389,37 @@ def test_pilot_layout_switches_when_resized(tmp_path: Path) -> None:
             status_bar = app.query_one("#status-bar")
             rail = app.query_one("#rail-pane")
             assert app.layout_tier == "wide"
-            assert rail.size.width == 15
-            assert rail.region.width == 18
-            assert app.query_one("#inspector-pane").region.width == 36
+            assert rail.display is False
+            assert app.query_one("#inspector-pane").display is False
             assert "\n" not in str(top_bar.render())
             assert len(str(status_bar.render()).splitlines()) == 1
             await pilot.resize_terminal(80, 24)
             await pilot.pause(0.2)
             assert app.layout_tier == "compact"
             assert app.query_one("#inspector-pane").display is False
-            assert app.query_one("#rail-strip").display is True
-            assert top_bar.size.height == 2
-            assert status_bar.size.height == 3
+            assert app.query_one("#rail-strip").display is False
+            assert top_bar.size.height == 1
+            assert status_bar.size.height == 1
             compact_top = str(top_bar.render())
-            assert len(compact_top.splitlines()) == 2
+            assert len(compact_top.splitlines()) == 1
             assert "9router:" in compact_top
-            assert "epoch" in compact_top
+            assert "EXEC" in compact_top
             compact_status = str(status_bar.render())
-            assert len(compact_status.splitlines()) == 3
-            assert "usage:" in compact_status
-            assert "siap" in compact_status
+            assert len(compact_status.splitlines()) == 1
+            assert "ctx " in compact_status
             await pilot.resize_terminal(70, 24)
             await pilot.pause(0.2)
             assert app.layout_tier == "minimal"
             assert app.query_one("#rail-pane").display is False
             assert app.query_one("#rail-strip").display is False
-            assert len(str(top_bar.render()).splitlines()) == 2
+            assert len(str(top_bar.render()).splitlines()) == 1
             assert "9router:" in str(top_bar.render())
-            assert len(str(status_bar.render()).splitlines()) == 3
+            assert len(str(status_bar.render()).splitlines()) == 1
             await pilot.resize_terminal(130, 30)
             await pilot.pause(0.2)
             assert app.layout_tier == "wide"
-            assert app.query_one("#inspector-pane").display is True
-            assert app.query_one("#rail-pane").display is True
-            assert rail.size.width == 15
+            assert app.query_one("#inspector-pane").display is False
+            assert app.query_one("#rail-pane").display is False
             assert top_bar.region.height == 2
             assert top_bar.size.height == 1
             assert status_bar.region.height == 1
@@ -440,19 +457,12 @@ def test_pilot_layout_tiers_by_terminal_width(
             rail = app.query_one("#rail-pane")
             inspector = app.query_one("#inspector-pane")
             strip = app.query_one("#rail-strip")
-            if tier == "wide":
-                assert rail.display is True
-                assert inspector.display is True
-                assert strip.display is False
-            elif tier == "compact":
-                assert rail.display is False
-                assert strip.display is True
-                assert inspector.display is False
-            else:
-                assert rail.display is False
-                assert strip.display is False
-                assert inspector.display is False
-                assert app.query_one("#composer").display is True
+            assert rail.display is False
+            assert inspector.display is False
+            assert strip.display is False
+            assert app.query_one("#composer").display is True
+            assert "\n" not in str(app.query_one("#top-bar").render())
+            assert len(str(app.query_one("#status-bar").render()).splitlines()) == 1
 
     asyncio.run(run())
 
@@ -1604,7 +1614,9 @@ def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
             )
             assert "/context" in str(palette_widget.render())
             assert "/planner" in str(palette_widget.render())
-            assert "... 13 perintah berikutnya" in str(palette_widget.render())
+            assert "SLASH COMMANDS" in str(palette_widget.render())
+            assert "▸ /context" in str(palette_widget.render())
+            assert "... 10 perintah berikutnya" in str(palette_widget.render())
             # All listed commands are real commands (unique, start with '/').
             assert len(palette_mod.COMMANDS) == 18
             assert all(c.name.startswith("/") for c in app.palette_items)
@@ -1630,13 +1642,21 @@ def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
                 lambda: any(e.kind == "context" for e in app.state.transcript),
                 pilot,
             )
+            await _wait_until(
+                lambda: isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            await pilot.press("escape")
+            await _wait_until(
+                lambda: not isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            composer.focus()
             assert calls == []
             # Ctrl+P opens the full palette even with an empty composer.
             await pilot.press("ctrl+p")
             await pilot.pause(0.05)
             assert app.palette_visible is True
             assert len(app.palette_items) == 18
-            assert "13 perintah berikutnya" in str(palette_widget.render())
+            assert "... 10 perintah berikutnya" in str(palette_widget.render())
             await pilot.press("down")
             await pilot.pause(0.05)
             assert app.palette_index == 1
@@ -1680,7 +1700,13 @@ def test_pilot_inspector_tabs_toggle_click_and_responsive_overlay(
             transcript_box = app.query_one("#transcript-box")
             workspace = app.query_one("#workspace")
             assert app.layout_tier == "wide"
+            assert inspector.display is False
+            await pilot.press("ctrl+b")
+            await pilot.pause(0.1)
             assert inspector.display is True
+            assert inspector.region.width == 28
+            assert workspace.has_class("inspector-hidden") is False
+            assert app._inspector_wide_open is True
             await pilot.press("ctrl+b")
             await pilot.pause(0.1)
             assert inspector.display is False
@@ -1701,14 +1727,14 @@ def test_pilot_inspector_tabs_toggle_click_and_responsive_overlay(
                 assert app.inspector_tab == tab
                 assert inspector.display is True
                 assert marker in str(inspector.render())
-            # Click the Usage tab on the tab bar row (row 1 under the header).
+            # Click the Usage tab on the compact tab bar row (row 1 under header).
             usage_start = next(
                 start
                 for label, start, _end in render.inspector_tab_layout()
                 if label == "Usage"
             )
             await pilot.click(
-                "#inspector-pane", offset=(2 + usage_start + 1, 2)
+                "#inspector-pane", offset=(2 + usage_start, 2)
             )
             await pilot.pause(0.1)
             assert app.inspector_tab == "Usage"
@@ -1748,7 +1774,7 @@ def test_pilot_inspector_tabs_toggle_click_and_responsive_overlay(
             assert app.layout_tier == "wide"
             assert inspector.display is True
             assert transcript_box.display is True
-            assert app.query_one("#rail-pane").display is True
+            assert app.query_one("#rail-pane").display is False
             assert workspace.has_class("inspector-overlay") is False
             assert workspace.has_class("inspector-hidden") is False
             composer = app.query_one("#composer")
@@ -1839,7 +1865,8 @@ def test_pilot_escape_cancels_turn_shows_spinner_and_accepts_next_prompt(
             assert app.state.last_turn_ok is False
             assert app.state.turn_status[1] is False
             finished_status = str(app.query_one("#status-bar").render())
-            assert "usage:" in finished_status
+            assert "ctx " in finished_status
+            assert "S-pilot-cancel-esc" in finished_status
             assert "bekerja" not in finished_status
             assert "Esc batalkan" not in finished_status
             footer = str(app.query_one("#transcript-footer").render())
@@ -1998,7 +2025,7 @@ def test_pilot_path_denied_and_patch_diff_render_clearly(
             assert "ctx " in status
             assert "cache" in status
             assert "est " in status
-            assert "usage:" in status
+            assert "vault " in status
             composer.value = "/exit"
             await pilot.press("enter")
 
@@ -2069,73 +2096,79 @@ def test_pilot_design_layout_geometry_composer_and_footer(tmp_path: Path) -> Non
             )
             await pilot.pause(0.2)
             top_bar = app.query_one("#top-bar")
-            rail = app.query_one("#rail-pane")
             transcript = app.query_one("#transcript-pane", RichLog)
             footer = app.query_one("#transcript-footer")
             inspector = app.query_one("#inspector-pane")
-            composer_shell = app.query_one("#composer-shell")
-            composer_bar = app.query_one("#composer-bar")
-            composer_head = app.query_one("#composer-head")
+            composer_wrap = app.query_one("#composer-wrap")
+            composer_prompt = app.query_one("#composer-prompt")
             composer = app.query_one("#composer")
+            mascot = app.query_one("#composer-mascot")
+            hint = app.query_one("#composer-hint")
             status_bar = app.query_one("#status-bar")
             workspace = app.query_one("#workspace")
+            hero = app.query_one("#hero")
 
             assert top_bar.region.height == 2
             assert top_bar.size.height == 1
             top_text = str(top_bar.render())
             assert "Δ DeltaHarness" in top_text
+            assert "v0.5" in top_text
             assert "EXEC" in top_text
             assert "9router:localhost:20128" in top_text
+            assert "\n" not in top_text
 
-            assert rail.region.width == 18
-            assert rail.size.width == 15
-            assert inspector.region.width == 36
-            assert inspector.size.width == 33
+            assert app.query_one("#rail-pane").display is False
+            assert inspector.display is False
             transcript_box = app.query_one("#transcript-box")
-            assert transcript_box.region.width == 80
-            assert transcript.region.x == 18
-            assert transcript.content_region.x == 20
-            assert transcript.content_region.width == 76
-            assert footer.region.width == 80
-            assert footer.content_region.width == 76
+            assert transcript_box.region.width == 134
+            assert hero.display is True
+            assert "DeltaHarness" in str(hero.render())
+            assert transcript.content_region.x == 2
+            assert transcript.content_region.width == 126
+            assert footer.region.width == 134
+            assert footer.content_region.width == 130
             footer_text = str(footer.render())
             assert "menunggu perintah berikutnya" in footer_text
             assert "cache prefix" in footer_text
 
-            # Composer shell is inset 2 columns, 5 rows tall with top/bottom
-            # rules; the cyan bar spans the 3 inner rows and the head/input
-            # share the same left edge.
-            assert composer_shell.region.x == 2
-            assert composer_shell.region.width == 130
-            assert composer_shell.region.height == 5
-            assert composer_bar.region.width == 1
-            assert composer_bar.region.height == 3
-            assert composer_head.region.height == 1
-            assert composer.region.height == 1
-            assert composer.region.x == composer_head.region.x
-            assert composer.region.y == composer_head.region.y + 1
-            head_text = str(composer_head.render())
-            assert "You ›" in head_text
-            assert "[EXEC]" in head_text
-            assert "Shift+Enter" in head_text
+            # Composer-wrap is inset 2 columns with round border, prompt ›,
+            # composer, right mascot badge, and hint row.
+            assert composer_wrap.region.x == 2
+            assert composer_wrap.region.width == 130
+            assert composer_wrap.region.height >= 4
+            assert str(composer_prompt.render()).strip() == "›"
+            assert composer.region.width > 40
+            assert composer.display is True
+            assert mascot.display is True
+            mascot_text = str(mascot.render())
+            assert any(glyph in mascot_text for glyph in ("●", "▐", "▼"))
+            hint_text = str(hint.render())
+            assert "enter kirim" in hint_text
+            assert "/ command overlay" in hint_text
+            assert "ctrl+b sidebar" in hint_text
+            assert "esc tutup" in hint_text
 
             assert status_bar.region.y == 33
             assert status_bar.region.height == 1
             assert status_bar.content_region.x == 2
             status_text = str(status_bar.render())
             assert "ctx " in status_text
-            assert "usage:" in status_text
+            assert "cache" in status_text
+            assert "est " in status_text
+            assert "vault " in status_text
+            assert "S-pilot-geometry" in status_text
 
-            # Ctrl+B hides the inspector and lets the transcript use the space.
-            await pilot.press("ctrl+b")
-            await pilot.pause(0.1)
-            assert inspector.display is False
-            assert workspace.has_class("inspector-hidden") is True
-            assert app.query_one("#transcript-box").region.width == 116
+            # Ctrl+B opens the slim inspector (width 28) and shrinks transcript.
             await pilot.press("ctrl+b")
             await pilot.pause(0.1)
             assert inspector.display is True
-            assert app.query_one("#transcript-box").region.width == 80
+            assert inspector.region.width == 28
+            assert workspace.has_class("inspector-hidden") is False
+            assert app.query_one("#transcript-box").region.width == 106
+            await pilot.press("ctrl+b")
+            await pilot.pause(0.1)
+            assert inspector.display is False
+            assert app.query_one("#transcript-box").region.width == 134
 
             composer.value = "/exit"
             await pilot.press("enter")

@@ -28,17 +28,22 @@ from delta_harness.tui.search import TranscriptMatch
 from delta_harness.tui.state import CockpitState, RailEntry
 
 __all__ = [
+    "ACCENT",
+    "ACCENT_SOFT",
     "ACTIVE_TAB_BG",
     "AMBER",
+    "BACKDROP",
     "BG",
     "BLUE",
     "BORDER",
+    "BORDER_INPUT",
     "BORDER_SOFT",
     "CODE_BG",
     "COMPOSER_BG",
     "CYAN",
     "DIFF_BG",
     "DIM",
+    "ELEVATED",
     "GREEN",
     "INPUT_BG",
     "INSPECTOR_ALL_TABS",
@@ -52,6 +57,8 @@ __all__ = [
     "RECEIPT_BG",
     "RED",
     "RULE",
+    "SIDEBAR_BG",
+    "SURFACE",
     "TEAL",
     "TEXT",
     "THEME_DARK",
@@ -78,13 +85,16 @@ __all__ = [
     "render_assistant_markdown",
     "render_command_panel",
     "render_composer_header",
+    "render_composer_hint",
     "render_confirmation_body",
     "render_confirmation_detail",
     "render_confirmation_header",
     "render_confirmation_meta",
+    "render_context_overlay",
     "render_diff_block",
     "render_diff_card",
     "render_footer_text",
+    "render_hero",
     "render_inspector",
     "render_keymap_help",
     "render_override_marker",
@@ -110,6 +120,7 @@ __all__ = [
     "render_tool_card",
     "render_tool_result_block",
     "render_top_bar",
+    "render_usage_overlay",
     "render_user_block",
     "render_user_card",
     "render_vault_block",
@@ -125,15 +136,24 @@ __all__ = [
 
 UNKNOWN = "tidak diketahui"
 
-# Dark palette sampled from design/1-utama.png and design/4-tanpa-inspector.png;
-# the light palette mirrors the same semantic roles for bright terminals.
+# Dark palette: OpenCode obsidian charcoal canvas with Claude Code terracotta
+# accent; the light palette mirrors the same semantic roles for bright terminals.
 _THEME_FIELDS = (
     "BG",
     "PANEL",
+    "SURFACE",
+    "ELEVATED",
+    "SIDEBAR_BG",
     "BORDER",
     "RULE",
+    "BORDER_SOFT",
+    "BORDER_INPUT",
     "TEXT",
     "MUTED",
+    "DIM",
+    "ACCENT",
+    "ACCENT_SOFT",
+    "BACKDROP",
     "CYAN",
     "TEAL",
     "YELLOW",
@@ -153,68 +173,80 @@ _THEME_FIELDS = (
     "INPUT_BG",
     "ACTIVE_TAB_BG",
     "PLAN_BG",
-    "DIM",
-    "BORDER_SOFT",
 )
 
 THEME_DARK: dict[str, str] = {
-    "BG": "#0d1117",
-    "PANEL": "#161b22",
-    "BORDER": "#29313e",
-    "RULE": "#2a3240",
-    "TEXT": "#e6edf3",
-    "MUTED": "#7d8590",
-    "CYAN": "#38bdf8",
-    "TEAL": "#34d399",
-    "YELLOW": "#fbbf24",
-    "AMBER": "#fbbf24",
-    "MAGENTA": "#f472b6",
+    "BG": "#111216",
+    "PANEL": "#17191f",
+    "SURFACE": "#17191f",
+    "ELEVATED": "#1d2028",
+    "SIDEBAR_BG": "#14161c",
+    "BORDER": "#262a35",
+    "RULE": "#20232c",
+    "BORDER_SOFT": "#20232c",
+    "BORDER_INPUT": "#2c313f",
+    "TEXT": "#eceef2",
+    "MUTED": "#8c92a4",
+    "DIM": "#5c6273",
+    "ACCENT": "#d97757",
+    "ACCENT_SOFT": "#2b201d",
+    "BACKDROP": "#090a0d",
+    "CYAN": "#7cb7e8",
+    "TEAL": "#5fc9ae",
+    "YELLOW": "#e6b86a",
+    "AMBER": "#e6b86a",
+    "MAGENTA": "#c58af9",
     "PURPLE": "#a78bfa",
-    "RED": "#f87171",
-    "GREEN": "#34d399",
-    "BLUE": "#60a5fa",
-    "CODE_BG": "#121820",
-    "USER_BG": "#1a2230",
-    "TOOL_BG": "#161b22",
-    "VAULT_BG": "#231522",
-    "RECEIPT_BG": "#141e2e",
-    "DIFF_BG": "#121820",
-    "COMPOSER_BG": "#161b22",
-    "INPUT_BG": "#1f232a",
-    "ACTIVE_TAB_BG": "#1c232d",
-    "PLAN_BG": "#1a1626",
-    "DIM": "#53585e",
-    "BORDER_SOFT": "#3b4149",
+    "RED": "#e06c75",
+    "GREEN": "#6ec89b",
+    "BLUE": "#7cb7e8",
+    "CODE_BG": "#14161c",
+    "USER_BG": "#1d2028",
+    "TOOL_BG": "#17191f",
+    "VAULT_BG": "#2b201d",
+    "RECEIPT_BG": "#182029",
+    "DIFF_BG": "#14171d",
+    "COMPOSER_BG": "#17191f",
+    "INPUT_BG": "#1d2028",
+    "ACTIVE_TAB_BG": "#2b201d",
+    "PLAN_BG": "#1c1a28",
 }
 
 THEME_LIGHT: dict[str, str] = {
-    "BG": "#f6f8fa",
+    "BG": "#f7f5f2",
     "PANEL": "#ffffff",
-    "BORDER": "#d0d7de",
-    "RULE": "#d8dee4",
-    "TEXT": "#1f2328",
-    "MUTED": "#59636e",
-    "CYAN": "#0969da",
-    "TEAL": "#1a7f37",
+    "SURFACE": "#ffffff",
+    "ELEVATED": "#f0ece7",
+    "SIDEBAR_BG": "#f3f0ec",
+    "BORDER": "#d8d2c8",
+    "RULE": "#e4ded5",
+    "BORDER_SOFT": "#ded8cf",
+    "BORDER_INPUT": "#d5cfc7",
+    "TEXT": "#1b1d22",
+    "MUTED": "#646a78",
+    "DIM": "#8c8f99",
+    "ACCENT": "#c25a3a",
+    "ACCENT_SOFT": "#f6e4dc",
+    "BACKDROP": "#ece8e1",
+    "CYAN": "#2b6fb8",
+    "TEAL": "#1a7f62",
     "YELLOW": "#9a6700",
     "AMBER": "#9a6700",
-    "MAGENTA": "#bf3989",
-    "PURPLE": "#8250df",
-    "RED": "#cf222e",
-    "GREEN": "#1a7f37",
-    "BLUE": "#0969da",
-    "CODE_BG": "#f0f2f4",
-    "USER_BG": "#ddf4ff",
-    "TOOL_BG": "#f6f8fa",
-    "VAULT_BG": "#fff0f6",
-    "RECEIPT_BG": "#e7f1ff",
-    "DIFF_BG": "#f0f2f4",
+    "MAGENTA": "#a8477a",
+    "PURPLE": "#6d4fd0",
+    "RED": "#c93a3a",
+    "GREEN": "#1f8a5b",
+    "BLUE": "#2b6fb8",
+    "CODE_BG": "#efece6",
+    "USER_BG": "#f3e8e2",
+    "TOOL_BG": "#fbfaf8",
+    "VAULT_BG": "#f9eef1",
+    "RECEIPT_BG": "#eaf3fb",
+    "DIFF_BG": "#eef3ef",
     "COMPOSER_BG": "#ffffff",
     "INPUT_BG": "#ffffff",
-    "ACTIVE_TAB_BG": "#dbeafe",
-    "PLAN_BG": "#f3e8ff",
-    "DIM": "#8c959f",
-    "BORDER_SOFT": "#afb8c1",
+    "ACTIVE_TAB_BG": "#f3e3da",
+    "PLAN_BG": "#f2edfb",
 }
 
 THEME_NAMES: tuple[str, ...] = ("dark", "light")
@@ -647,55 +679,63 @@ def _draw_top_line(parts: dict[str, str], *, bg: str, divider: str = "│") -> T
 
 
 def render_top_bar(state: CockpitState, *, width: int | None = None) -> Text:
-    parts = _top_parts(state)
-    if width is not None and int(width) < 120:
-        usable = max(24, int(width) - 2)
-        # Line 1: brand | badge | session | epoch; line 2: model | router.
-        head = (
-            " Δ DeltaHarness "
-            + " │ "
-            + f" {parts['badge']} "
-            + " │ "
-        )
-        tail1 = f" │ {parts['epoch']}"
-        session_budget = max(4, usable - len(head) - len(tail1) - 2)
-        session_text = _clip_text(parts["session"], session_budget)
-        out = Text(style=f"on {PANEL}")
-        out.append(" Δ DeltaHarness ", style=f"bold {TEXT} on {PANEL}")
-        out.append(" │ ", style=f"{MUTED} on {PANEL}")
-        out.append(f" {parts['badge']} ", style=parts["badge_style"])
-        out.append(" │ ", style=f"{MUTED} on {PANEL}")
-        out.append(f" {session_text} ", style=f"{TEXT} on {PANEL}")
-        out.append(tail1, style=f"{PURPLE} on {PANEL}")
-        out.append("\n")
-        router_tail = f" │ ● {parts['router']} "
-        model_budget = max(4, usable - 1 - 3 - len(router_tail) - 2)
-        model_text = _clip_text(parts["model"], model_budget)
-        out.append(" ", style=f"on {PANEL}")
-        out.append(f" {model_text} ", style=f"{TEXT} on {PANEL}")
-        out.append(" │ ", style=f"{MUTED} on {PANEL}")
-        out.append(" ● ", style=f"{parts['router_style']} on {PANEL}")
-        out.append(f"{parts['router']} ", style=f"{parts['router_style']} on {PANEL}")
-        return out
+    """Render the single-line obsidian top bar.
 
-    usable = max(24, int(width) - 2) if width is not None else 1000
-    line = _draw_top_line(parts, bg=PANEL)
-    if len(line.plain) > usable:
-        overflow = len(line.plain) - usable
-        # Trim the model first, then the session id, keeping every field visible.
-        for field in ("model", "session"):
-            if overflow <= 0:
-                break
-            current = str(parts[field])
-            floor = 8
-            if len(current) > floor:
-                cut = min(overflow, len(current) - floor)
-                parts[field] = _clip_text(current, len(current) - cut)
-                overflow -= cut
-        line = _draw_top_line(parts, bg=PANEL)
-        if len(line.plain) > usable:
-            line = Text(_clip_text(line.plain, usable), style=f"on {PANEL}")
-    return line
+    Format: ``Δ DeltaHarness v0.5 · <mode> · <model> · ● <provider/gateway>``.
+    The line is clipped instead of wrapped on narrow terminals.
+    """
+    badge = lane_badge(state)
+    badge_style = f"bold {YELLOW}" if badge == "PLAN" else f"bold {CYAN}"
+    model = _model_segment(state)
+    router_text, router_style = _router_segment(state)
+    sep = "  ·  "
+    usable: int | None = None
+    if width is not None:
+        usable = max(24, int(width) - 4)
+        brand_len = len("Δ DeltaHarness v0.5")
+        fixed = (
+            brand_len
+            + len(sep)
+            + len(badge)
+            + len(sep)
+            + len(sep)
+            + len("● ")
+            + len(router_text)
+        )
+        budget = usable - fixed
+        if budget < 10:
+            sep = " · "
+            fixed = (
+                brand_len
+                + len(sep)
+                + len(badge)
+                + len(sep)
+                + len(sep)
+                + len("● ")
+                + len(router_text)
+            )
+            budget = usable - fixed
+        if budget < len(model):
+            if budget <= 2:
+                model = ""
+            else:
+                model = model[: budget - 2].rstrip() + ".."
+
+    out = Text()
+    out.append("Δ ", style=f"bold {ACCENT}")
+    out.append("DeltaHarness", style=f"bold {TEXT}")
+    out.append(" v0.5", style=DIM)
+    out.append(sep, style=DIM)
+    out.append(badge, style=badge_style)
+    if model:
+        out.append(sep, style=DIM)
+        out.append(model, style=MUTED)
+    out.append(sep, style=DIM)
+    out.append("● ", style=router_style)
+    out.append(router_text, style=router_style)
+    if usable is not None and len(out.plain) > usable:
+        out = _restyle_clipped(out, usable)
+    return out
 
 
 def top_bar_plain(state: CockpitState) -> str:
@@ -828,6 +868,45 @@ def render_notice_line(state: CockpitState) -> Text:
     return out
 
 
+def _status_cache_segment(
+    state: CockpitState, *, now: float | None = None
+) -> tuple[Text, str]:
+    from delta_harness import cache_ttl
+
+    ttl_short = cache_ttl.format_cache_ttl_short(
+        status=str(getattr(state, "cache_status", "unknown") or "unknown"),
+        expires_at=getattr(state, "cache_expires_at", None),
+        now=now,
+    )
+    out = Text()
+    if ttl_short == "off":
+        out.append("cache off", style=MUTED)
+        return out, MUTED
+    if state.cache_ratio is None:
+        if ttl_short == "miss":
+            out.append("cache miss", style=YELLOW)
+            return out, YELLOW
+        out.append(f"cache {UNKNOWN}", style=MUTED)
+        return out, MUTED
+    pct = f"{state.cache_ratio * 100:.1f}".rstrip("0").rstrip(".")
+    style = YELLOW if ttl_short == "miss" else GREEN
+    out.append(f"cache {pct}%", style=style)
+    extras: list[tuple[str, str]] = []
+    if ttl_short:
+        ttl_style = AMBER if ttl_short not in {"miss"} else style
+        extras.append((ttl_short, ttl_style))
+    if getattr(state, "cache_free", False):
+        extras.append(("gratis", GREEN))
+    if extras:
+        out.append(" (", style=DIM)
+        for index, (label, label_style) in enumerate(extras):
+            if index:
+                out.append(" · ", style=DIM)
+            out.append(label, style=label_style)
+        out.append(")", style=DIM)
+    return out, style
+
+
 def render_status_bar(
     state: CockpitState,
     *,
@@ -836,87 +915,52 @@ def render_status_bar(
     width: int | None = None,
     now: float | None = None,
 ) -> Text:
-    cache_text = _format_cache(state, now=now)
-    cache_style = GREEN if state.cache_ratio is not None else MUTED
-    if cache_text.endswith(" miss"):
-        cache_style = YELLOW
-    elif cache_text.endswith(" off"):
-        cache_style = MUTED
-    cost_text, cost_style = _status_cost(state)
-    turns = int(state.turns_used or 0)
-    max_turns = int(state.max_turns_per_task or 0)
-    turn_text = f"turn {turns}/{max_turns}" if max_turns > 0 else f"turn {turns}"
-    usage_text, usage_style = _status_usage(state)
-    elapsed = 0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
-    spinner_text = spinner or "|"
-
+    """Render the single-line status bar (ctx · cache · est · vault · session)."""
     out = Text()
-    if width is not None and int(width) < 120:
-        # Three bounded lines fit 70-column terminals without wrapping, even
-        # when values are still "tidak diketahui" (status bar padding is 2).
-        usable = max(24, int(width) - 4)
-        ctx_text, ratio = _context_status(state)
-        line1 = Text()
-        line1.append_text(ctx_text)
-        if ratio is not None:
-            _append_status_bar(line1, ratio, cells=6)
-        line1.append("  │  ", style=MUTED)
-        line1.append(cache_text, style=cache_style)
-        out.append_text(_restyle_clipped(line1, usable))
-        out.append("\n")
-        line2 = Text()
-        line2.append(cost_text, style=cost_style)
-        line2.append("  │  ", style=MUTED)
-        line2.append(turn_text, style=TEXT)
-        line2.append("  │  ", style=MUTED)
-        line2.append(usage_text, style=usage_style)
-        out.append_text(_restyle_clipped(line2, usable))
-        out.append("\n")
-        if state.busy:
-            busy_text = f"{spinner_text} bekerja {elapsed:.1f}s  │  Esc batalkan"
-            out.append(_clip_text(busy_text, usable), style=f"bold {CYAN}")
-        else:
-            hint = "siap  │  Enter kirim · Shift+Enter/Ctrl+J baris baru"
-            out.append(_clip_text(hint, usable), style=MUTED)
-        return out
-
-    ctx_text, ratio = _context_status(state)
-    base = Text()
-    base.append_text(ctx_text)
-    if ratio is not None:
-        _append_status_bar(base, ratio)
-    base.append(" │ ", style=MUTED)
-    base.append(cache_text, style=cache_style)
-    base.append(" │ ", style=MUTED)
-    base.append(cost_text, style=cost_style)
-    base.append(" │ ", style=MUTED)
-    base.append(turn_text, style=TEXT)
-    base.append(" │ ", style=MUTED)
-    base.append(usage_text, style=usage_style)
+    ctx_text, _ratio = _context_status(state)
+    out.append_text(ctx_text)
+    out.append("  ·  ", style=DIM)
+    cache_text, _cache_style = _status_cache_segment(state, now=now)
+    out.append_text(cache_text)
+    out.append("  ·  ", style=DIM)
+    cost_text, cost_style = _status_cost(state)
+    out.append(cost_text, style=cost_style)
+    out.append("  ·  ", style=DIM)
+    vault_count = len(state.secret_handles or [])
+    out.append(
+        f"vault {vault_count}", style=ACCENT if vault_count else DIM
+    )
+    out.append("  ·  ", style=DIM)
+    out.append(_session_segment(state), style=DIM)
     if state.busy:
-        base.append(" │ ", style=MUTED)
-        base.append(
-            f"{spinner_text} bekerja {elapsed:.1f}s  Esc batalkan",
+        elapsed = (
+            0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
+        )
+        out.append("  ·  ", style=DIM)
+        out.append(
+            f"{spinner or '|'} bekerja {elapsed:.1f}s  Esc batalkan",
             style=f"bold {CYAN}",
         )
-        return base
-    # Idle: real usage status is shown first, then right-aligned hints when
-    # there is room (design status bar ends with ctrl+b / ctrl+p / esc).
-    hint = Text()
-    hint.append("ctrl+b", style=f"bold {CYAN}")
-    hint.append(" inspector  ", style=MUTED)
-    hint.append("ctrl+p", style=f"bold {CYAN}")
-    hint.append(" cmds  ", style=MUTED)
-    hint.append("esc", style=f"bold {CYAN}")
-    hint.append(" cancel", style=MUTED)
-    usable = max(24, int(width) - 4) if width is not None else 130
-    gap = usable - len(base.plain) - len(hint.plain)
-    if gap >= 2:
-        base.append(" " * gap)
-        base.append_text(hint)
-    elif gap < 0:
-        base = _restyle_clipped(base, usable)
-    return base
+    if width is not None:
+        usable = max(24, int(width) - 4)
+        if len(out.plain) > usable:
+            if state.busy and "Esc batalkan" not in out.plain[:usable]:
+                elapsed = (
+                    0.0
+                    if elapsed_seconds is None
+                    else max(0.0, float(elapsed_seconds))
+                )
+                busy_only = Text()
+                busy_only.append_text(ctx_text)
+                busy_only.append("  ·  ", style=DIM)
+                busy_only.append(
+                    f"{spinner or '|'} bekerja {elapsed:.1f}s  Esc batalkan",
+                    style=f"bold {CYAN}",
+                )
+                out = _restyle_clipped(busy_only, usable)
+            else:
+                out = _restyle_clipped(out, usable)
+    return out
 
 
 def _restyle_clipped(text: Text, usable: int) -> Text:
@@ -932,6 +976,203 @@ def _restyle_clipped(text: Text, usable: int) -> Text:
             type(span)(span.start, min(span.end, len(plain)), span.style)
         )
     return clipped
+
+
+def _overlay_bar(ratio: float, width: int, *, fill_color: str) -> Text:
+    safe = max(0.0, min(1.0, float(ratio)))
+    filled = int(round(safe * width))
+    if safe > 0 and filled == 0:
+        filled = 1
+    if filled > width:
+        filled = width
+    out = Text()
+    out.append("━" * filled, style=f"bold {fill_color}")
+    out.append("─" * (width - filled), style=BORDER)
+    return out
+
+
+def _overlay_ttl(state: CockpitState, *, now: float | None = None) -> str:
+    from delta_harness import cache_ttl
+
+    short = cache_ttl.format_cache_ttl_short(
+        status=str(getattr(state, "cache_status", "unknown") or "unknown"),
+        expires_at=getattr(state, "cache_expires_at", None),
+        now=now,
+    )
+    if short in {"", "off"}:
+        label = str(getattr(state, "cache_ttl_label", "") or "").strip()
+        return label or UNKNOWN
+    if short == "miss":
+        return "miss"
+    return short
+
+
+def render_hero(
+    state: CockpitState,
+    *,
+    workspace: str = "",
+    mascot_state: str = "idle",
+    tick: int = 0,
+) -> Text:
+    """Render the welcome hero card (4-line mascot + real session meta)."""
+    from delta_harness.tui.mascot import render_mascot
+
+    sprite = render_mascot(mascot_state, tick)
+    s_lines = sprite.split("\n")
+    out = Text()
+    meta: list[list[tuple[str, str]]] = [
+        [],
+        [
+            ("DeltaHarness ", f"bold {TEXT}"),
+            ("v0.5", DIM),
+            ("  ·  ", DIM),
+            ("OpenCode × Claude", ACCENT),
+        ],
+        [
+            (_model_segment(state), MUTED),
+            ("  ·  ", DIM),
+            (workspace or UNKNOWN, DIM),
+        ],
+        [
+            ("/", f"bold {ACCENT}"),
+            (" commands  ·  ", DIM),
+            ("ctrl+b", f"bold {MUTED}"),
+            (" sidebar  ·  ", DIM),
+            ("esc", f"bold {MUTED}"),
+            (" overlay", DIM),
+        ],
+    ]
+    for index in range(max(4, len(s_lines))):
+        if index:
+            out.append("\n")
+        out.append("  ")
+        if index < len(s_lines):
+            out.append_text(s_lines[index])
+        out.append("    ")
+        if index < len(meta):
+            for chunk, style in meta[index]:
+                out.append(chunk, style=style)
+    return out
+
+
+def render_composer_hint() -> Text:
+    t = Text()
+    t.append("enter", style=f"bold {MUTED}")
+    t.append(" kirim  ·  ", style=DIM)
+    t.append("/", style=f"bold {ACCENT}")
+    t.append(" command overlay  ·  ", style=DIM)
+    t.append("ctrl+b", style=f"bold {MUTED}")
+    t.append(" sidebar  ·  ", style=DIM)
+    t.append("esc", style=f"bold {MUTED}")
+    t.append(" tutup", style=DIM)
+    return t
+
+
+def render_context_overlay(
+    state: CockpitState, *, now: float | None = None
+) -> Text:
+    """Render the ``/context`` CommandOverlayModal body from real state data."""
+    system_tok = int(state.pinned_tokens or 0)
+    schema_tok = int(state.tool_schema_tokens or 0)
+    schema_count = state.tool_schema_count
+    file_tok = int(state.frozen_tokens or 0)
+    log_tok = 0
+    history_tok = int(state.window_tokens or 0)
+    total = system_tok + schema_tok + file_tok + log_tok + history_tok
+    if total <= 0:
+        total = int(state.context_tokens or state.inspector_total_tokens or 0)
+        history_tok = total
+    limit_tok = int(state.context_limit or 0)
+    ratio = total / float(limit_tok) if limit_tok > 0 else 0.0
+
+    out = Text()
+    out.append("Kapasitas Kapsul   ", style=MUTED)
+    out.append(f"{total:,}", style=f"bold {TEXT}")
+    out.append(f" / {limit_tok:,} token  ", style=DIM)
+    out.append(f"({ratio * 100:.1f}%)\n", style=GREEN)
+    out.append_text(_overlay_bar(ratio, 48, fill_color=ACCENT))
+    out.append("\n\n")
+
+    count_text = str(int(schema_count)) if schema_count is not None else "0"
+    rows = (
+        ("Pinned · System prompt", system_tok, BLUE),
+        (f"Pinned · Tool schemas ({count_text})", schema_tok, BLUE),
+        ("Frozen · Repo Map & File", file_tok, PURPLE),
+        ("Window · Tool logs", log_tok, GREEN),
+        ("Window · Chat history", history_tok, GREEN),
+    )
+    for label, tok, col in rows:
+        row_ratio = tok / float(max(total, 1))
+        out.append(f"  {label:<28}", style=TEXT)
+        out.append(f"{tok:>6,} tok  ", style=f"bold {col}")
+        out.append_text(_overlay_bar(row_ratio, 16, fill_color=col))
+        out.append(f"  {row_ratio * 100:>4.1f}%\n", style=DIM)
+
+    out.append("\n")
+    hash_source = str(
+        state.pinned_hash_full or state.pinned_hash or ""
+    ).strip()
+    out.append("Cache Prefix   ", style=MUTED)
+    if hash_source:
+        out.append("IMMUTABLE ✓", style=f"bold {GREEN}")
+        out.append(f"  hash {hash_source[:8]}\n", style=DIM)
+    else:
+        out.append("belum terkunci", style=MUTED)
+        out.append(f"  hash {UNKNOWN}\n", style=DIM)
+    out.append("Cache Hit      ", style=MUTED)
+    if state.cache_ratio is None:
+        out.append(UNKNOWN, style=MUTED)
+    else:
+        out.append(f"{state.cache_ratio * 100:.1f}%", style=f"bold {GREEN}")
+    out.append("  ·  TTL tersisa ", style=DIM)
+    out.append(_overlay_ttl(state, now=now), style=f"bold {AMBER}")
+    out.append("\n")
+    out.append("Status Vault   ", style=MUTED)
+    out.append("aktif", style=f"bold {GREEN}")
+    out.append("  ·  layer terpisah dari chat stream", style=DIM)
+    return out
+
+
+def render_usage_overlay(
+    state: CockpitState, *, now: float | None = None
+) -> Text:
+    """Render the ``/usage`` CommandOverlayModal body from real state data."""
+    out = Text()
+    ctx_text, _ratio = _context_status(state)
+    out.append("Konteks Kapsul   ", style=MUTED)
+    out.append_text(ctx_text)
+    out.append("\n")
+    out.append("Cache Hit        ", style=MUTED)
+    if state.cache_ratio is None:
+        out.append(UNKNOWN, style=MUTED)
+    else:
+        out.append(f"{state.cache_ratio * 100:.1f}%", style=f"bold {GREEN}")
+    out.append("  ·  TTL tersisa ", style=DIM)
+    out.append(_overlay_ttl(state, now=now), style=f"bold {AMBER}")
+    out.append("\n")
+    cost_text, cost_style = _status_cost(state)
+    out.append("Biaya Sesi       ", style=MUTED)
+    out.append(cost_text, style=cost_style)
+    out.append("\n")
+    out.append("Status Usage     ", style=MUTED)
+    out.append(_format_usage_status(state), style=TEXT)
+    report = str(state.usage_text or "").strip()
+    if report:
+        out.append("\n\n")
+        out.append("Laporan Usage", style=f"bold {ACCENT}")
+        out.append("\n")
+        for index, line in enumerate(report.splitlines()):
+            if index:
+                out.append("\n")
+            out.append(line, style=TEXT)
+    else:
+        out.append("\n\n")
+        out.append("Belum ada laporan usage tersimpan.", style=MUTED)
+        out.append(
+            "\nJalankan /usage [1|7|14|30] untuk laporan lokal.",
+            style=DIM,
+        )
+    return out
 
 
 def render_rail_strip(
@@ -1295,26 +1536,38 @@ def normalize_inspector_tab(tab: object) -> str:
     return INSPECTOR_TABS[0]
 
 
-def inspector_tab_layout() -> list[tuple[str, int, int]]:
-    """Return ``(label, start_col, end_col)`` for the primary tab row."""
+_INSPECTOR_TAB_DISPLAY: dict[str, str] = {
+    "Kapsul": "Kapsul",
+    "Ledger": "Ledger",
+    "Receipts": "Rcpt",
+    "Usage": "Usage",
+    "Plan": "Plan",
+    "Learn": "Learn",
+    "Check": "Check",
+    "Agent": "Agent",
+}
+
+
+def _inspector_layout(labels: Sequence[str]) -> list[tuple[str, int, int]]:
     layout: list[tuple[str, int, int]] = []
     column = 0
-    for label in INSPECTOR_TABS:
-        token = f" {label} "
+    for index, label in enumerate(labels):
+        if index:
+            column += 1
+        token = _INSPECTOR_TAB_DISPLAY.get(label, label)
         layout.append((label, column, column + len(token)))
         column += len(token)
     return layout
+
+
+def inspector_tab_layout() -> list[tuple[str, int, int]]:
+    """Return ``(label, start_col, end_col)`` for the compact primary tab row."""
+    return _inspector_layout(INSPECTOR_TABS)
 
 
 def inspector_deep_tab_layout() -> list[tuple[str, int, int]]:
-    """Return ``(label, start_col, end_col)`` for the deep inspector row."""
-    layout: list[tuple[str, int, int]] = []
-    column = 0
-    for label in INSPECTOR_DEEP_TABS:
-        token = f" {label} "
-        layout.append((label, column, column + len(token)))
-        column += len(token)
-    return layout
+    """Return ``(label, start_col, end_col)`` for the compact deep tab row."""
+    return _inspector_layout(INSPECTOR_DEEP_TABS)
 
 
 def _jit_summary(state: CockpitState) -> str:
@@ -1334,22 +1587,28 @@ def _render_inspector_tab_row(
     layout: Sequence[tuple[str, int, int]], active: str, *, panel_bg: str
 ) -> Text:
     line = Text()
-    for label, _start, _end in layout:
-        token = f" {label} "
+    previous_end = 0
+    for label, start, end in layout:
+        if start > previous_end:
+            line.append(" " * (start - previous_end), style=f"on {panel_bg}")
+        token = _INSPECTOR_TAB_DISPLAY.get(label, label)
         if label == active:
             line.append(token, style=f"bold {CYAN} on {ACTIVE_TAB_BG}")
         else:
             line.append(token, style=f"{MUTED} on {panel_bg}")
+        previous_end = end
     return line
 
 
 def _render_inspector_tab_bar(active: str) -> Text:
-    return _render_inspector_tab_row(inspector_tab_layout(), active, panel_bg=PANEL)
+    return _render_inspector_tab_row(
+        inspector_tab_layout(), active, panel_bg=SIDEBAR_BG
+    )
 
 
 def _render_inspector_deep_tab_bar(active: str) -> Text:
     return _render_inspector_tab_row(
-        inspector_deep_tab_layout(), active, panel_bg=PANEL
+        inspector_deep_tab_layout(), active, panel_bg=SIDEBAR_BG
     )
 
 
@@ -1759,13 +2018,12 @@ def _inspector_agent(state: CockpitState) -> list[Text]:
 def render_inspector(state: CockpitState, active_tab: str = "Kapsul") -> Text:
     active = normalize_inspector_tab(active_tab)
     out = Text("DELTA INSPECTOR", style=f"bold {CYAN}")
-    out.append(" · read-only", style=MUTED)
     out.append("\n")
     out.append_text(_render_inspector_tab_bar(active))
     out.append("\n")
     out.append_text(_render_inspector_deep_tab_bar(active))
     out.append("\n")
-    out.append("─" * 30, style=RULE)
+    out.append("─ read-only " + "─" * 13, style=RULE)
     out.append("\n")
     if active == "Kapsul":
         lines = _inspector_kapsul(state)
@@ -3003,15 +3261,13 @@ def render_palette(
     *,
     max_items: int | None = None,
 ) -> Text:
+    """Render the floating OpenCode-style ``/`` slash command overlay."""
     out = Text()
-    header = "Palet perintah"
-    if query:
-        header += f": /{query}"
-    out.append(header, style=f"bold {CYAN}")
-    out.append("  (Tab/Enter pilih, Esc tutup)", style=MUTED)
+    out.append("SLASH COMMANDS", style=f"bold {ACCENT}")
+    out.append("  ↑↓ pilih · enter jalankan · esc tutup", style=DIM)
     total = len(items)
     if not total:
-        out.append("\n  Tidak ada perintah yang cocok.", style=MUTED)
+        out.append("\n  Tidak ada perintah yang cocok.", style=DIM)
         return out
     bounded = max(0, min(int(selected_index), total - 1))
     start = 0
@@ -3021,16 +3277,25 @@ def render_palette(
         start = max(0, min(start, total - max_items))
         end = start + max_items
         if start > 0:
-            out.append(f"\n  ... {start} perintah sebelumnya", style=MUTED)
+            out.append(f"\n  ... {start} perintah sebelumnya", style=DIM)
     for index in range(start, end):
         command = items[index]
-        out.append("\n")
         selected = index == bounded
-        prefix = "› " if selected else "  "
-        line_style = f"bold {TEXT}" if selected else MUTED
-        out.append(prefix, style=f"bold {CYAN}" if selected else MUTED)
-        out.append(command.usage, style=f"bold {CYAN}" if selected else TEXT)
-        out.append("  " + command.description, style=line_style if selected else MUTED)
+        out.append("\n")
+        if selected:
+            out.append("▸ ", style=f"bold {ACCENT} on {ACCENT_SOFT}")
+            out.append(
+                f"{command.name:<13}",
+                style=f"bold {TEXT} on {ACCENT_SOFT}",
+            )
+            out.append(
+                f"{command.description:<52}",
+                style=f"{TEXT} on {ACCENT_SOFT}",
+            )
+        else:
+            out.append("  ", style=MUTED)
+            out.append(f"{command.name:<13}", style=MUTED)
+            out.append(f"{command.description:<52}", style=DIM)
     if end < total:
-        out.append(f"\n  ... {total - end} perintah berikutnya", style=MUTED)
+        out.append(f"\n  ... {total - end} perintah berikutnya", style=DIM)
     return out

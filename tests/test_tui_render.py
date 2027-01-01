@@ -13,7 +13,9 @@ from delta_harness.tui import palette
 from delta_harness.tui import render
 from delta_harness.tui.state import CockpitState, FileLine, RailEntry, reduce_event
 
-ALLOWED_GLYPHS = set("Δ·→•›├└─│█░●►■×□√▌")
+ALLOWED_GLYPHS = set(
+    "Δ·→←↑↓•›├└─━│█░▌▐▀▄▼▓✦✧◦▘▝●►■×□√✓▸"
+)
 
 
 def make_vault() -> LocalTokenVault:
@@ -31,7 +33,7 @@ def _assert_supported_glyphs(value: str) -> None:
         if ord(char) < 128:
             continue
         assert char in ALLOWED_GLYPHS, f"unsupported glyph {char!r} in {value!r}"
-    for forbidden in ("✓", "▶", "▸", "⚠", "❯", "✕", "…"):
+    for forbidden in ("▶", "⚠", "❯", "✕", "…"):
         assert forbidden not in value
 
 
@@ -95,13 +97,13 @@ def test_palette_catalog_contains_only_real_commands_and_filters_queries() -> No
 def test_render_top_bar_badges_connection_and_unknown_labels() -> None:
     state = CockpitState()
     text = str(render.render_top_bar(state))
-    assert "DeltaHarness" in text
+    assert "Δ DeltaHarness" in text
+    assert "v0.5" in text
     assert "EXEC" in text
-    assert "sesi tidak diketahui" in text
     assert "model tidak diketahui" in text
-    assert "epoch tidak diketahui" in text
     assert "belum terhubung" in text
     assert "9router:" not in text
+    assert "\n" not in text
     _assert_supported_glyphs(text)
 
     state.session_id = "S-42"
@@ -111,11 +113,10 @@ def test_render_top_bar_badges_connection_and_unknown_labels() -> None:
     state.gateway_endpoint = "openrouter.ai"
     state.connection = "ok"
     text = str(render.render_top_bar(state))
-    assert "S-42" in text
     assert "muse-ember" in text
-    assert "epoch 3" in text
     assert "openrouter:openrouter.ai" in text
     assert "9router:" not in text
+    assert "\n" not in text
 
     state.gateway_endpoint = ""
     text = str(render.render_top_bar(state))
@@ -138,18 +139,20 @@ def test_render_top_bar_badges_connection_and_unknown_labels() -> None:
     assert "belum terhubung" in str(render.render_top_bar(state))
 
 
-def test_render_status_bar_shows_context_cache_cost_turn_usage_and_busy_clock() -> None:
+def test_render_status_bar_shows_context_cache_cost_vault_and_busy_clock() -> None:
     state = CockpitState()
     text = str(render.render_status_bar(state))
     assert "ctx tidak diketahui" in text
     assert "cache tidak diketahui" in text
     assert "est Rp tidak diketahui" in text
-    assert "turn 0" in text
-    assert "usage: tidak diketahui" in text
+    assert "vault 0" in text
+    assert "sesi tidak diketahui" in text
     assert "Esc batalkan" not in text
+    assert "\n" not in text
     _assert_supported_glyphs(text)
 
-    # With real values the wide bar fits the right-aligned key hints.
+    # With real values the wide bar fits ctx/cache/est/vault/session.
+    state.session_id = "S-demo"
     state.context_tokens = 62_000
     state.context_limit = 120_000
     state.cache_ratio = 0.71
@@ -158,17 +161,15 @@ def test_render_status_bar_shows_context_cache_cost_turn_usage_and_busy_clock() 
     state.usage_status = "exact"
     state.turns_used = 3
     state.max_turns_per_task = 30
+    state.secret_handles = ["[SEC_1]"]
     rendered = str(render.render_status_bar(state, width=134))
-    assert len(rendered) <= 132
+    assert len(rendered) <= 130
     assert "ctx 62k/120k (52%)" in rendered
-    assert "█" in rendered and "░" in rendered
     assert "cache 71%" in rendered
     assert "est Rp 93,87" in rendered
-    assert "turn 3/30" in rendered
-    assert "usage: exact" in rendered
-    assert "ctrl+b inspector" in rendered
-    assert "ctrl+p cmds" in rendered
-    assert "esc cancel" in rendered
+    assert "vault 1" in rendered
+    assert "S-demo" in rendered
+    assert "\n" not in rendered
     _assert_supported_glyphs(rendered)
 
     state.busy = True
@@ -179,7 +180,7 @@ def test_render_status_bar_shows_context_cache_cost_turn_usage_and_busy_clock() 
     )
     assert "\\ bekerja 1.2s" in busy
     assert "Esc batalkan" in busy
-    assert "ctrl+b inspector" not in busy
+    assert "\n" not in busy
     _assert_supported_glyphs(busy)
 
     strip = str(
@@ -230,21 +231,15 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
 
     empty = CockpitState()
     for width in (70, 60):
-        usable = width - 2
+        usable = max(24, width - 4)
         top = str(render.render_top_bar(empty, width=width))
         lines = top.splitlines()
-        assert len(lines) == 2
+        assert len(lines) == 1
         assert all(len(line) <= usable for line in lines)
-        for token in (
-            "DeltaHarness",
-            "EXEC",
-            "model",
-            "epoch",
-            "belum terhubung",
-        ):
+        for token in ("DeltaHarness", "EXEC", "belum terhubung"):
             assert token in top
         if width == 70:
-            assert "sesi" in top
+            assert "model" in top
         _assert_supported_glyphs(top)
 
     state = CockpitState()
@@ -255,12 +250,12 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
     state.connection = "ok"
     top = str(render.render_top_bar(state, width=70))
     lines = top.splitlines()
-    assert len(lines) == 2
-    assert all(len(line) <= 68 for line in lines)
-    assert "S-demo-cockpit" in top
-    assert "kenari/test-executor" in top
-    assert "epoch 1" in top
+    assert len(lines) == 1
+    assert all(len(line) <= 66 for line in lines)
+    assert "Δ DeltaHarness" in top
+    assert "EXEC" in top
     assert "9router: ok" in top
+    assert "kenari" in top
 
     state.context_tokens = 62_000
     state.context_limit = 120_000
@@ -272,16 +267,12 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
     state.max_turns_per_task = 30
     status = str(render.render_status_bar(state, width=70))
     lines = status.splitlines()
-    assert len(lines) == 3
-    assert all(len(line) <= 68 for line in lines)
+    assert len(lines) == 1
+    assert all(len(line) <= 66 for line in lines)
     for token in (
         "ctx 62k/120k (52%)",
         "cache 71%",
         "est Rp 93,87",
-        "turn 3/30",
-        "usage: exact",
-        "siap",
-        "Shift+Enter/Ctrl+J",
     ):
         assert token in status
     _assert_supported_glyphs(status)
@@ -295,11 +286,10 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
             )
         )
         lines = busy.splitlines()
-        assert len(lines) == 3
-        assert all(len(line) <= 68 for line in lines)
+        assert len(lines) == 1
+        assert all(len(line) <= 66 for line in lines)
         assert "\\ bekerja 1.2s" in busy
         assert "Esc batalkan" in busy
-        assert "siap" not in busy
         _assert_supported_glyphs(busy)
 
 
@@ -451,7 +441,10 @@ def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:
     kapsul = str(render.render_inspector(initial, "Kapsul"))
     assert "DELTA INSPECTOR" in kapsul
     assert "read-only" in kapsul
-    assert all(label in kapsul for label in render.INSPECTOR_TABS)
+    assert [label for label, _start, _end in render.inspector_tab_layout()] == list(
+        render.INSPECTOR_TABS
+    )
+    assert "Kapsul Ledger Rcpt Usage" in kapsul
     assert "ESGL 3-LAYER CAPSULE" in kapsul
     assert "1. Pinned" in kapsul
     assert "hash tidak diketahui" in kapsul
@@ -537,11 +530,11 @@ def test_render_inspector_four_tabs_and_unknown_before_snapshot() -> None:
     assert render.normalize_inspector_tab("ledger") == "Ledger"
 
     # Tabs sit on content row 1 (row 0 is the header) and click ranges cover
-    # every label token.
+    # every compact label token.
     layout = render.inspector_tab_layout()
     assert [label for label, _start, _end in layout] == list(render.INSPECTOR_TABS)
     assert layout[0][1] == 0
-    assert layout[-1][2] == len(" Kapsul  Ledger  Receipts  Usage ")
+    assert layout[-1][2] == len("Kapsul Ledger Rcpt Usage")
 
 
 def test_render_transcript_cards_safe_markdown_errors_diff_and_receipts() -> None:
@@ -800,30 +793,30 @@ def test_block_renders_full_width_rows_with_gap_and_padding() -> None:
 
 def test_render_palette_windows_items_and_marks_selection() -> None:
     items = list(palette.COMMANDS)
-    full = str(render.render_palette(items, selected_index=0, max_items=5))
-    assert "Palet perintah" in full
+    full = str(render.render_palette(items, selected_index=0, max_items=8))
+    assert "SLASH COMMANDS" in full
     assert "/context" in full
     assert "/planner" in full
     assert "/learnings" not in full
-    assert "13 perintah berikutnya" in full
-    assert "› /context" in full
+    assert "10 perintah berikutnya" in full
+    assert "▸ /context" in full
     _assert_supported_glyphs(full)
 
-    middle = str(render.render_palette(items, selected_index=7, max_items=5))
+    middle = str(render.render_palette(items, selected_index=7, max_items=8))
     assert "perintah sebelumnya" in middle
     assert "perintah berikutnya" in middle
     assert "/revise" in middle
     assert "/learnings" not in middle
-    tail = str(render.render_palette(items, selected_index=14, max_items=5))
+    tail = str(render.render_palette(items, selected_index=14, max_items=8))
     assert "/learnings" in tail
     assert "perintah sebelumnya" in tail
-    # Only five command rows are rendered (plus header/indicators).
+    # Only eight command rows are rendered (plus header/indicators).
     row_count = sum(
         1
         for line in middle.splitlines()
-        if line.startswith(("› ", "  /"))
+        if line.startswith(("▸ ", "  /"))
     )
-    assert row_count == 5
+    assert row_count == 8
 
     empty = str(render.render_palette([], 0, "zzz"))
     assert "Tidak ada perintah yang cocok" in empty

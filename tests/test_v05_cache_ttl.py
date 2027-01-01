@@ -735,7 +735,7 @@ def test_tui_usage_event_shows_live_countdown_and_expiry_miss() -> None:
     assert render._format_cache(state, now=1000.0) == "cache 40% miss"
     wide = str(render.render_status_bar(state, width=160, now=700.0))
     assert "cache 40%" in wide
-    assert "cache 40% 05:00" in wide
+    assert "cache 40% (05:00)" in wide
 
     # A response with no cache hit/write is reported as a cache miss.
     reduce_event(
@@ -766,7 +766,7 @@ def test_tui_usage_event_shows_live_countdown_and_expiry_miss() -> None:
     )
     assert state.cache_status == "miss"
     assert state.cache_expires_at is None
-    assert "cache 0% miss" in str(render.render_status_bar(state, width=160))
+    assert "cache 0% (miss)" in str(render.render_status_bar(state, width=160))
 
 
 def test_tui_tick_marks_idle_expired_cache_as_miss_once() -> None:

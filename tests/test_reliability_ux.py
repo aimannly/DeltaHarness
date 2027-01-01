@@ -33,7 +33,7 @@ from delta_harness.router import (
 from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
 from delta_harness.tui import render
-from delta_harness.tui.app import CockpitApp
+from delta_harness.tui.app import CockpitApp, CommandOverlayModal
 from delta_harness.tui.state import CockpitState, reduce_event
 
 CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
@@ -853,9 +853,30 @@ def test_pilot_commands_open_dedicated_panels_and_errors_are_transient(
                     and app.state.command_panel_kind == k,
                     pilot,
                 )
-                panel_text = str(app.query_one("#command-panel").render())
-                assert expected_text in panel_text
-                assert app.query_one("#command-panel-slot").has_class("has-panel")
+                if expected_kind in {"context", "usage"}:
+                    await wait_until(
+                        lambda: isinstance(app.screen, CommandOverlayModal), pilot
+                    )
+                    overlay_text = str(
+                        app.screen.query_one("#overlay-body").render()
+                    )
+                    if expected_kind == "context":
+                        assert "Kapasitas Kapsul" in overlay_text
+                        assert "Cache Prefix" in overlay_text
+                    else:
+                        assert "Status Usage" in overlay_text
+                    await pilot.press("escape")
+                    await wait_until(
+                        lambda: not isinstance(app.screen, CommandOverlayModal),
+                        pilot,
+                    )
+                    composer.focus()
+                else:
+                    panel_text = str(
+                        app.query_one("#command-panel").render()
+                    )
+                    assert expected_text in panel_text
+                    assert app.query_one("#command-panel-slot").has_class("has-panel")
                 await pilot.press("escape")
                 await wait_until(lambda: not app.state.command_panel_open, pilot)
 

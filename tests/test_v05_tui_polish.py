@@ -24,7 +24,9 @@ from delta_harness.tui.state import (
 from delta_harness.tui import events as ev
 
 CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
-ALLOWED_GLYPHS = set("Δ·→•›├└─│█░●►■×□√▌")
+ALLOWED_GLYPHS = set(
+    "Δ·→←↑↓•›├└─━│█░▌▐▀▄▼▓✦✧◦▘▝●►■×□√✓▸"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -662,7 +664,9 @@ def test_pilot_session_picker_lists_and_switches_sessions(tmp_path: Path) -> Non
             rendered = "\n".join(strip.text for strip in transcript.lines)
             assert "halo baru" not in rendered
             top = str(app.query_one("#top-bar").render())
-            assert "S-old-session" in top
+            status = str(app.query_one("#status-bar").render())
+            assert "S-old-session" in status
+            assert "Δ DeltaHarness" in top
             composer = app.query_one("#composer")
             composer.value = "/exit"
             await pilot.press("enter")

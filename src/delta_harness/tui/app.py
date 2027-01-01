@@ -40,6 +40,7 @@ from delta_harness.tui import keymap as keymap_mod
 from delta_harness.tui import palette as palette_mod
 from delta_harness.tui import render
 from delta_harness.tui import search as search_mod
+from delta_harness.tui.mascot import render_inline_mascot
 from delta_harness.tui.confirmation import (
     CONFIRM_KIND_PROTECTED_PATH,
     CONFIRM_KIND_SHELL,
@@ -83,7 +84,7 @@ try:  # Textual is an optional dependency.
     from textual import events as textual_events
     from textual.app import App, ComposeResult
     from textual.binding import Binding
-    from textual.containers import Container, Horizontal, VerticalScroll
+    from textual.containers import Container, Horizontal, Vertical, VerticalScroll
     from textual.css.query import NoMatches
     from textual.screen import ModalScreen
     from textual.widgets import Button, Input, RichLog, Static, TextArea
@@ -101,6 +102,7 @@ except Exception:  # pragma: no cover - exercised only without the extra
     RichLog = object  # type: ignore[assignment,misc]
     Static = object  # type: ignore[assignment,misc]
     TextArea = object  # type: ignore[assignment,misc]
+    Vertical = object  # type: ignore[assignment,misc]
     VerticalScroll = object  # type: ignore[assignment,misc]
     textual_events = Any  # type: ignore[assignment,misc]
     NoMatches = LookupError  # type: ignore[assignment,misc]
@@ -2046,6 +2048,45 @@ if _TEXTUAL_AVAILABLE:
             except Exception:
                 pass
 
+    class CommandOverlayModal(ModalScreen[None]):
+        """Centered overlay sheet for local slash command output (/context, /usage)."""
+
+        BINDINGS = [
+            Binding("escape", "dismiss_overlay", "Tutup", priority=True),
+            Binding("q", "dismiss_overlay", "Tutup", priority=True),
+        ]
+
+        def __init__(self, title: str, tag: str, body: Text) -> None:
+            super().__init__()
+            self._title = str(title or "")
+            self._tag = str(tag or "")
+            self._body = body
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            head = Text()
+            head.append("Δ ", style=f"bold {render.ACCENT}")
+            head.append(self._title, style=f"bold {render.TEXT}")
+            head.append(f"  {self._tag}", style=render.DIM)
+            foot = Text()
+            foot.append("esc", style=f"bold {render.ACCENT}")
+            foot.append(" / ", style=render.DIM)
+            foot.append("q", style=f"bold {render.ACCENT}")
+            foot.append("  tutup layer overlay", style=render.DIM)
+            with Container(id="overlay-sheet"):
+                yield Static(head, id="overlay-header", markup=False)
+                with VerticalScroll(id="overlay-body-scroll"):
+                    yield Static(self._body, id="overlay-body", markup=False)
+                yield Static(foot, id="overlay-footer", markup=False)
+
+        def action_dismiss_overlay(self) -> None:
+            self.dismiss(None)
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
     class CockpitApp(App[None]):
         """Delta Cockpit TUI (Tahap B)."""
 
@@ -2056,181 +2097,178 @@ if _TEXTUAL_AVAILABLE:
         CSS = """
         Screen {
             layout: vertical;
-            background: #0d1117;
-            color: #e6edf3;
+            background: #111216;
+            color: #eceef2;
         }
         #top-bar {
             height: 2;
             width: 100%;
-            padding: 0 1;
-            background: #161b22;
-            color: #e6edf3;
-            border-bottom: solid #29313e;
+            padding: 0 2;
+            background: #111216;
+            color: #8c92a4;
+            border-bottom: solid #20232c;
         }
         #workspace {
             height: 1fr;
             width: 100%;
-            background: #0d1117;
+            background: #111216;
         }
         #rail-pane {
+            display: none;
             width: 18;
             height: 100%;
             padding: 1 1 0 1;
-            background: #0d1117;
-            color: #e6edf3;
-            border-right: solid #2a3240;
+            background: #111216;
+            color: #eceef2;
+            border-right: solid #20232c;
             overflow-y: auto;
         }
         #transcript-box {
             width: 1fr;
             height: 100%;
             layout: vertical;
-            background: #0d1117;
+            background: #111216;
+        }
+        #hero {
+            height: auto;
+            padding: 2 2 1 2;
+            margin: 1 2 1 2;
+            background: #17191f;
+            border: round #262a35;
+        }
+        #hero.hidden {
+            display: none;
         }
         #transcript-pane {
             height: 1fr;
             padding: 0 2;
-            background: #0d1117;
-            color: #e6edf3;
+            background: #111216;
+            color: #eceef2;
             scrollbar-size-vertical: 1;
         }
         #stream-live {
             height: auto;
             max-height: 5;
             padding: 0 2;
-            background: #0d1117;
-            color: #e6edf3;
+            background: #111216;
+            color: #eceef2;
         }
         #transcript-footer {
             height: 1;
             padding: 0 2;
-            background: #0d1117;
-            color: #7d8590;
+            background: #111216;
+            color: #5c6273;
         }
         #inspector-pane {
-            width: 36;
+            width: 28;
             height: 100%;
             padding: 1 1 0 1;
-            background: #161b22;
-            color: #e6edf3;
-            border-left: solid #2a3240;
+            background: #14161c;
+            color: #eceef2;
+            border-left: solid #20232c;
             overflow-y: auto;
             scrollbar-size-vertical: 1;
         }
         #inspector-content {
             height: auto;
             width: 100%;
-            background: #161b22;
-            color: #e6edf3;
+            background: #14161c;
+            color: #eceef2;
         }
         #rail-strip {
             display: none;
             height: 1;
             width: 100%;
             padding: 0 2;
-            background: #161b22;
-            color: #e6edf3;
+            background: #17191f;
+            color: #eceef2;
         }
         #palette {
             display: none;
-            height: auto;
-            max-height: 9;
-            padding: 0 2;
-            background: #161b22;
-            color: #e6edf3;
-            border-top: solid #2a3240;
+            layer: overlay;
+            dock: bottom;
+            offset: 0 -7;
+            width: 74;
+            max-height: 11;
+            margin: 0 4;
+            padding: 0 1;
+            background: #1a1d26;
+            border: round #d97757;
+            color: #eceef2;
         }
         #palette.palette-open {
             display: block;
         }
-        #composer-shell {
-            height: 5;
+        #composer-wrap {
+            height: auto;
             width: 1fr;
             margin: 0 2;
-            background: #161b22;
-            border-top: solid #2a3240;
-            border-bottom: solid #2a3240;
+            padding: 0;
+            background: #17191f;
+            border: round #2c313f;
             layout: vertical;
         }
-        #composer-body {
-            height: 1fr;
+        #composer-wrap:focus-within {
+            border: round #d97757;
+        }
+        #composer-row {
+            height: 3;
             width: 100%;
-            background: #161b22;
+            align: left middle;
+            padding: 0 1;
+            background: #17191f;
         }
-        #composer-bar {
-            width: 1;
-            height: 100%;
-            background: #38bdf8;
-            color: #38bdf8;
-        }
-        #composer-main {
-            width: 1fr;
-            height: 100%;
-            layout: vertical;
-            padding: 0 2 1 2;
-            background: #161b22;
-        }
-        #composer-head {
-            height: 1;
-            background: #161b22;
-            color: #7d8590;
+        #composer-prompt {
+            width: 3;
+            background: #17191f;
+            color: #d97757;
         }
         #composer {
             width: 1fr;
-            height: 1fr;
+            height: 1;
             border: none;
             padding: 0;
-            background: #1f232a;
-            color: #e6edf3;
+            background: #17191f;
+            color: #eceef2;
         }
         #composer:focus {
             border: none;
         }
         #composer .text-area--cursor-line {
-            background: #1f232a;
+            background: #17191f;
         }
         #composer .text-area--placeholder {
-            color: #7d8590;
+            color: #5c6273;
+        }
+        #composer-mascot {
+            width: auto;
+            padding: 0 1;
+            background: #17191f;
+        }
+        #composer-hint {
+            height: 1;
+            padding: 0 2;
+            color: #5c6273;
+            background: #17191f;
         }
         #status-bar {
             height: 1;
             width: 100%;
             padding: 0 2;
-            background: #0d1117;
-            color: #e6edf3;
+            background: #111216;
+            color: #8c92a4;
         }
-        Screen.compact #rail-pane {
-            display: none;
-        }
-        Screen.compact #rail-strip {
-            display: block;
-            width: 100%;
-            height: 1;
-            padding: 0 2;
-        }
-        Screen.compact #inspector-pane {
-            display: none;
-        }
+        Screen.compact #rail-pane,
         Screen.minimal #rail-pane {
             display: none;
         }
+        Screen.compact #rail-strip,
         Screen.minimal #rail-strip {
             display: none;
         }
+        Screen.compact #inspector-pane,
         Screen.minimal #inspector-pane {
             display: none;
-        }
-        Screen.compact #top-bar {
-            height: 3;
-        }
-        Screen.minimal #top-bar {
-            height: 3;
-        }
-        Screen.compact #status-bar {
-            height: 3;
-        }
-        Screen.minimal #status-bar {
-            height: 3;
         }
         #workspace.inspector-hidden #inspector-pane {
             display: none;
@@ -2247,7 +2285,7 @@ if _TEXTUAL_AVAILABLE:
             display: none;
             height: auto;
             padding: 0 2;
-            background: #0d1117;
+            background: #111216;
         }
         #plan-card-slot.has-plan {
             display: block;
@@ -2257,9 +2295,9 @@ if _TEXTUAL_AVAILABLE:
             height: auto;
             max-height: 12;
             padding: 0 2;
-            background: #161b22;
-            color: #e6edf3;
-            border-top: solid #2a3240;
+            background: #17191f;
+            color: #eceef2;
+            border-top: solid #262a35;
             overflow-y: auto;
         }
         #command-panel-slot.has-panel {
@@ -2268,16 +2306,16 @@ if _TEXTUAL_AVAILABLE:
         #command-panel {
             height: auto;
             width: 100%;
-            background: #161b22;
-            color: #e6edf3;
+            background: #17191f;
+            color: #eceef2;
         }
         #notice-line {
             display: none;
             height: 1;
             width: 100%;
             padding: 0 2;
-            background: #161b22;
-            color: #e6edf3;
+            background: #17191f;
+            color: #eceef2;
         }
         #notice-line.has-notice {
             display: block;
@@ -2286,17 +2324,17 @@ if _TEXTUAL_AVAILABLE:
             height: auto;
             width: 100%;
             layout: vertical;
-            background: #0d1117;
+            background: #111216;
         }
         #plan-status {
             height: 1;
-            background: #0d1117;
-            color: #e6edf3;
+            background: #111216;
+            color: #eceef2;
         }
         #plan-buttons {
             height: auto;
             layout: horizontal;
-            background: #0d1117;
+            background: #111216;
         }
         #plan-buttons Button {
             height: 3;
@@ -2306,14 +2344,15 @@ if _TEXTUAL_AVAILABLE:
         }
         ConfirmationModal {
             align: center middle;
+            background: #090a0d 72%;
         }
         #confirm-modal {
             width: 88;
             max-width: 92%;
             height: auto;
             max-height: 90%;
-            background: #161b22;
-            border: solid #f87171;
+            background: #17191f;
+            border: solid #e06c75;
             padding: 1 2;
             layout: vertical;
         }
@@ -2324,8 +2363,8 @@ if _TEXTUAL_AVAILABLE:
         #confirm-scroll {
             height: auto;
             max-height: 10;
-            border: solid #2a3240;
-            background: #0d1117;
+            border: solid #262a35;
+            background: #111216;
             padding: 0 1;
             margin: 1 0;
             overflow-y: auto;
@@ -2349,8 +2388,9 @@ if _TEXTUAL_AVAILABLE:
         #connect-actions Button, #connect-model-actions Button {
             margin-left: 1;
         }
-        ConnectModal, ConnectModelModal {
+        ConnectModal, ConnectModelModal, ConnectProviderModal, ConnectCustomModal, ConnectUrlModal {
             align: center middle;
+            background: #090a0d 72%;
         }
         #connect-model-actions {
             height: auto;
@@ -2369,24 +2409,27 @@ if _TEXTUAL_AVAILABLE:
         #connect-key {
             margin-top: 1;
         }
-        HelpModal, SearchModal, PickerModal, PreferencesModal {
+        HelpModal, SearchModal, PickerModal, PreferencesModal, CommandOverlayModal {
             align: center middle;
+        }
+        HelpModal, SearchModal, PickerModal, PreferencesModal {
+            background: #090a0d 72%;
         }
         #help-modal, #search-modal, #picker-modal, #prefs-modal {
             width: 82;
             max-width: 92%;
             height: auto;
             max-height: 88%;
-            background: #161b22;
-            border: solid #38bdf8;
+            background: #17191f;
+            border: solid #d97757;
             padding: 1 2;
             layout: vertical;
         }
         #help-scroll, #search-scroll, #picker-scroll {
             height: auto;
             max-height: 20;
-            border: solid #2a3240;
-            background: #0d1117;
+            border: solid #262a35;
+            background: #111216;
             padding: 0 1;
             margin: 1 0;
             overflow-y: auto;
@@ -2398,8 +2441,8 @@ if _TEXTUAL_AVAILABLE:
         }
         #search-input, #picker-input {
             margin-top: 1;
-            background: #1f232a;
-            color: #e6edf3;
+            background: #1d2028;
+            color: #eceef2;
         }
         #help-actions, #search-actions, #picker-actions, #prefs-actions {
             height: auto;
@@ -2412,14 +2455,48 @@ if _TEXTUAL_AVAILABLE:
             width: 100%;
             margin: 1 0;
         }
+        CommandOverlayModal {
+            align: center middle;
+            background: #090a0d 72%;
+        }
+        #overlay-sheet {
+            width: 72;
+            max-width: 90%;
+            height: auto;
+            max-height: 82%;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #overlay-header {
+            height: 2;
+            border-bottom: solid #262a35;
+            margin-bottom: 1;
+            color: #eceef2;
+        }
+        #overlay-body-scroll {
+            height: auto;
+            max-height: 30;
+            scrollbar-size-vertical: 1;
+        }
+        #overlay-body {
+            height: auto;
+            color: #eceef2;
+        }
+        #overlay-footer {
+            height: 1;
+            margin-top: 1;
+            color: #5c6273;
+        }
         Screen.theme-light {
-            background: #f6f8fa;
-            color: #1f2328;
+            background: #f7f5f2;
+            color: #1b1d22;
         }
         Screen.theme-light #top-bar {
-            background: #ffffff;
-            color: #1f2328;
-            border-bottom: solid #d0d7de;
+            background: #f7f5f2;
+            color: #1b1d22;
+            border-bottom: solid #ded8cf;
         }
         Screen.theme-light #workspace,
         Screen.theme-light #transcript-box,
@@ -2435,71 +2512,94 @@ if _TEXTUAL_AVAILABLE:
         Screen.theme-light #command-panel-slot,
         Screen.theme-light #command-panel,
         Screen.theme-light #notice-line {
-            background: #f6f8fa;
-            color: #1f2328;
+            background: #f7f5f2;
+            color: #1b1d22;
         }
-        Screen.theme-light #top-bar,
+        Screen.theme-light #hero,
+        Screen.theme-light #composer-wrap,
+        Screen.theme-light #composer-row,
+        Screen.theme-light #composer-prompt,
+        Screen.theme-light #composer-mascot,
+        Screen.theme-light #composer-hint,
         Screen.theme-light #inspector-pane,
         Screen.theme-light #inspector-content,
         Screen.theme-light #rail-strip,
-        Screen.theme-light #palette,
-        Screen.theme-light #composer-shell,
-        Screen.theme-light #composer-body,
-        Screen.theme-light #composer-main,
-        Screen.theme-light #composer-head {
+        Screen.theme-light #palette {
             background: #ffffff;
-            color: #1f2328;
+            color: #1b1d22;
+        }
+        Screen.theme-light #hero {
+            border: round #d8d2c8;
         }
         Screen.theme-light #transcript-footer,
-        Screen.theme-light #composer-head {
-            color: #59636e;
+        Screen.theme-light #composer-hint {
+            color: #646a78;
         }
         Screen.theme-light #rail-pane {
-            border-right: solid #d8dee4;
+            border-right: solid #e4ded5;
         }
         Screen.theme-light #inspector-pane {
-            border-left: solid #d8dee4;
+            border-left: solid #ded8cf;
         }
-        Screen.theme-light #composer-shell {
-            border-top: solid #d0d7de;
-            border-bottom: solid #d0d7de;
+        Screen.theme-light #composer-wrap {
+            background: #ffffff;
+            border: round #d5cfc7;
+        }
+        Screen.theme-light #composer-wrap:focus-within {
+            border: round #c25a3a;
         }
         Screen.theme-light #composer {
             background: #ffffff;
-            color: #1f2328;
+            color: #1b1d22;
         }
         Screen.theme-light #composer .text-area--cursor-line {
             background: #ffffff;
         }
         Screen.theme-light #composer .text-area--placeholder {
-            color: #59636e;
+            color: #646a78;
         }
         Screen.theme-light #palette {
-            border-top: solid #d0d7de;
+            border: round #c25a3a;
         }
         Screen.theme-light #help-modal,
         Screen.theme-light #search-modal,
         Screen.theme-light #picker-modal,
         Screen.theme-light #prefs-modal,
         Screen.theme-light #confirm-modal,
+        Screen.theme-light #overlay-sheet,
         Screen.theme-light ConnectModal,
-        Screen.theme-light ConnectModelModal {
+        Screen.theme-light ConnectModelModal,
+        Screen.theme-light ConnectProviderModal,
+        Screen.theme-light ConnectCustomModal,
+        Screen.theme-light ConnectUrlModal {
             background: #ffffff;
-            color: #1f2328;
+            color: #1b1d22;
+        }
+        Screen.theme-light #overlay-sheet {
+            border: round #c25a3a;
+        }
+        Screen.theme-light #overlay-header,
+        Screen.theme-light #overlay-body,
+        Screen.theme-light #overlay-footer {
+            color: #1b1d22;
+        }
+        Screen.theme-light #overlay-header {
+            border-bottom: solid #d8d2c8;
         }
         Screen.theme-light #help-scroll,
         Screen.theme-light #search-scroll,
         Screen.theme-light #picker-scroll,
         Screen.theme-light #confirm-scroll {
-            background: #f6f8fa;
-            border: solid #d0d7de;
-            color: #1f2328;
+            background: #f7f5f2;
+            border: solid #d8d2c8;
+            color: #1b1d22;
         }
         Screen.theme-light #search-input,
         Screen.theme-light #picker-input {
             background: #ffffff;
-            color: #1f2328;
+            color: #1b1d22;
         }
+
         """
 
         BINDINGS = [
@@ -2638,8 +2738,10 @@ if _TEXTUAL_AVAILABLE:
             self._stream_buffer: str = ""
             self._pump_timer: Any = None
             self._tick_timer: Any = None
+            self._mascot_timer: Any = None
             self._unmounting = False
             self._widget_ready = False
+            self._replaying = False
             self.last_error: str | None = None
 
             self._confirm_lock = threading.Lock()
@@ -2656,8 +2758,10 @@ if _TEXTUAL_AVAILABLE:
             self._layout_width = 120
             self._tier: str | None = None
             self._inspector_tab = "Kapsul"
-            self._inspector_wide_open = True
+            self._inspector_wide_open = False
             self._inspector_overlay_open = False
+            self.mascot_state = "idle"
+            self.mascot_tick = 0
 
             self._shown_vault_markers: set[str] = set()
             self._pending_tool_calls: dict[str, ev.ToolCallEvent] = {}
@@ -2683,6 +2787,7 @@ if _TEXTUAL_AVAILABLE:
             with Horizontal(id="workspace"):
                 yield Static("", id="rail-pane", markup=False)
                 with Container(id="transcript-box"):
+                    yield Static("", id="hero", markup=False)
                     yield RichLog(
                         id="transcript-pane",
                         max_lines=4000,
@@ -2701,17 +2806,27 @@ if _TEXTUAL_AVAILABLE:
             yield Static("", id="rail-strip", markup=False)
             yield Static("", id="palette", markup=False)
             yield Static("", id="notice-line", markup=False)
-            with Container(id="composer-shell"):
-                with Horizontal(id="composer-body"):
-                    yield Static("", id="composer-bar", markup=False)
-                    with Container(id="composer-main"):
-                        yield Static("", id="composer-head", markup=False)
-                        yield CockpitComposer(
-                            id="composer",
-                            placeholder="Tulis prompt...",
-                            show_line_numbers=False,
-                            soft_wrap=True,
-                        )
+            with Container(id="composer-wrap"):
+                with Horizontal(id="composer-row"):
+                    yield Static(
+                        Text("› ", style=f"bold {render.ACCENT}"),
+                        id="composer-prompt",
+                        markup=False,
+                    )
+                    yield CockpitComposer(
+                        id="composer",
+                        placeholder="Tulis prompt atau ketik / untuk command…",
+                        show_line_numbers=False,
+                        soft_wrap=True,
+                    )
+                    yield Static(
+                        render_inline_mascot(
+                            self.mascot_state, self.mascot_tick
+                        ),
+                        id="composer-mascot",
+                        markup=False,
+                    )
+                yield Static("", id="composer-hint", markup=False)
             yield Static("", id="status-bar", markup=False)
 
         def on_mount(self) -> None:
@@ -2725,6 +2840,7 @@ if _TEXTUAL_AVAILABLE:
             self._pump_events()
             self._pump_timer = self.set_interval(0.03, self._pump_events)
             self._tick_timer = self.set_interval(0.1, self._tick)
+            self._mascot_timer = self.set_interval(0.55, self._tick_mascot)
             self._focus_composer()
 
         def _mount_worker(self) -> None:
@@ -2783,7 +2899,11 @@ if _TEXTUAL_AVAILABLE:
             self._unmounting = True
             self._ui_shutdown = True
             self._widget_ready = False
-            for timer in (self._pump_timer, self._tick_timer):
+            for timer in (
+                self._pump_timer,
+                self._tick_timer,
+                self._mascot_timer,
+            ):
                 if timer is not None:
                     try:
                         timer.stop()
@@ -2791,6 +2911,7 @@ if _TEXTUAL_AVAILABLE:
                         pass
             self._pump_timer = None
             self._tick_timer = None
+            self._mascot_timer = None
             self._cancel_all_confirmations()
             # Consume queued events into state only; widgets are already gone.
             for event in self.adapter.drain():
@@ -2890,13 +3011,17 @@ if _TEXTUAL_AVAILABLE:
                 self._update_stream_live()
             except NoMatches:
                 pass
-            for event in list(self._processed_events):
-                try:
-                    self._render_event(event)
-                except NoMatches:
-                    return
-                except Exception:
-                    continue
+            self._replaying = True
+            try:
+                for event in list(self._processed_events):
+                    try:
+                        self._render_event(event)
+                    except NoMatches:
+                        return
+                    except Exception:
+                        continue
+            finally:
+                self._replaying = False
             try:
                 self._flush_stream_buffer()
             except NoMatches:
@@ -3206,8 +3331,6 @@ if _TEXTUAL_AVAILABLE:
             changed = previous is not None and tier != previous
             if changed:
                 self._inspector_overlay_open = False
-                if tier == "wide":
-                    self._inspector_wide_open = True
             self._tier = tier
             self.layout_tier = tier
             self._layout_width = int(width)
@@ -3729,7 +3852,7 @@ if _TEXTUAL_AVAILABLE:
                         self.palette_items,
                         self.palette_index,
                         self.palette_query,
-                        max_items=5,
+                        max_items=8,
                     )
                 )
             else:
@@ -3823,6 +3946,7 @@ if _TEXTUAL_AVAILABLE:
                         SearchModal,
                         PickerModal,
                         PreferencesModal,
+                        CommandOverlayModal,
                         ConnectModal,
                         ConnectModelModal,
                         ConnectProviderModal,
@@ -3852,6 +3976,7 @@ if _TEXTUAL_AVAILABLE:
                     SearchModal,
                     PickerModal,
                     PreferencesModal,
+                    CommandOverlayModal,
                     ConnectModal,
                     ConnectModelModal,
                     ConnectProviderModal,
@@ -4247,6 +4372,138 @@ if _TEXTUAL_AVAILABLE:
             frames = self.SPINNER_FRAMES
             return frames[self._spinner_index % len(frames)]
 
+        # --- mascot + welcome hero ----------------------------------------
+        def _workspace_label(self) -> str:
+            raw = ""
+            if self._workspace is not None:
+                raw = str(self._workspace)
+            if not raw:
+                raw = str(self._config_workspace or "")
+            raw = raw.strip()
+            if not raw:
+                return render.UNKNOWN
+            try:
+                name = Path(raw).name
+            except Exception:
+                name = ""
+            label = name or raw
+            try:
+                label = self._state_vault.scrub(label).text
+            except Exception:
+                pass
+            return label
+
+        def _has_messages(self) -> bool:
+            report_kinds = {
+                "context",
+                "usage",
+                "model",
+                "mode",
+                "effort",
+                "report",
+            }
+            for entry in self.state.transcript:
+                if entry.kind not in report_kinds:
+                    return True
+            return False
+
+        def _sync_mascot_state(self) -> None:
+            state = self.state
+            if state.busy:
+                activity = (
+                    bool(self._stream_buffer)
+                    or bool(self._pending_tool_order)
+                    or any(
+                        entry.kind == "assistant" and entry.streaming
+                        for entry in state.transcript[-2:]
+                    )
+                )
+                self.mascot_state = "working" if activity else "thinking"
+            elif state.last_turn_ok is True and int(state.turn_counter or 0) > 0:
+                self.mascot_state = "done"
+            else:
+                self.mascot_state = "idle"
+
+        def _update_hero_widget(self) -> None:
+            try:
+                hero = self.query_one("#hero", Static)
+            except NoMatches:
+                return
+            if self._has_messages():
+                hero.add_class("hidden")
+                hero.update(Text(""))
+            else:
+                hero.remove_class("hidden")
+                hero.update(
+                    render.render_hero(
+                        self.state,
+                        workspace=self._workspace_label(),
+                        mascot_state=self.mascot_state,
+                        tick=self.mascot_tick,
+                    )
+                )
+
+        def _update_mascot_widgets(self) -> None:
+            try:
+                self.query_one("#composer-mascot", Static).update(
+                    render_inline_mascot(self.mascot_state, self.mascot_tick)
+                )
+            except NoMatches:
+                pass
+            self._update_hero_widget()
+
+        def _tick_mascot(self) -> None:
+            if self._unmounting or not self._widget_ready:
+                return
+            self.mascot_tick += 1
+            self._sync_mascot_state()
+            self._update_mascot_widgets()
+
+        # --- centered command overlay (/context, /usage) ------------------
+        def _open_command_overlay(self, kind: str) -> None:
+            if self._unmounting or self._ui_shutdown or not self._widget_ready:
+                return
+            if (
+                self._active_modal is not None
+                or self._modal_pending_request is not None
+            ):
+                return
+            if self._text_modal_open():
+                return
+            if kind == "context":
+                modal = CommandOverlayModal(
+                    "Rincian Konteks",
+                    "/context · lokal tanpa LLM",
+                    render.render_context_overlay(self.state),
+                )
+            else:
+                modal = CommandOverlayModal(
+                    "Laporan Usage",
+                    "/usage · lokal",
+                    render.render_usage_overlay(self.state),
+                )
+            try:
+                self.push_screen(
+                    modal, callback=self._on_command_overlay_dismissed
+                )
+            except Exception:
+                self.last_error = _scrub(
+                    self._state_vault,
+                    "UI error: gagal menampilkan overlay command",
+                ).text
+
+        def _on_command_overlay_dismissed(self, _result: Any) -> None:
+            if (
+                self.state.command_panel_open
+                and self.state.command_panel_kind in {"context", "usage"}
+            ):
+                self.state.command_panel_open = False
+                try:
+                    self._update_command_panel_widget()
+                except NoMatches:
+                    pass
+            self._focus_composer()
+
         def _tick(self) -> None:
             if self._unmounting:
                 return
@@ -4621,11 +4878,18 @@ if _TEXTUAL_AVAILABLE:
             elif isinstance(event, ev.ReportEvent):
                 self._flush_stream_buffer()
                 if event.kind in {"context", "usage", "model", "mode", "effort"}:
-                    # Rendered in the dedicated command panel; keep transcript
-                    # clean so the inspector and status bar stay visible.
+                    # Model/mode/effort stay in the dedicated command panel;
+                    # /context and /usage open the centered CommandOverlayModal
+                    # while keeping state.command_panel populated for compat.
                     self._emit_new_vault_markers(
                         event.text.text, source="report"
                     )
+                    if (
+                        event.kind in {"context", "usage"}
+                        and not self._replaying
+                        and not self._unmounting
+                    ):
+                        self._open_command_overlay(event.kind)
             elif isinstance(event, ev.TurnResultEvent):
                 self._flush_pending_tool_calls()
                 text = event.text.text
@@ -4731,6 +4995,7 @@ if _TEXTUAL_AVAILABLE:
 
         def _render_state_widgets(self) -> None:
             state = self.state
+            self._sync_mascot_state()
             spinner = self._spinner_frame()
             elapsed = self._elapsed_seconds()
             width = self._current_width()
@@ -4756,9 +5021,10 @@ if _TEXTUAL_AVAILABLE:
                     width=max(24, self._current_width() - 4),
                 )
             )
-            self.query_one("#composer-head", Static).update(
-                render.render_composer_header(state)
+            self.query_one("#composer-hint", Static).update(
+                render.render_composer_hint()
             )
+            self._update_mascot_widgets()
             self.query_one("#status-bar", Static).update(
                 render.render_status_bar(
                     state,
@@ -4809,7 +5075,7 @@ if _TEXTUAL_AVAILABLE:
                     self.palette_items,
                     self.palette_index,
                     self.palette_query,
-                    max_items=5,
+                    max_items=8,
                 )
             )
 

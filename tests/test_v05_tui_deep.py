@@ -35,7 +35,9 @@ from delta_harness.tui.state import (
 
 CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
 GHP = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-ALLOWED_GLYPHS = set("Δ·→•›├└─│█░●►■×□√▌")
+ALLOWED_GLYPHS = set(
+    "Δ·→←↑↓•›├└─━│█░▌▐▀▄▼▓✦✧◦▘▝●►■×□√✓▸"
+)
 
 
 def _vault() -> LocalTokenVault:
@@ -213,12 +215,12 @@ def test_deep_inspector_tabs_render_sections_and_aliases() -> None:
     assert "AGENTS.md#core" in kapsul
     assert "SECURITY.md#secrets" in kapsul
 
-    # Deep tab row fits the 33-column inspector content width.
+    # Deep tab row fits the compact 25-column inspector content width.
     deep_layout = render.inspector_deep_tab_layout()
     assert [label for label, _start, _end in deep_layout] == list(
         render.INSPECTOR_DEEP_TABS
     )
-    assert deep_layout[-1][2] <= 33
+    assert deep_layout[-1][2] <= 25
     assert "Plan" in kapsul and "Learn" in kapsul and "Check" in kapsul and "Agent" in kapsul
 
 
@@ -624,7 +626,7 @@ def test_pilot_deep_tabs_click_and_scrollable_inspector(tmp_path: Path) -> None:
                 if label == "Agent"
             )
             await pilot.click(
-                "#inspector-pane", offset=(2 + agent_start + 1, 3)
+                "#inspector-pane", offset=(2 + agent_start, 3)
             )
             await pilot.pause(0.15)
             assert app.inspector_tab == "Agent"
