@@ -895,11 +895,16 @@ class CockpitState:
                 self.model_text = text
             elif kind == "mode":
                 self.mode_text = text
-            if kind in {"context", "usage", "model", "mode", "effort"}:
+            if kind in {"model", "mode", "effort"}:
+                # Legacy bottom panel stays for non-modal reports only.
                 self.command_panel_kind = kind
                 self.command_panel_title = title
                 self.command_panel_text = text
                 self.command_panel_open = True
+            elif kind in {"context", "usage"}:
+                # /context and /usage render in CommandOverlayModal only; never
+                # open/populate the legacy bottom #command-panel behind it.
+                self.command_panel_open = False
             self._add_markers(text)
             return self
 

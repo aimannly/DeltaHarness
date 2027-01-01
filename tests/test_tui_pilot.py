@@ -91,6 +91,27 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 8.0) -> None:
         await pilot.pause(0.05)
 
 
+async def _click_transcript_needle(
+    app: CockpitApp, pilot: Any, needle: str
+) -> None:
+    from textual.widgets import RichLog
+
+    transcript = app.query_one("#transcript-pane", RichLog)
+    lines = [strip.text for strip in transcript.lines]
+    index = next(
+        (line_no for line_no, text in enumerate(lines) if needle in text),
+        None,
+    )
+    assert index is not None, f"{needle!r} not found in transcript"
+    height = int(transcript.content_region.height or 1)
+    if index < transcript.scroll_y or index >= transcript.scroll_y + height:
+        transcript.scroll_to(y=max(0, index - 2), animate=False)
+        await pilot.pause(0.05)
+    offset_y = max(0, int(index - int(transcript.scroll_y)))
+    await pilot.click("#transcript-pane", offset=(2, offset_y))
+    await pilot.pause(0.1)
+
+
 def _make_app(
     tmp_path: Path,
     handler: Any,
@@ -1727,17 +1748,10 @@ def test_pilot_inspector_tabs_toggle_click_and_responsive_overlay(
                 assert app.inspector_tab == tab
                 assert inspector.display is True
                 assert marker in str(inspector.render())
-            # Click the Usage tab on the compact tab bar row (row 1 under header).
-            usage_start = next(
-                start
-                for label, start, _end in render.inspector_tab_layout()
-                if label == "Usage"
-            )
-            await pilot.click(
-                "#inspector-pane", offset=(2 + usage_start, 2)
-            )
-            await pilot.pause(0.1)
-            assert app.inspector_tab == "Usage"
+            # Click the Ledger tab chip on the single compact tab row.
+            await pilot.click("#inspector-tab-ledger")
+            await pilot.pause(0.15)
+            assert app.inspector_tab == "Ledger"
             # Compact: inspector is an overlay over the transcript.
             await pilot.resize_terminal(100, 24)
             await pilot.pause(0.2)
@@ -1870,7 +1884,9 @@ def test_pilot_escape_cancels_turn_shows_spinner_and_accepts_next_prompt(
             assert "bekerja" not in finished_status
             assert "Esc batalkan" not in finished_status
             footer = str(app.query_one("#transcript-footer").render())
-            assert "menunggu perintah berikutnya" in footer
+            assert "menunggu perintah berikutnya" not in footer
+            assert "□" not in footer
+            assert "cache prefix" in footer
             transcript = app.query_one("#transcript-pane", RichLog)
             rendered = "\n".join(strip.text for strip in transcript.lines)
             assert "Turn dibatalkan oleh pengguna (Esc)." in rendered
@@ -2011,12 +2027,31 @@ def test_pilot_path_denied_and_patch_diff_render_clearly(
             assert "write_file (../escape.txt)" in rendered
             assert "patch_symbol (mod.py, add)" in rendered
             assert "AST ok" in rendered
-            assert "output" in rendered
-            assert "- return a + b" in rendered
-            assert "+ return a * b" in rendered
+            assert "output" not in rendered
+            assert "- return a + b" not in rendered
+            assert "+ return a * b" not in rendered
             # Raw tool-call JSON and the old verbose result header are gone.
             assert "[tool call read_zoom]" not in rendered
             assert '"new_code_or_diff"' not in rendered
+            # Clicking the compact patch chip opens the full output/diff modal.
+            from delta_harness.tui.app import CommandOverlayModal
+
+            await _click_transcript_needle(app, pilot, "patch_symbol (mod.py, add)")
+            await _wait_until(
+                lambda: isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            modal_body = str(
+                app.screen.query_one("#overlay-body", Static).render()
+            )
+            assert "Output" in modal_body
+            assert "- return a + b" in modal_body
+            assert "+ return a * b" in modal_body
+            await pilot.press("escape")
+            await _wait_until(
+                lambda: not isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            composer = app.query_one("#composer")
+            composer.focus()
             timeline = str(app.query_one("#rail-pane").render())
             assert "path_denied" in timeline
             assert "patch" in timeline
@@ -2128,7 +2163,8 @@ def test_pilot_design_layout_geometry_composer_and_footer(tmp_path: Path) -> Non
             assert footer.region.width == 134
             assert footer.content_region.width == 130
             footer_text = str(footer.render())
-            assert "menunggu perintah berikutnya" in footer_text
+            assert "menunggu perintah berikutnya" not in footer_text
+            assert "□" not in footer_text
             assert "cache prefix" in footer_text
 
             # Composer-wrap is inset 2 columns with round border, prompt ›,
@@ -2144,9 +2180,9 @@ def test_pilot_design_layout_geometry_composer_and_footer(tmp_path: Path) -> Non
             assert any(glyph in mascot_text for glyph in ("●", "▐", "▼"))
             hint_text = str(hint.render())
             assert "enter kirim" in hint_text
-            assert "/ command overlay" in hint_text
+            assert "/ commands" in hint_text
             assert "ctrl+b sidebar" in hint_text
-            assert "esc tutup" in hint_text
+            assert "esc overlay" in hint_text
 
             assert status_bar.region.y == 33
             assert status_bar.region.height == 1
@@ -2257,10 +2293,28 @@ def test_pilot_combined_tool_card_and_receipt_card_dedupe(tmp_path: Path) -> Non
                 "read_zoom" in rendered and "big.py" in rendered
             )
             assert "exit:0" in rendered.replace(" ", "")
-            assert "raw:" in rendered
-            assert "tier0:" in rendered
+            assert "raw:" not in rendered
+            assert "tier0:" not in rendered
             assert rendered.count("read_zoom (big.py") == 0
             assert "selesai" in rendered
+            # Clicking the compact receipt chip opens full receipt details.
+            from delta_harness.tui.app import CommandOverlayModal
+
+            await _click_transcript_needle(app, pilot, "► [RCPT-01]")
+            await _wait_until(
+                lambda: isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            receipt_body = str(
+                app.screen.query_one("#overlay-body", Static).render()
+            )
+            assert "[RCPT-01]" in receipt_body
+            assert "raw" in receipt_body
+            await pilot.press("escape")
+            await _wait_until(
+                lambda: not isinstance(app.screen, CommandOverlayModal), pilot
+            )
+            composer = app.query_one("#composer")
+            composer.focus()
 
             receipts = [entry for entry in app.state.rail if entry.kind == "receipt"]
             assert len(receipts) == 1

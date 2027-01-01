@@ -619,15 +619,11 @@ def test_pilot_deep_tabs_click_and_scrollable_inspector(tmp_path: Path) -> None:
             await pilot.pause(0.1)
             assert inspector.scroll_y == 0
 
-            # Click the Agent tab on the deep tab row (rendered row 2 -> offset 3).
-            agent_start = next(
-                start
-                for label, start, _end in render.inspector_deep_tab_layout()
-                if label == "Agent"
-            )
-            await pilot.click(
-                "#inspector-pane", offset=(2 + agent_start, 3)
-            )
+            # Click the Agent tab chip on the single clickable tab row.
+            agent_tab = app.query_one("#inspector-tab-agent")
+            agent_tab.scroll_visible(animate=False)
+            await pilot.pause(0.1)
+            await pilot.click(agent_tab)
             await pilot.pause(0.15)
             assert app.inspector_tab == "Agent"
 

@@ -51,6 +51,28 @@ def _scrub(vault: LocalTokenVault, value: Any) -> ScrubbedText:
     return vault.scrub(str(value))
 
 
+_HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
+
+
+def _allow_pinned_hash(vault: LocalTokenVault, value: str) -> None:
+    """Keep the deterministic pinned-prefix hash visible (non-secret).
+
+    The vault entropy heuristic would otherwise redact the 64-char SHA-256 to
+    ``[SEC_01]`` and the context overlay would show that placeholder instead of
+    the real 8-hex prefix hash.  Allowlist the exact deterministic hash (and its
+    short prefix) before scrubbing it into a snapshot event.
+    """
+    text = str(value or "").strip()
+    if not text or not _HEX_PREFIX_RE.fullmatch(text):
+        return
+    try:
+        vault.allow_hash(text)
+        if len(text) >= 8:
+            vault.allow(text[:8])
+    except Exception:
+        pass
+
+
 def _arguments_text(arguments: Any) -> str:
     if isinstance(arguments, str):
         return arguments
@@ -815,6 +837,12 @@ def collect_inspector_snapshot(session: Any) -> ev.InspectionSnapshotEvent:
         usage_text = _scrub(vault, f"Usage: {exc}")
     except Exception as exc:
         usage_text = _scrub(vault, f"Usage error: {exc}")
+
+    # The pinned-prefix hash is a deterministic internal SHA-256, never a
+    # user secret.  Allowlist it before scrubbing so the UI keeps the real
+    # 8-hex prefix instead of showing a [SEC_XX] placeholder.
+    _allow_pinned_hash(vault, pinned_hash)
+    _allow_pinned_hash(vault, pinned_hash_full)
 
     return ev.InspectionSnapshotEvent(
         capsule_pinned=_scrub(vault, pinned),

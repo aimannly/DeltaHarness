@@ -96,6 +96,7 @@ __all__ = [
     "render_footer_text",
     "render_hero",
     "render_inspector",
+    "render_inspector_body",
     "render_keymap_help",
     "render_override_marker",
     "render_palette",
@@ -107,6 +108,8 @@ __all__ = [
     "render_rail_strip",
     "render_receipt_block",
     "render_receipt_card",
+    "render_receipt_detail",
+    "render_tool_detail",
     "render_report_block",
     "render_report_card",
     "render_router_block",
@@ -118,7 +121,9 @@ __all__ = [
     "render_timeline",
     "render_tool_call_block",
     "render_tool_card",
+    "render_tool_chip",
     "render_tool_result_block",
+    "render_receipt_chip",
     "render_top_bar",
     "render_usage_overlay",
     "render_user_block",
@@ -573,6 +578,22 @@ def lane_badge(state: CockpitState) -> str:
     return "EXEC"
 
 
+_HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
+
+
+def _pinned_hash_prefix(state: CockpitState) -> str:
+    """Return the deterministic 8-char pinned-prefix hash when available."""
+    for candidate in (
+        getattr(state, "pinned_hash_full", ""),
+        getattr(state, "pinned_hash", ""),
+    ):
+        value = str(candidate or "").strip()
+        if len(value) < 8 or "[SEC_" in value:
+            continue
+        return value[:8]
+    return ""
+
+
 def _session_segment(state: CockpitState) -> str:
     raw = str(state.session_id or "").strip()
     return raw if raw else f"sesi {UNKNOWN}"
@@ -846,7 +867,6 @@ def render_command_panel(state: CockpitState) -> Text:
     title = str(state.command_panel_title or kind)
     out = Text()
     out.append(f" {title} ", style=f"bold {BG} on {color}")
-    out.append(f"  [{kind}]", style=MUTED)
     out.append("  esc tutup", style=MUTED)
     out.append("\n")
     body = str(state.command_panel_text or "")
@@ -1013,11 +1033,12 @@ def render_hero(
     workspace: str = "",
     mascot_state: str = "idle",
     tick: int = 0,
+    wink: bool = False,
 ) -> Text:
     """Render the welcome hero card (4-line mascot + real session meta)."""
     from delta_harness.tui.mascot import render_mascot
 
-    sprite = render_mascot(mascot_state, tick)
+    sprite = render_mascot(mascot_state, tick, wink=wink)
     s_lines = sprite.split("\n")
     out = Text()
     meta: list[list[tuple[str, str]]] = [
@@ -1058,11 +1079,11 @@ def render_composer_hint() -> Text:
     t.append("enter", style=f"bold {MUTED}")
     t.append(" kirim  ·  ", style=DIM)
     t.append("/", style=f"bold {ACCENT}")
-    t.append(" command overlay  ·  ", style=DIM)
+    t.append(" commands  ·  ", style=DIM)
     t.append("ctrl+b", style=f"bold {MUTED}")
     t.append(" sidebar  ·  ", style=DIM)
     t.append("esc", style=f"bold {MUTED}")
-    t.append(" tutup", style=DIM)
+    t.append(" overlay", style=DIM)
     return t
 
 
@@ -1107,13 +1128,11 @@ def render_context_overlay(
         out.append(f"  {row_ratio * 100:>4.1f}%\n", style=DIM)
 
     out.append("\n")
-    hash_source = str(
-        state.pinned_hash_full or state.pinned_hash or ""
-    ).strip()
+    hash_prefix = _pinned_hash_prefix(state)
     out.append("Cache Prefix   ", style=MUTED)
-    if hash_source:
+    if hash_prefix:
         out.append("IMMUTABLE ✓", style=f"bold {GREEN}")
-        out.append(f"  hash {hash_source[:8]}\n", style=DIM)
+        out.append(f"  hash {hash_prefix}\n", style=DIM)
     else:
         out.append("belum terkunci", style=MUTED)
         out.append(f"  hash {UNKNOWN}\n", style=DIM)
@@ -1591,7 +1610,7 @@ def _render_inspector_tab_row(
             line.append(" " * (start - previous_end), style=f"on {panel_bg}")
         token = _INSPECTOR_TAB_DISPLAY.get(label, label)
         if label == active:
-            line.append(token, style=f"bold {CYAN} on {ACTIVE_TAB_BG}")
+            line.append(token, style=f"bold {ACCENT} on {ACTIVE_TAB_BG}")
         else:
             line.append(token, style=f"{MUTED} on {panel_bg}")
         previous_end = end
@@ -1643,9 +1662,7 @@ def _inspector_kapsul(state: CockpitState) -> list[Text]:
     epoch = _format_epoch(state)
     total = int(state.inspector_total_tokens or 0)
     limit = int(state.context_limit or 0)
-    hash_short = (
-        str(state.pinned_hash or state.pinned_hash_full or "").strip()[:8]
-    )
+    hash_short = _pinned_hash_prefix(state)
     hash_text = hash_short if hash_short else UNKNOWN
 
     if not state.snapshot_received:
@@ -2011,6 +2028,40 @@ def _inspector_agent(state: CockpitState) -> list[Text]:
             for raw in row.summary.splitlines()[:4]:
                 lines.append(Text(f"    {raw}", style=TEXT))
     return lines
+
+
+def render_inspector_body(state: CockpitState, active_tab: str = "Kapsul") -> Text:
+    """Render only the active inspector body (no plain-text tab strip)."""
+    active = normalize_inspector_tab(active_tab)
+    if active == "Kapsul":
+        lines = _inspector_kapsul(state)
+    elif active == "Ledger":
+        lines = _inspector_ledger(state)
+    elif active == "Receipts":
+        lines = _inspector_receipts(state)
+    elif active == "Usage":
+        lines = _inspector_usage(state)
+    elif active == "Plan":
+        lines = _inspector_plan(state)
+    elif active == "Learn":
+        lines = _inspector_learn(state)
+    elif active == "Check":
+        lines = _inspector_check(state)
+    else:
+        lines = _inspector_agent(state)
+    # Drop long ASCII dividers from the visual body; spacing is enough in the
+    # calm TUI and keeps BUDGET visible without scrolling at 30 rows.
+    compact = [
+        line
+        for line in lines
+        if str(line.plain).strip() and set(str(line.plain).strip()) != {"─"}
+    ]
+    out = Text()
+    for index, line in enumerate(compact):
+        if index:
+            out.append("\n")
+        out.append_text(line)
+    return out
 
 
 def render_inspector(state: CockpitState, active_tab: str = "Kapsul") -> Text:
@@ -2519,6 +2570,223 @@ def _preview_lines(text: str, *, limit: int = 14, chars: int = 1600) -> str:
     if len(preview) > chars:
         preview = preview[:chars].rstrip() + "\n... [dipotong]"
     return preview
+
+
+def render_tool_chip(
+    tool_name: str,
+    arguments: str,
+    result_text: str = "",
+    *,
+    ok: bool = True,
+    error_code: str = "",
+    finished: bool = True,
+    token_estimate: int | None = None,
+) -> Block:
+    """Compact single-line, clickable tool chip for the calm transcript."""
+    tool = tool_name or UNKNOWN
+    args_text = _format_tool_arguments(tool, arguments)
+    ref_marker = _ref_marker_from_result(result_text)
+    tok_text = _token_meta(result_text, token_estimate)
+    line = Text()
+    line.append("▸ ", style=f"bold {ACCENT}")
+    if not finished:
+        line.append("● ", style=f"bold {CYAN}")
+        line.append(tool, style=f"bold {CYAN}")
+        line.append(f" ({args_text})", style=TEXT)
+        line.append("  ›", style=DIM)
+        return Block(line, accent=CYAN, bg=TOOL_BG, bar=1, gap_before=True)
+
+    if ok:
+        color = GREEN
+        line.append("● ", style=f"bold {color}")
+        line.append(tool, style=f"bold {color}")
+        line.append(f" ({args_text})", style=TEXT)
+        if tool == "patch_symbol":
+            line.append("  AST ok", style=f"bold {GREEN}")
+            added, removed = diff_stats(result_text)
+            if added or removed:
+                line.append(f"  ·  +{added} -{removed}", style=MUTED)
+        elif tool in PATCH_TOOLS:
+            result_lines = str(result_text or "").splitlines()
+            header = result_lines[0].strip() if result_lines else ""
+            if header:
+                line.append(f"  {_clip_text(header, 64)}", style=MUTED)
+        elif tool == "read_zoom":
+            pass
+        else:
+            first = str(result_text or "").strip().splitlines()
+            if first:
+                line.append(f"  {_clip_text(first[0], 72)}", style=MUTED)
+        if tok_text:
+            line.append(f"  {tok_text}", style=f"bold {GREEN}")
+        if ref_marker:
+            line.append(f"  {ref_marker}", style=f"bold {BLUE}")
+        line.append("  ›", style=DIM)
+        return Block(line, accent=color, bg=TOOL_BG, bar=1, gap_before=True)
+
+    code, message = parse_tool_error(result_text)
+    code = error_code or code or "tool_error"
+    line.append("● ", style=f"bold {RED}")
+    line.append(tool, style=f"bold {RED}")
+    line.append(f" ({args_text})", style=TEXT)
+    line.append(f"  {code}", style=f"bold {RED}")
+    if code == "path_denied":
+        line.append("  ·  Path ditolak", style=RED)
+    elif code == "confirmation_denied":
+        line.append("  ·  Konfirmasi ditolak", style=RED)
+    elif message:
+        line.append(f"  ·  {_clip_text(message.splitlines()[0], 72)}", style=TEXT)
+    line.append("  ›", style=DIM)
+    return Block(line, accent=RED, bg=TOOL_BG, bar=1, gap_before=True)
+
+
+def render_receipt_chip(
+    receipt_id: str, pointer: str, tool_name: str = ""
+) -> Block:
+    """Compact single-line, clickable receipt chip for the calm transcript."""
+    info = _parse_receipt_pointer(pointer)
+    rid = receipt_id or info["receipt_id"] or "RCPT-??"
+    tool = tool_name or info["tool"] or ""
+    cmd = info["cmd"]
+    if cmd and tool and cmd.startswith(tool + ":"):
+        cmd = cmd[len(tool) + 1 :].strip()
+    exit_code = info["exit"]
+    line = Text()
+    line.append("▸ ", style=f"bold {ACCENT}")
+    line.append("► ", style=f"bold {BLUE}")
+    line.append(f"[{rid}]", style=f"bold {BLUE}")
+    if tool:
+        line.append(f" {tool}", style=f"bold {BLUE}")
+    if cmd:
+        line.append(f" {_clip_text(cmd, 54)}", style=TEXT)
+    if exit_code:
+        exit_style = GREEN if exit_code.strip() in {"0", "n/a"} else RED
+        line.append(f"  exit:{exit_code}", style=f"bold {exit_style}")
+    summary_text = info["summary"].strip()
+    if summary_text and not summary_text.startswith("("):
+        summary_text = f"({summary_text})"
+    if summary_text:
+        line.append(f"  {_clip_text(summary_text, 48)}", style=MUTED)
+    bytes_text, pct_text = _format_bytes_savings(info["raw"], info["compiled"])
+    if pct_text:
+        line.append(f"  {pct_text}", style=f"bold {GREEN}")
+    line.append("  ›", style=DIM)
+    return Block(line, accent=BLUE, bg=RECEIPT_BG, bar=1, gap_before=True)
+
+
+def render_tool_detail(
+    tool_name: str,
+    arguments: str,
+    result_text: str = "",
+    *,
+    ok: bool = True,
+    error_code: str = "",
+    token_estimate: int | None = None,
+) -> Text:
+    """Full click-to-expand tool detail body for the chip modal."""
+    tool = tool_name or UNKNOWN
+    out = Text()
+    out.append("TOOL  ", style=f"bold {ACCENT}")
+    out.append(tool, style=f"bold {TEXT}")
+    out.append("  ·  ", style=DIM)
+    out.append("ok" if ok else "error", style=f"bold {GREEN if ok else RED}")
+    tok_text = _token_meta(result_text, token_estimate)
+    if tok_text:
+        out.append(f"  ·  {tok_text}", style=MUTED)
+    out.append("\n\n")
+    out.append("Argumen", style=f"bold {CYAN}")
+    out.append("\n")
+    out.append(str(arguments or "(kosong)"), style=TEXT)
+    out.append("\n\n")
+    if not ok:
+        code, message = parse_tool_error(result_text)
+        out.append("Error", style=f"bold {RED}")
+        out.append(f"  {error_code or code or 'tool_error'}", style=f"bold {RED}")
+        if code == "path_denied":
+            out.append(
+                "\nPath ditolak: path berada di luar workspace atau dilindungi path guard.",
+                style=RED,
+            )
+        elif code == "confirmation_denied":
+            out.append(
+                "\nKonfirmasi ditolak: tool tidak dijalankan.",
+                style=RED,
+            )
+        body = message or str(result_text or "")
+        if body:
+            out.append("\n\n")
+            out.append(body, style=TEXT)
+        return out
+    body = str(result_text or "")
+    diff_lines = extract_diff_lines(body)
+    if diff_lines:
+        added, removed = diff_stats(body)
+        out.append(f"Diff (+{added} -{removed})", style=f"bold {MAGENTA}")
+        out.append("\n")
+        for line in diff_lines:
+            if line.startswith("+"):
+                out.append("+ " + line[1:].lstrip(), style=GREEN)
+            elif line.startswith("-"):
+                out.append("- " + line[1:].lstrip(), style=RED)
+            elif line.startswith("@@"):
+                out.append(line, style=CYAN)
+            else:
+                out.append(line, style=MUTED)
+            out.append("\n")
+        stripped = [
+            line
+            for line in body.splitlines()
+            if not line.startswith(("+", "-", "@@", PATCH_DIFF_PREFIX))
+        ]
+        body = "\n".join(stripped).strip()
+        if body:
+            out.append("\n")
+    out.append("Output", style=f"bold {CYAN}")
+    out.append("\n")
+    out.append(body if body else "(tidak ada output)", style=TEXT)
+    return out
+
+
+def render_receipt_detail(
+    receipt_id: str,
+    pointer: str,
+    tool_name: str = "",
+    *,
+    details: Any | None = None,
+) -> Text:
+    """Full click-to-expand receipt detail body for the chip modal."""
+    info = _parse_receipt_pointer(pointer)
+    rid = receipt_id or info["receipt_id"] or "RCPT-??"
+    out = Text()
+    out.append("RECEIPT  ", style=f"bold {ACCENT}")
+    out.append(f"[{rid}]", style=f"bold {BLUE}")
+    if tool_name or info["tool"]:
+        out.append(f"  {tool_name or info['tool']}", style=f"bold {BLUE}")
+    out.append("\n\n")
+    if details is not None:
+        header = str(getattr(details, "header", "") or "").strip()
+        if header:
+            out.append(header, style=f"bold {MAGENTA}")
+            out.append("\n")
+        for attr, label in (
+            ("command", "cmd"),
+            ("bytes_info", "bytes"),
+            ("created_at", "created"),
+            ("top_error", "top_err"),
+        ):
+            value = str(getattr(details, attr, "") or "").strip()
+            if value:
+                out.append(f"{label}: ", style=MUTED)
+                out.append(value + "\n", style=RED if attr == "top_error" else TEXT)
+        preview = str(getattr(details, "artifact_preview", "") or "")
+        if preview:
+            out.append("\nPreview\n", style=f"bold {CYAN}")
+            out.append(preview, style=TEXT)
+            out.append("\n")
+    out.append("\nPointer", style=f"bold {CYAN}")
+    out.append("\n")
+    out.append(str(pointer or "(kosong)"), style=TEXT)
+    return out
 
 
 def render_tool_result_block(
@@ -3076,13 +3344,16 @@ def render_footer_text(
         out.append("   ·   ", style=MUTED)
         out.append("Esc batalkan", style=YELLOW)
         return _restyle_clipped(out, width) if width is not None else out
-    out.append("□ ", style=MUTED)
-    out.append("menunggu perintah berikutnya", style=MUTED)
+    out.append("siap", style=MUTED)
     out.append("   ·   ", style=MUTED)
-    hash_value = str(state.pinned_hash or "").strip()
-    if hash_value:
-        suffix = f" (hash {hash_value[:8]})"
-        if width is not None and len(out.plain) + len("cache prefix terkunci") + len(suffix) > int(width):
+    hash_prefix = _pinned_hash_prefix(state)
+    if hash_prefix:
+        suffix = f" (hash {hash_prefix})"
+        if width is not None and (
+            len(out.plain) + len("cache prefix terkunci") + len(suffix)
+            > int(width)
+            or int(width) < 64
+        ):
             suffix = ""
         out.append("cache prefix terkunci", style=GREEN)
         out.append(suffix, style=MUTED)
@@ -3116,14 +3387,13 @@ def render_status_hint(state: CockpitState) -> Block:
 
 
 def render_keymap_help() -> Text:
-    """Render the keyboard shortcut catalog for the help overlay."""
+    """Render the compact keyboard shortcut catalog for the help overlay."""
     out = Text()
     out.append("KEYMAP", style=f"bold {CYAN}")
     out.append(" · bantuan pintasan keyboard", style=MUTED)
     for group, entries in grouped_keymap():
         out.append("\n\n")
         out.append(group.upper(), style=f"bold {PURPLE}")
-        out.append("\n" + "─" * 28, style=RULE)
         for entry in entries:
             out.append("\n  ")
             out.append(entry.keys, style=f"bold {YELLOW}")

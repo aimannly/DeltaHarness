@@ -232,9 +232,9 @@ def test_render_hero_hint_theme_top_status_and_palette_overlay() -> None:
 
     hint = str(render.render_composer_hint())
     assert "enter kirim" in hint
-    assert "/ command overlay" in hint
+    assert "/ commands" in hint
     assert "ctrl+b sidebar" in hint
-    assert "esc tutup" in hint
+    assert "esc overlay" in hint
     _assert_design_glyphs(hint)
 
     # Top bar new single-line spec.

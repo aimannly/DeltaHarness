@@ -33,7 +33,7 @@ from delta_harness.router import (
 from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
 from delta_harness.tui import render
-from delta_harness.tui.app import CockpitApp, CommandOverlayModal
+from delta_harness.tui.app import CockpitApp, CommandOverlayModal, PickerModal
 from delta_harness.tui.state import CockpitState, reduce_event
 
 CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
@@ -840,45 +840,63 @@ def test_pilot_commands_open_dedicated_panels_and_errors_are_transient(
             await wait_until(lambda: app.state.session_id == "S-panels", pilot)
             composer = app.query_one("#composer")
             for command, expected_kind, expected_text in (
-                ("/context", "context", "Rincian konteks"),
-                ("/usage 1", "usage", "Usage 1 hari"),
-                ("/model", "model", "Model tersedia"),
-                ("/mode", "mode", "Mode"),
+                ("/context", "context", "Rincian Konteks"),
+                ("/usage 1", "usage", "Laporan Usage"),
             ):
                 composer.value = command
                 composer.focus()
                 await pilot.press("enter")
                 await wait_until(
-                    lambda k=expected_kind: app.state.command_panel_open
-                    and app.state.command_panel_kind == k,
+                    lambda: isinstance(app.screen, CommandOverlayModal), pilot
+                )
+                overlay_text = str(
+                    app.screen.query_one("#overlay-body").render()
+                )
+                if expected_kind == "context":
+                    assert "Kapasitas Kapsul" in overlay_text
+                    assert "Cache Prefix" in overlay_text
+                else:
+                    assert "Status Usage" in overlay_text
+                # /context and /usage never populate the legacy bottom panel.
+                assert app.state.command_panel_open is False
+                assert not app.query_one("#command-panel-slot").has_class("has-panel")
+                assert not str(
+                    app.query_one("#command-panel").render()
+                ).strip()
+                await pilot.press("escape")
+                await wait_until(
+                    lambda: not isinstance(app.screen, CommandOverlayModal),
                     pilot,
                 )
-                if expected_kind in {"context", "usage"}:
-                    await wait_until(
-                        lambda: isinstance(app.screen, CommandOverlayModal), pilot
-                    )
-                    overlay_text = str(
-                        app.screen.query_one("#overlay-body").render()
-                    )
-                    if expected_kind == "context":
-                        assert "Kapasitas Kapsul" in overlay_text
-                        assert "Cache Prefix" in overlay_text
-                    else:
-                        assert "Status Usage" in overlay_text
-                    await pilot.press("escape")
-                    await wait_until(
-                        lambda: not isinstance(app.screen, CommandOverlayModal),
-                        pilot,
-                    )
-                    composer.focus()
-                else:
-                    panel_text = str(
-                        app.query_one("#command-panel").render()
-                    )
-                    assert expected_text in panel_text
-                    assert app.query_one("#command-panel-slot").has_class("has-panel")
-                await pilot.press("escape")
-                await wait_until(lambda: not app.state.command_panel_open, pilot)
+                composer.focus()
+
+            # Bare /model opens the clickable model picker modal.
+            composer.value = "/model"
+            composer.focus()
+            await pilot.press("enter")
+            await wait_until(lambda: isinstance(app.screen, PickerModal), pilot)
+            picker_text = str(
+                app.screen.query_one("#picker-results").render()
+            )
+            assert "PILIH MODEL" in picker_text
+            await pilot.press("escape")
+            await wait_until(lambda: not isinstance(app.screen, PickerModal), pilot)
+            composer.focus()
+
+            # /mode still reports in the dedicated panel (non-modal command).
+            composer.value = "/mode"
+            composer.focus()
+            await pilot.press("enter")
+            await wait_until(
+                lambda: app.state.command_panel_open
+                and app.state.command_panel_kind == "mode",
+                pilot,
+            )
+            panel_text = str(app.query_one("#command-panel").render())
+            assert "Mode" in panel_text
+            assert app.query_one("#command-panel-slot").has_class("has-panel")
+            await pilot.press("escape")
+            await wait_until(lambda: not app.state.command_panel_open, pilot)
 
             # Invalid model selection is a transient notice, not a transcript card.
             composer.value = "/model 99"

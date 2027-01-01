@@ -84,7 +84,13 @@ try:  # Textual is an optional dependency.
     from textual import events as textual_events
     from textual.app import App, ComposeResult
     from textual.binding import Binding
-    from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+    from textual.containers import (
+        Container,
+        Horizontal,
+        HorizontalScroll,
+        Vertical,
+        VerticalScroll,
+    )
     from textual.css.query import NoMatches
     from textual.screen import ModalScreen
     from textual.widgets import Button, Input, RichLog, Static, TextArea
@@ -97,6 +103,7 @@ except Exception:  # pragma: no cover - exercised only without the extra
     Button = object  # type: ignore[assignment,misc]
     Container = object  # type: ignore[assignment,misc]
     Horizontal = object  # type: ignore[assignment,misc]
+    HorizontalScroll = object  # type: ignore[assignment,misc]
     Input = object  # type: ignore[assignment,misc]
     ModalScreen = object  # type: ignore[assignment,misc]
     RichLog = object  # type: ignore[assignment,misc]
@@ -166,6 +173,16 @@ class _PendingConfirmation:
     answered: bool = False
 
 
+@dataclasses.dataclass
+class ChipDetail:
+    """Click-to-expand detail payload attached to a compact transcript chip."""
+
+    title: str
+    subtitle: str
+    body: Text
+    kind: str = "tool"
+
+
 class _SessionWorker:
     """Own one HarnessSession on a dedicated thread for its whole lifetime."""
 
@@ -182,6 +199,7 @@ class _SessionWorker:
         usage_db_path: Path | None = None,
         confirm_handler: Callable[[str], bool] | None = None,
         confirm_cancel: Callable[[], None] | None = None,
+        mode: str | None = None,
     ) -> None:
         self.config_path = Path(config_path).resolve()
         self.workspace = workspace
@@ -191,6 +209,7 @@ class _SessionWorker:
         self.adapter = adapter
         self.ledger_path = ledger_path
         self.usage_db_path = usage_db_path
+        self.mode = mode
         self._confirm_handler = confirm_handler
         self._confirm_cancel = confirm_cancel
 
@@ -242,6 +261,7 @@ class _SessionWorker:
                 usage_db_path=self.usage_db_path,
                 stream=True,
                 event_hook=self.adapter,
+                mode=self.mode,
             )
         except Exception as exc:
             self._startup_error = str(exc)
@@ -931,6 +951,11 @@ class _SessionWorker:
                 return
             if name == "/mode":
                 session._emit_session_info_event()
+            if name == "/model":
+                # Explicit /model <selection> reports are calm transient notices;
+                # bare /model opens the clickable picker modal on the UI thread.
+                self._emit_local_notice(result_text)
+                return
             self.adapter(
                 tui_adapter.make_report_event(
                     session.vault,
@@ -1023,8 +1048,654 @@ if _TEXTUAL_AVAILABLE:
                 return
             await super()._on_key(event)
 
+    class ClickablePill(Static):
+        """Small one-line clickable pill with crisp hover feedback."""
+
+        def __init__(
+            self,
+            content: Any = "",
+            *,
+            id: str | None = None,
+            classes: str = "pill",
+            action: str = "",
+            payload: Any = None,
+            markup: bool = False,
+        ) -> None:
+            super().__init__(content, id=id, classes=classes, markup=markup)
+            self.action = str(action or "")
+            self.payload = payload
+
+        def on_click(self, event: Any) -> None:
+            event.stop()
+            try:
+                app = self.app
+            except Exception:
+                return
+            handler = getattr(app, "handle_pill_action", None)
+            if callable(handler):
+                handler(self.action, self.payload)
+
+    class TopBar(Horizontal):
+        """Single-line clickable top bar with hover pills."""
+
+        def __init__(self, *, id: str | None = None) -> None:
+            super().__init__(id=id)
+            self._summary = Text("")
+            self._segment_spans: list[tuple[int, int, str]] = []
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(
+                Text("Δ DeltaHarness v0.5", style=f"bold {render.TEXT}"),
+                id="top-brand",
+                classes="pill",
+                markup=False,
+            )
+            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+            yield ClickablePill(
+                Text("EXEC", style=f"bold {render.BG} on {render.CYAN}"),
+                id="top-lane-pill",
+                classes="pill",
+                action="top_lane",
+            )
+            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+            yield ClickablePill(
+                Text("model tidak diketahui"),
+                id="top-model-pill",
+                classes="pill",
+                action="top_model",
+            )
+            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+            yield ClickablePill(
+                Text("● belum terhubung"),
+                id="top-gateway-pill",
+                classes="pill",
+                action="top_gateway",
+            )
+
+        def render(self) -> Any:
+            # Preserve legacy ``str(top_bar.render())`` text assertions while
+            # the real clickable pills are rendered as child widgets.  Keep
+            # the parent text invisible (same fg/bg) so no ghost copy shows
+            # behind the children.
+            plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
+            return Text(plain, style=f"{render.BG} on {render.BG}")
+
+        def update_state(self, state: CockpitState, *, width: int | None = None) -> None:
+            summary = render.render_top_bar(state, width=width)
+            self._summary = summary
+            plain = summary.plain
+            self._segment_spans = []
+            badge = render.lane_badge(state)
+            model = render._model_segment(state)
+            router_text, router_style = render._router_segment(state)
+            for kind, token in (
+                ("top_lane", badge),
+                ("top_model", model),
+                ("top_gateway", f"● {router_text}"),
+            ):
+                if not token:
+                    continue
+                index = plain.find(token)
+                if index >= 0:
+                    self._segment_spans.append((index, index + len(token), kind))
+            try:
+                lane = self.query_one("#top-lane-pill", ClickablePill)
+                is_plan = badge == "PLAN"
+                lane.set_class(is_plan, "plan")
+                lane.update(
+                    Text(
+                        badge,
+                        style=(
+                            f"bold {render.BG} on {render.YELLOW}"
+                            if is_plan
+                            else f"bold {render.BG} on {render.CYAN}"
+                        ),
+                    )
+                )
+                self.query_one("#top-model-pill", ClickablePill).update(
+                    Text(model, style=render.MUTED)
+                )
+                gateway = self.query_one("#top-gateway-pill", ClickablePill)
+                gateway.update(Text(f"● {router_text}", style=router_style))
+            except Exception:
+                pass
+            self.refresh()
+
+        def _dispatch_column(self, col: int) -> bool:
+            for adjusted in (col, col + 2):
+                for start, end, kind in self._segment_spans:
+                    if start <= adjusted < end:
+                        try:
+                            app = self.app
+                        except Exception:
+                            return False
+                        handler = getattr(app, "handle_pill_action", None)
+                        if callable(handler):
+                            handler(kind, None)
+                            return True
+            return False
+
+        def on_click(self, event: Any) -> None:
+            try:
+                col = int(event.screen_x) - int(self.content_region.x)
+            except Exception:
+                return
+            if self._dispatch_column(col):
+                event.stop()
+
+    class StatusBar(Horizontal):
+        """Single-line clickable status bar (ctx/cache/est/vault/session)."""
+
+        def __init__(self, *, id: str | None = None) -> None:
+            super().__init__(id=id)
+            self._summary = Text("")
+            self._segment_spans: list[tuple[int, int, str]] = []
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield ClickablePill("ctx tidak diketahui", id="status-ctx", classes="pill", action="status_ctx")
+            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+            yield ClickablePill("cache tidak diketahui", id="status-cache", classes="pill", action="status_cache")
+            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+            yield ClickablePill("est Rp tidak diketahui", id="status-est", classes="pill", action="status_usage")
+            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+            yield ClickablePill("vault 0", id="status-vault", classes="pill", action="status_vault")
+            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+            yield ClickablePill("sesi tidak diketahui", id="status-session", classes="pill", action="status_session")
+            yield Static(Text("  ·  ", style=render.DIM), id="status-busy-sep", classes="pill-sep", markup=False)
+            yield ClickablePill("", id="status-busy", classes="pill", action="status_busy")
+
+        def render(self) -> Any:
+            plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
+            return Text(plain, style=f"{render.BG} on {render.BG}")
+
+        def update_state(
+            self,
+            state: CockpitState,
+            *,
+            spinner: str = "|",
+            elapsed_seconds: float | None = None,
+            width: int | None = None,
+            now: float | None = None,
+        ) -> None:
+            summary = render.render_status_bar(
+                state,
+                spinner=spinner,
+                elapsed_seconds=elapsed_seconds,
+                width=width,
+                now=now,
+            )
+            self._summary = summary
+            plain = summary.plain
+            self._segment_spans = []
+            ctx_text, ctx_style = render._context_segment(state)
+            cache_text, _cache_style = render._status_cache_segment(state, now=now)
+            cache_plain = cache_text.plain
+            cost_text, cost_style = render._status_cost(state)
+            vault_text = f"vault {len(state.secret_handles or [])}"
+            session_text = render._session_segment(state)
+            latency = (
+                f"{spinner or '|'} bekerja "
+                f"{(0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))):.1f}s  Esc batalkan"
+            )
+            for kind, token in (
+                ("status_ctx", ctx_text),
+                ("status_cache", cache_plain),
+                ("status_usage", cost_text),
+                ("status_vault", vault_text),
+                ("status_session", session_text),
+            ):
+                if not token:
+                    continue
+                index = plain.find(token)
+                if index >= 0:
+                    self._segment_spans.append((index, index + len(token), kind))
+            try:
+                self.query_one("#status-ctx", ClickablePill).update(
+                    Text.assemble((ctx_text, ctx_style))
+                )
+                self.query_one("#status-cache", ClickablePill).update(cache_text)
+                self.query_one("#status-est", ClickablePill).update(
+                    Text(cost_text, style=cost_style)
+                )
+                self.query_one("#status-vault", ClickablePill).update(
+                    Text(
+                        vault_text,
+                        style=render.ACCENT if state.secret_handles else render.DIM,
+                    )
+                )
+                self.query_one("#status-session", ClickablePill).update(
+                    Text(session_text, style=render.DIM)
+                )
+                busy = self.query_one("#status-busy", ClickablePill)
+                sep = self.query_one("#status-busy-sep", Static)
+                if state.busy:
+                    busy.update(Text(latency, style=f"bold {render.CYAN}"))
+                    busy.display = True
+                    sep.display = True
+                else:
+                    busy.update(Text(""))
+                    busy.display = False
+                    sep.display = False
+            except Exception:
+                pass
+            self.refresh()
+
+        def _dispatch_column(self, col: int) -> bool:
+            for adjusted in (col, col + 2):
+                for start, end, kind in self._segment_spans:
+                    if start <= adjusted < end:
+                        try:
+                            app = self.app
+                        except Exception:
+                            return False
+                        handler = getattr(app, "handle_pill_action", None)
+                        if callable(handler):
+                            handler(kind, None)
+                            return True
+            return False
+
+        def on_click(self, event: Any) -> None:
+            try:
+                col = int(event.screen_x) - int(self.content_region.x)
+            except Exception:
+                return
+            if self._dispatch_column(col):
+                event.stop()
+
+    class HintBar(Horizontal):
+        """Clickable composer hint chips."""
+
+        def __init__(self, *, id: str | None = None) -> None:
+            super().__init__(id=id)
+            self._summary = render.render_composer_hint()
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(Text("enter kirim", style=render.DIM), classes="hint-static", markup=False)
+            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
+            yield ClickablePill(
+                Text("/ commands", style=f"bold {render.ACCENT}"),
+                id="hint-commands",
+                classes="hint-chip",
+                action="hint_commands",
+            )
+            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
+            yield ClickablePill(
+                Text("ctrl+b sidebar", style=render.MUTED),
+                id="hint-sidebar",
+                classes="hint-chip",
+                action="hint_sidebar",
+            )
+            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
+            yield ClickablePill(
+                Text("esc overlay", style=render.MUTED),
+                id="hint-esc",
+                classes="hint-chip",
+                action="hint_esc",
+            )
+
+        def render(self) -> Any:
+            plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
+            return Text(plain, style=f"{render.COMPOSER_BG} on {render.COMPOSER_BG}")
+
+        def on_click(self, event: Any) -> None:
+            try:
+                col = int(event.screen_x) - int(self.content_region.x)
+                line = str(render.render_composer_hint().plain)
+            except Exception:
+                return
+            for adjusted in (col, col + 2):
+                for token, kind in (
+                    ("/ commands", "hint_commands"),
+                    ("ctrl+b sidebar", "hint_sidebar"),
+                    ("esc overlay", "hint_esc"),
+                ):
+                    start = line.find(token)
+                    if start >= 0 and start <= adjusted < start + len(token):
+                        try:
+                            app = self.app
+                        except Exception:
+                            return
+                        handler = getattr(app, "handle_pill_action", None)
+                        if callable(handler):
+                            handler(kind, None)
+                        event.stop()
+                        return
+
+    class FooterBar(Horizontal):
+        """Calm transcript footer with clickable hint chips (no box glyph)."""
+
+        def __init__(self, *, id: str | None = None) -> None:
+            super().__init__(id=id)
+            self._summary = Text("")
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(Text(""), id="footer-status", classes="footer-status", markup=False)
+            yield Static(Text("  ·  ", style=render.DIM), id="footer-sep", classes="hint-static", markup=False)
+            yield ClickablePill(
+                Text("/ commands", style=render.MUTED),
+                id="footer-commands",
+                classes="hint-chip",
+                action="hint_commands",
+            )
+            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
+            yield ClickablePill(
+                Text("ctrl+b sidebar", style=render.MUTED),
+                id="footer-sidebar",
+                classes="hint-chip",
+                action="hint_sidebar",
+            )
+            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
+            yield ClickablePill(
+                Text("esc overlay", style=render.MUTED),
+                id="footer-esc",
+                classes="hint-chip",
+                action="hint_esc",
+            )
+
+        def render(self) -> Any:
+            plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
+            return Text(plain, style=f"{render.BG} on {render.BG}")
+
+        def update_state(
+            self,
+            state: CockpitState,
+            *,
+            spinner: str = "|",
+            elapsed_seconds: float | None = None,
+            width: int | None = None,
+        ) -> None:
+            self._summary = render.render_footer_text(
+                state,
+                spinner=spinner,
+                elapsed_seconds=elapsed_seconds,
+                width=width,
+            )
+            try:
+                self.query_one("#footer-status", Static).update(self._summary)
+            except Exception:
+                pass
+            self.refresh()
+
+    class PaletteRow(Static):
+        """One clickable slash-command row inside the floating palette."""
+
+        def __init__(self, *, id: str | None = None) -> None:
+            super().__init__(Text(""), id=id, classes="palette-row", markup=False)
+            self.command: PaletteCommand | None = None
+            self.item_index = -1
+
+        def update_row(self, command: PaletteCommand, selected: bool, item_index: int) -> None:
+            self.command = command
+            self.item_index = int(item_index)
+            line = Text()
+            if selected:
+                line.append("▸ ", style=f"bold {render.ACCENT}")
+                line.append(f"{command.name:<13}", style=f"bold {render.TEXT}")
+                line.append(f"{command.description:<52}", style=render.TEXT)
+                self.add_class("selected")
+            else:
+                line.append("  ", style=render.MUTED)
+                line.append(f"{command.name:<13}", style=render.MUTED)
+                line.append(f"{command.description:<52}", style=render.DIM)
+                self.remove_class("selected")
+            self.update(line)
+
+        def on_click(self, event: Any) -> None:
+            event.stop()
+            if self.command is None:
+                return
+            try:
+                app = self.app
+            except Exception:
+                return
+            handler = getattr(app, "activate_palette_command", None)
+            if callable(handler):
+                handler(self.command)
+
+        def on_enter(self, event: Any) -> None:
+            if self.command is None or self.item_index < 0:
+                return
+            try:
+                app = self.app
+            except Exception:
+                return
+            handler = getattr(app, "hover_palette_command", None)
+            if callable(handler):
+                handler(self.command)
+
+    class PalettePopover(Vertical):
+        """Floating clickable ``/`` slash-command popover."""
+
+        def __init__(self, *, id: str | None = None, max_items: int = 8) -> None:
+            super().__init__(id=id)
+            self._max_items = int(max_items)
+            self._summary = Text("")
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(Text(""), id="palette-header", markup=False)
+            yield Static(Text(""), id="palette-prev", markup=False)
+            for slot in range(self._max_items):
+                yield PaletteRow(id=f"palette-row-{slot}")
+            yield Static(Text(""), id="palette-more", markup=False)
+
+        def render(self) -> Any:
+            # Legacy tests read the rendered summary text from #palette.
+            plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
+            return Text(plain, style=f"{render.BG} on {render.BG}")
+
+        def on_click(self, event: Any) -> None:
+            # Tolerate a click on the header row (border-offset clicks) by
+            # activating the first visible command row.
+            try:
+                app = self.app
+            except Exception:
+                return
+            for slot in range(self._max_items):
+                try:
+                    row = self.query_one(f"#palette-row-{slot}", PaletteRow)
+                except Exception:
+                    continue
+                if row.display and row.command is not None:
+                    handler = getattr(app, "activate_palette_command", None)
+                    if callable(handler):
+                        handler(row.command)
+                    event.stop()
+                    return
+
+        def update_palette(
+            self,
+            items: list[PaletteCommand],
+            selected_index: int = 0,
+            query: str = "",
+            *,
+            max_items: int = 8,
+            visible: bool = True,
+        ) -> None:
+            self._max_items = int(max_items)
+            if not visible:
+                self._summary = Text("")
+                try:
+                    self.query_one("#palette-header", Static).update(Text(""))
+                    self.query_one("#palette-prev", Static).update(Text(""))
+                    self.query_one("#palette-more", Static).update(Text(""))
+                    for slot in range(self._max_items):
+                        row = self.query_one(f"#palette-row-{slot}", PaletteRow)
+                        row.command = None
+                        row.item_index = -1
+                        row.display = False
+                except Exception:
+                    pass
+                return
+            self._summary = render.render_palette(
+                items, selected_index, query, max_items=max_items
+            )
+            total = len(items)
+            bounded = max(0, min(int(selected_index), total - 1)) if total else 0
+            start = 0
+            end = total
+            if max_items > 0 and total > max_items:
+                start = max(0, min(bounded - (max_items // 2), total - max_items))
+                end = start + max_items
+            try:
+                header = self.query_one("#palette-header", Static)
+                header.update(
+                    Text.assemble(
+                        ("SLASH COMMANDS", f"bold {render.ACCENT}"),
+                        ("  ↑↓ pilih · enter jalankan · esc tutup", render.DIM),
+                    )
+                )
+                prev = self.query_one("#palette-prev", Static)
+                if start > 0:
+                    prev.update(Text(f"  ... {start} perintah sebelumnya", style=render.DIM))
+                    prev.display = True
+                else:
+                    prev.update(Text(""))
+                    prev.display = False
+                for slot in range(self._max_items):
+                    row = self.query_one(f"#palette-row-{slot}", PaletteRow)
+                    if slot < max_items and start + slot < end:
+                        index = start + slot
+                        row.update_row(items[index], index == bounded, index)
+                        row.display = True
+                    else:
+                        row.command = None
+                        row.item_index = -1
+                        row.display = False
+                more = self.query_one("#palette-more", Static)
+                if not total:
+                    more.update(Text("  Tidak ada perintah yang cocok.", style=render.DIM))
+                    more.display = True
+                elif end < total:
+                    more.update(Text(f"  ... {total - end} perintah berikutnya", style=render.DIM))
+                    more.display = True
+                else:
+                    more.update(Text(""))
+                    more.display = False
+            except Exception:
+                pass
+            self.refresh()
+
+    class HeroPanel(Static):
+        """Welcome hero: mascot click winks/bounces; hint chips stay clickable."""
+
+        def on_click(self, event: Any) -> None:
+            event.stop()
+            action = ""
+            try:
+                offset = event.get_content_offset(self)
+            except Exception:
+                offset = None
+            if offset is not None and int(offset.y) == 3:
+                try:
+                    rendered = self.render()
+                    plain = str(getattr(rendered, "plain", rendered))
+                    lines = plain.splitlines()
+                    line = lines[3] if len(lines) > 3 else ""
+                    col = int(offset.x)
+                    for token, kind in (
+                        ("/ commands", "hint_commands"),
+                        ("ctrl+b sidebar", "hint_sidebar"),
+                        ("esc overlay", "hint_esc"),
+                    ):
+                        start = line.find(token)
+                        if start >= 0 and start <= col < start + len(token):
+                            action = kind
+                            break
+                except Exception:
+                    action = ""
+            try:
+                app = self.app
+            except Exception:
+                return
+            if action:
+                handler = getattr(app, "handle_pill_action", None)
+                if callable(handler):
+                    handler(action, None)
+                return
+            handler = getattr(app, "handle_mascot_click", None)
+            if callable(handler):
+                handler()
+
+    class MascotBadge(Static):
+        """Compact composer mascot; clicking it winks without stealing focus."""
+
+        def on_click(self, event: Any) -> None:
+            event.stop()
+            try:
+                app = self.app
+            except Exception:
+                return
+            handler = getattr(app, "handle_mascot_click", None)
+            if callable(handler):
+                handler()
+
+    class TranscriptPane(RichLog):
+        """RichLog with compact tool/receipt chips mapped to click regions."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self._chip_regions: list[tuple[int, int, ChipDetail]] = []
+
+        def clear(self) -> Any:
+            self._chip_regions.clear()
+            return super().clear()
+
+        def write_chip(self, block: Any, chip: ChipDetail) -> None:
+            old_total = int(getattr(self, "_start_line", 0)) + len(self.lines)
+            self.write(block, expand=True)
+            new_total = int(getattr(self, "_start_line", 0)) + len(self.lines)
+            if new_total > old_total and getattr(self, "_size_known", True):
+                self._chip_regions.append((old_total, new_total, chip))
+
+        def chip_at_line(self, line_index: int) -> ChipDetail | None:
+            for start, end, chip in reversed(self._chip_regions):
+                if start <= line_index < end:
+                    return chip
+            return None
+
+        def on_click(self, event: Any) -> None:
+            try:
+                offset = event.get_content_offset(self)
+            except Exception:
+                offset = None
+            if offset is None:
+                return
+            line_index = (
+                int(float(getattr(self, "scroll_y", 0) or 0))
+                + int(offset.y)
+                + int(getattr(self, "_start_line", 0))
+            )
+            chip = self.chip_at_line(line_index)
+            if chip is None:
+                return
+            event.stop()
+            try:
+                app = self.app
+            except Exception:
+                return
+            handler = getattr(app, "open_chip_detail", None)
+            if callable(handler):
+                handler(chip)
+
+    class InspectorTab(Static):
+        """Single clickable inspector tab chip."""
+
+        def __init__(self, label: str, *, id: str | None = None) -> None:
+            super().__init__(Text(label), id=id, classes="inspector-tab", markup=False)
+            self.tab_label = str(label)
+
+        def on_click(self, event: Any) -> None:
+            event.stop()
+            try:
+                app = self.app
+            except Exception:
+                return
+            handler = getattr(app, "set_inspector_tab", None)
+            if callable(handler):
+                handler(self.tab_label)
+
     class InspectorPane(VerticalScroll):
-        """Read-only scrollable inspector; clicking a tab row switches tabs."""
+        """Read-only scrollable inspector with real clickable tab widgets."""
 
         def __init__(
             self,
@@ -1036,18 +1707,74 @@ if _TEXTUAL_AVAILABLE:
             super().__init__(id=id)
             self._content_text: Any = "" if content is None else content
             self._markup = bool(markup)
+            self._active_tab = "Kapsul"
 
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
             yield Static(
-                self._content_text,
-                id="inspector-content",
+                Text.assemble(
+                    ("DELTA INSPECTOR", f"bold {render.CYAN}"),
+                    ("  ·  read-only", render.MUTED),
+                ),
+                id="inspector-header",
                 markup=False,
             )
+            with HorizontalScroll(id="inspector-tabs"):
+                for label in render.INSPECTOR_ALL_TABS:
+                    yield InspectorTab(
+                        label, id=f"inspector-tab-{label.lower()}"
+                    )
+            yield Static("", id="inspector-content", markup=False)
 
         def render(self) -> Any:
             # Preserve the historical ``pane.render()`` text accessor while the
-            # real content lives in the scrollable child widget.
-            return self._content_text
+            # real content lives in the scrollable children widgets.  Draw the
+            # parent copy invisibly so legacy text cannot ghost behind the body.
+            plain = (
+                self._content_text.plain
+                if isinstance(self._content_text, Text)
+                else str(self._content_text)
+            )
+            return Text(plain, style=f"{render.SIDEBAR_BG} on {render.SIDEBAR_BG}")
+
+        def _update_tabs(self) -> None:
+            for label in render.INSPECTOR_ALL_TABS:
+                try:
+                    tab = self.query_one(
+                        f"#inspector-tab-{label.lower()}", InspectorTab
+                    )
+                except Exception:
+                    continue
+                if label == self._active_tab:
+                    tab.add_class("active")
+                    try:
+                        tab.scroll_visible(animate=False)
+                    except Exception:
+                        pass
+                else:
+                    tab.remove_class("active")
+
+        def set_state(
+            self,
+            state: CockpitState,
+            active_tab: str = "Kapsul",
+            *,
+            reset_scroll: bool = False,
+        ) -> None:
+            active = render.normalize_inspector_tab(active_tab)
+            self._active_tab = active
+            self._content_text = render.render_inspector(state, active)
+            try:
+                self.query_one("#inspector-content", Static).update(
+                    render.render_inspector_body(state, active)
+                )
+            except Exception:
+                pass
+            self._update_tabs()
+            if reset_scroll:
+                try:
+                    self.scroll_home(animate=False)
+                except Exception:
+                    pass
 
         def set_content(self, content: Any, *, reset_scroll: bool = False) -> None:
             self._content_text = "" if content is None else content
@@ -1917,6 +2644,44 @@ if _TEXTUAL_AVAILABLE:
             event.stop()
             self.dismiss(None)
 
+        def _item_line_map(self) -> dict[int, int]:
+            total = len(self._filtered)
+            if not total:
+                return {}
+            bounded = max(0, min(self._selected, total - 1))
+            max_items = 10
+            start = 0
+            end = total
+            if total > max_items:
+                start = max(0, min(bounded - (max_items // 2), total - max_items))
+                end = start + max_items
+            line = 1
+            if start > 0:
+                line += 1
+            mapping: dict[int, int] = {}
+            for index in range(start, end):
+                mapping[line] = index
+                line += 1
+            return mapping
+
+        def on_click(self, event: Any) -> None:
+            try:
+                results = self.query_one("#picker-results", Static)
+                scroll = self.query_one("#picker-scroll", VerticalScroll)
+                line = int(
+                    int(event.screen_y)
+                    - int(results.region.y)
+                    + int(float(getattr(scroll, "scroll_y", 0) or 0))
+                )
+            except Exception:
+                return
+            index = self._item_line_map().get(line)
+            if index is None:
+                return
+            self._selected = index
+            event.stop()
+            self.action_accept()
+
     class PreferencesModal(ModalScreen[Any]):
         """TUI preferences editor bound to the active single config source."""
 
@@ -2074,9 +2839,11 @@ if _TEXTUAL_AVAILABLE:
             foot.append("esc", style=f"bold {render.ACCENT}")
             foot.append(" / ", style=render.DIM)
             foot.append("q", style=f"bold {render.ACCENT}")
-            foot.append("  tutup layer overlay", style=render.DIM)
+            foot.append("  ·  klik × / di luar panel untuk tutup", style=render.DIM)
             with Container(id="overlay-sheet"):
-                yield Static(head, id="overlay-header", markup=False)
+                with Horizontal(id="overlay-header-row"):
+                    yield Static(head, id="overlay-header", markup=False)
+                    yield Button("× Tutup", id="overlay-close", classes="overlay-close")
                 with VerticalScroll(id="overlay-body-scroll"):
                     yield Static(self._body, id="overlay-body", markup=False)
                 yield Static(foot, id="overlay-footer", markup=False)
@@ -2090,6 +2857,108 @@ if _TEXTUAL_AVAILABLE:
         def action_close(self) -> None:
             self.dismiss(None)
 
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            if button_id == "overlay-close":
+                self.dismiss(None)
+
+        def on_click(self, event: Any) -> None:
+            try:
+                sheet = self.query_one("#overlay-sheet")
+                region = sheet.region
+                inside = (
+                    int(region.x) <= int(event.screen_x) < int(region.x + region.width)
+                    and int(region.y) <= int(event.screen_y) < int(region.y + region.height)
+                )
+            except Exception:
+                inside = True
+            if not inside:
+                event.stop()
+                self.dismiss(None)
+
+    class ModeSwitcherModal(ModalScreen[Any]):
+        """Clickable lane/mode switcher opened from the top-bar badge."""
+
+        BINDINGS = [Binding("escape", "cancel", "Tutup", priority=True)]
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(
+                Text.assemble(
+                    ("MODE & LANE", f"bold {render.ACCENT}"),
+                    ("  ·  pilih dengan klik atau Esc", render.DIM),
+                ),
+                id="mode-header",
+                markup=False,
+            )
+            yield Static(
+                Text("Ganti lane Executor/Planner atau mode eksekusi aktif.", style=render.MUTED),
+                id="mode-hint",
+                markup=False,
+            )
+            with Container(id="mode-modal-body"):
+                yield Button("Lane Executor (EXEC)", id="mode-executor", variant="default")
+                yield Button("Lane Planner (PLAN)", id="mode-planner", variant="default")
+                yield Button("Mode coding", id="mode-coding", variant="default")
+                yield Button("Mode multi-agent", id="mode-multiagent", variant="default")
+                yield Button("Mode workflow (fail-closed)", id="mode-workflow", variant="default")
+                yield Button("Tutup (Esc)", id="mode-cancel", variant="error")
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            mapping = {
+                "mode-executor": "/executor",
+                "mode-planner": "/planner",
+                "mode-coding": "/mode coding",
+                "mode-multiagent": "/mode multi-agent",
+                "mode-workflow": "/mode workflow",
+            }
+            button_id = str(getattr(event.button, "id", "") or "")
+            self.dismiss(mapping.get(button_id))
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+    class NewSessionModal(ModalScreen[Any]):
+        """Session reset/picker dialog for ``/new``."""
+
+        BINDINGS = [Binding("escape", "cancel", "Batal", priority=True)]
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            yield Static(
+                Text.assemble(
+                    ("SESI BARU", f"bold {render.ACCENT}"),
+                    ("  ·  /new", render.DIM),
+                ),
+                id="new-session-header",
+                markup=False,
+            )
+            yield Static(
+                Text(
+                    "Mulai sesi baru dengan checkpoint Turn-1, atau pilih sesi yang sudah ada.",
+                    style=render.MUTED,
+                ),
+                id="new-session-hint",
+                markup=False,
+            )
+            with Container(id="new-session-modal-body"):
+                yield Button("Mulai sesi baru (/new)", id="session-new-confirm", variant="primary")
+                yield Button("Pilih sesi...", id="session-new-pick", variant="default")
+                yield Button("Batal (Esc)", id="session-new-cancel", variant="error")
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            if button_id == "session-new-confirm":
+                self.dismiss("new")
+            elif button_id == "session-new-pick":
+                self.dismiss("pick")
+            else:
+                self.dismiss(None)
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
     class CockpitApp(App[None]):
         """Delta Cockpit TUI (Tahap B)."""
 
@@ -2099,6 +2968,7 @@ if _TEXTUAL_AVAILABLE:
 
         CSS = """
         Screen {
+            layers: base overlay;
             layout: vertical;
             background: #111216;
             color: #eceef2;
@@ -2110,6 +2980,33 @@ if _TEXTUAL_AVAILABLE:
             background: #111216;
             color: #8c92a4;
             border-bottom: solid #20232c;
+            layout: horizontal;
+            align: left middle;
+            overflow-x: hidden;
+        }
+        #top-bar .pill {
+            height: 1;
+            width: auto;
+            padding: 0;
+            background: #111216;
+            color: #8c92a4;
+        }
+        #top-bar .pill:hover {
+            background: #2b201d;
+            color: #eceef2;
+        }
+        #top-bar .pill-sep {
+            height: 1;
+            width: auto;
+            padding: 0;
+            background: #111216;
+            color: #5c6273;
+        }
+        #top-lane-pill {
+            text-style: bold;
+        }
+        #top-gateway-pill {
+            color: #6ec89b;
         }
         #workspace {
             height: 1fr;
@@ -2139,6 +3036,9 @@ if _TEXTUAL_AVAILABLE:
             background: #17191f;
             border: round #262a35;
         }
+        #hero:hover {
+            border: round #d97757;
+        }
         #hero.hidden {
             display: none;
         }
@@ -2161,6 +3061,34 @@ if _TEXTUAL_AVAILABLE:
             padding: 0 2;
             background: #111216;
             color: #5c6273;
+            layout: horizontal;
+            overflow-x: hidden;
+        }
+        #transcript-footer .footer-status {
+            height: 1;
+            width: auto;
+            background: #111216;
+            color: #5c6273;
+        }
+        #transcript-footer .hint-chip {
+            height: 1;
+            width: auto;
+            padding: 0;
+            background: #111216;
+            color: #8c92a4;
+        }
+        #transcript-footer .hint-chip:hover {
+            background: #2b201d;
+            color: #eceef2;
+        }
+        #transcript-footer .hint-static {
+            height: 1;
+            width: auto;
+            background: #111216;
+            color: #5c6273;
+        }
+        Screen.palette-open #transcript-footer {
+            visibility: hidden;
         }
         #inspector-pane {
             width: 28;
@@ -2171,6 +3099,38 @@ if _TEXTUAL_AVAILABLE:
             border-left: solid #20232c;
             overflow-y: auto;
             scrollbar-size-vertical: 1;
+        }
+        #inspector-header {
+            height: 1;
+            width: 100%;
+            background: #14161c;
+            color: #eceef2;
+        }
+        #inspector-tabs {
+            height: 1;
+            max-height: 1;
+            width: 100%;
+            background: #14161c;
+            layout: horizontal;
+            overflow-x: auto;
+            overflow-y: hidden;
+            scrollbar-size-horizontal: 0;
+        }
+        .inspector-tab {
+            height: 1;
+            width: auto;
+            padding: 0 1;
+            background: #14161c;
+            color: #8c92a4;
+        }
+        .inspector-tab:hover {
+            background: #2b201d;
+            color: #eceef2;
+        }
+        .inspector-tab.active {
+            background: #2b201d;
+            color: #d97757;
+            text-style: bold;
         }
         #inspector-content {
             height: auto;
@@ -2192,15 +3152,44 @@ if _TEXTUAL_AVAILABLE:
             dock: bottom;
             offset: 0 -7;
             width: 74;
-            max-height: 11;
+            max-width: 96%;
+            height: auto;
+            max-height: 13;
             margin: 0 4;
             padding: 0 1;
             background: #1a1d26;
             border: round #d97757;
             color: #eceef2;
+            layout: vertical;
         }
         #palette.palette-open {
             display: block;
+        }
+        #palette-header {
+            height: 1;
+            width: 100%;
+            background: #1a1d26;
+            color: #8c92a4;
+        }
+        #palette-prev,
+        #palette-more {
+            height: 1;
+            width: 100%;
+            background: #1a1d26;
+            color: #5c6273;
+        }
+        .palette-row {
+            height: 1;
+            width: 100%;
+            background: #1a1d26;
+            color: #8c92a4;
+        }
+        .palette-row:hover {
+            background: #2b201d;
+            color: #eceef2;
+        }
+        .palette-row.selected {
+            background: #2b201d;
         }
         #composer-wrap {
             height: auto;
@@ -2248,11 +3237,33 @@ if _TEXTUAL_AVAILABLE:
             padding: 0 1;
             background: #17191f;
         }
+        #composer-mascot:hover {
+            background: #2b201d;
+        }
         #composer-hint {
             height: 1;
             padding: 0 2;
             color: #5c6273;
             background: #17191f;
+            layout: horizontal;
+            overflow-x: hidden;
+        }
+        #composer-hint .hint-static {
+            height: 1;
+            width: auto;
+            background: #17191f;
+            color: #5c6273;
+        }
+        #composer-hint .hint-chip {
+            height: 1;
+            width: auto;
+            padding: 0;
+            background: #17191f;
+            color: #8c92a4;
+        }
+        #composer-hint .hint-chip:hover {
+            background: #2b201d;
+            color: #eceef2;
         }
         #status-bar {
             height: 1;
@@ -2260,6 +3271,25 @@ if _TEXTUAL_AVAILABLE:
             padding: 0 2;
             background: #111216;
             color: #8c92a4;
+            layout: horizontal;
+            overflow-x: hidden;
+        }
+        #status-bar .pill {
+            height: 1;
+            width: auto;
+            padding: 0;
+            background: #111216;
+            color: #8c92a4;
+        }
+        #status-bar .pill:hover {
+            background: #2b201d;
+            color: #eceef2;
+        }
+        #status-bar .pill-sep {
+            height: 1;
+            width: auto;
+            background: #111216;
+            color: #5c6273;
         }
         Screen.compact #rail-pane,
         Screen.minimal #rail-pane {
@@ -2462,6 +3492,10 @@ if _TEXTUAL_AVAILABLE:
             align: center middle;
             background: #090a0d 72%;
         }
+        ModeSwitcherModal, NewSessionModal {
+            align: center middle;
+            background: #090a0d 72%;
+        }
         #overlay-sheet {
             width: 72;
             max-width: 90%;
@@ -2472,11 +3506,67 @@ if _TEXTUAL_AVAILABLE:
             padding: 1 2;
             layout: vertical;
         }
-        #overlay-header {
-            height: 2;
+        #overlay-header-row {
+            height: auto;
+            width: 100%;
+            layout: horizontal;
+            align: left middle;
             border-bottom: solid #262a35;
             margin-bottom: 1;
+        }
+        #overlay-header {
+            height: auto;
+            width: 1fr;
             color: #eceef2;
+        }
+        .overlay-close {
+            height: 1;
+            min-width: 0;
+            width: auto;
+            padding: 0 1;
+            border: none;
+            background: transparent;
+            color: #d97757;
+            text-style: bold;
+        }
+        .overlay-close:hover {
+            background: #2b201d;
+            color: #eceef2;
+        }
+        #mode-header, #new-session-header {
+            height: auto;
+            width: 100%;
+            padding: 0 1;
+            margin-bottom: 1;
+        }
+        #mode-hint, #new-session-hint {
+            height: auto;
+            width: 100%;
+            padding: 0 1;
+            margin-bottom: 1;
+        }
+        #mode-modal-body, #new-session-modal-body {
+            width: 62;
+            max-width: 90%;
+            height: auto;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #mode-modal-body Button, #new-session-modal-body Button {
+            height: 1;
+            min-width: 0;
+            width: 100%;
+            margin: 0 0 1 0;
+            padding: 0 1;
+            border: none;
+            background: #1d2028;
+            color: #eceef2;
+        }
+        #mode-modal-body Button:hover, #new-session-modal-body Button:hover {
+            background: #2b201d;
+            color: #d97757;
         }
         #overlay-body-scroll {
             height: auto;
@@ -2570,12 +3660,50 @@ if _TEXTUAL_AVAILABLE:
         Screen.theme-light #prefs-modal,
         Screen.theme-light #confirm-modal,
         Screen.theme-light #overlay-sheet,
+        Screen.theme-light #mode-modal-body,
+        Screen.theme-light #new-session-modal-body,
         Screen.theme-light ConnectModal,
         Screen.theme-light ConnectModelModal,
         Screen.theme-light ConnectProviderModal,
         Screen.theme-light ConnectCustomModal,
         Screen.theme-light ConnectUrlModal {
             background: #ffffff;
+            color: #1b1d22;
+        }
+        Screen.theme-light #top-bar .pill,
+        Screen.theme-light #top-bar .pill-sep,
+        Screen.theme-light #status-bar .pill,
+        Screen.theme-light #status-bar .pill-sep,
+        Screen.theme-light #composer-hint .hint-chip,
+        Screen.theme-light #composer-hint .hint-static,
+        Screen.theme-light #transcript-footer .hint-chip,
+        Screen.theme-light #transcript-footer .hint-static,
+        Screen.theme-light #transcript-footer .footer-status,
+        Screen.theme-light #palette,
+        Screen.theme-light #palette-header,
+        Screen.theme-light #palette-prev,
+        Screen.theme-light #palette-more,
+        Screen.theme-light .palette-row,
+        Screen.theme-light #inspector-header,
+        Screen.theme-light #inspector-tabs,
+        Screen.theme-light .inspector-tab {
+            background: #ffffff;
+            color: #1b1d22;
+        }
+        Screen.theme-light #top-bar .pill:hover,
+        Screen.theme-light #status-bar .pill:hover,
+        Screen.theme-light #composer-hint .hint-chip:hover,
+        Screen.theme-light #transcript-footer .hint-chip:hover,
+        Screen.theme-light .palette-row:hover,
+        Screen.theme-light .palette-row.selected,
+        Screen.theme-light .inspector-tab:hover,
+        Screen.theme-light .inspector-tab.active {
+            background: #f6e4dc;
+            color: #c25a3a;
+        }
+        Screen.theme-light #mode-modal-body Button,
+        Screen.theme-light #new-session-modal-body Button {
+            background: #f0ece7;
             color: #1b1d22;
         }
         Screen.theme-light #overlay-sheet {
@@ -2642,6 +3770,7 @@ if _TEXTUAL_AVAILABLE:
             ledger_path: Path | None = None,
             usage_db_path: Path | None = None,
             theme: str | None = None,
+            mode: str | None = None,
         ) -> None:
             super().__init__()
             self._config_path = Path(config_path).resolve()
@@ -2651,6 +3780,7 @@ if _TEXTUAL_AVAILABLE:
             self._client = client
             self._ledger_path = ledger_path
             self._usage_db_path = usage_db_path
+            self._mode = mode
             self._config_source = "explicit"
             self._config_source_label = "explicit"
             self._config_workspace = str(
@@ -2765,6 +3895,9 @@ if _TEXTUAL_AVAILABLE:
             self._inspector_overlay_open = False
             self.mascot_state = "idle"
             self.mascot_tick = 0
+            self._mascot_wink_until = 0.0
+            self.mascot_click_count = 0
+            self.last_chip_detail: ChipDetail | None = None
 
             self._shown_vault_markers: set[str] = set()
             self._pending_tool_calls: dict[str, ev.ToolCallEvent] = {}
@@ -2786,12 +3919,12 @@ if _TEXTUAL_AVAILABLE:
 
         # --- lifecycle ----------------------------------------------------
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
-            yield Static("", id="top-bar", markup=False)
+            yield TopBar(id="top-bar")
             with Horizontal(id="workspace"):
                 yield Static("", id="rail-pane", markup=False)
                 with Container(id="transcript-box"):
-                    yield Static("", id="hero", markup=False)
-                    yield RichLog(
+                    yield HeroPanel("", id="hero", markup=False)
+                    yield TranscriptPane(
                         id="transcript-pane",
                         max_lines=4000,
                         min_width=1,
@@ -2804,10 +3937,10 @@ if _TEXTUAL_AVAILABLE:
                     yield Container(id="plan-card-slot")
                     with VerticalScroll(id="command-panel-slot"):
                         yield Static("", id="command-panel", markup=False)
-                    yield Static("", id="transcript-footer", markup=False)
+                    yield FooterBar(id="transcript-footer")
                 yield InspectorPane("", id="inspector-pane", markup=False)
             yield Static("", id="rail-strip", markup=False)
-            yield Static("", id="palette", markup=False)
+            yield PalettePopover(id="palette")
             yield Static("", id="notice-line", markup=False)
             with Container(id="composer-wrap"):
                 with Horizontal(id="composer-row"):
@@ -2822,15 +3955,15 @@ if _TEXTUAL_AVAILABLE:
                         show_line_numbers=False,
                         soft_wrap=True,
                     )
-                    yield Static(
+                    yield MascotBadge(
                         render_inline_mascot(
                             self.mascot_state, self.mascot_tick
                         ),
                         id="composer-mascot",
                         markup=False,
                     )
-                yield Static("", id="composer-hint", markup=False)
-            yield Static("", id="status-bar", markup=False)
+                yield HintBar(id="composer-hint")
+            yield StatusBar(id="status-bar")
 
         def on_mount(self) -> None:
             self._unmounting = False
@@ -2858,6 +3991,7 @@ if _TEXTUAL_AVAILABLE:
                 usage_db_path=self._usage_db_path,
                 confirm_handler=self._request_confirmation,
                 confirm_cancel=self._cancel_all_confirmations,
+                mode=self._mode,
             )
             self.worker = worker
             worker.start()
@@ -3155,6 +4289,96 @@ if _TEXTUAL_AVAILABLE:
                 )
             except Exception:
                 pass
+
+        def _open_mode_switcher_modal(self) -> None:
+            if not self._picker_guard():
+                return
+
+            def on_closed(command: Any) -> None:
+                if command:
+                    worker = self.worker
+                    if worker is not None:
+                        worker.command(str(command))
+                self._focus_composer()
+
+            self.push_screen(ModeSwitcherModal(), on_closed)
+
+        def _open_new_session_modal(self) -> None:
+            if not self._picker_guard():
+                return
+
+            def on_closed(choice: Any) -> None:
+                if choice == "new":
+                    worker = self.worker
+                    if worker is not None:
+                        worker.command("/new")
+                elif choice == "pick":
+                    self.action_open_sessions()
+                    return
+                self._focus_composer()
+
+            self.push_screen(NewSessionModal(), on_closed)
+
+        def _open_vault_inspector(self) -> None:
+            self.set_inspector_tab("Receipts", open_overlay=True)
+
+        def handle_pill_action(self, action: str, payload: Any = None) -> None:
+            """Mouse/keyboard dispatch for clickable top/status/hint pills."""
+            kind = str(action or "").strip()
+            if not kind:
+                return
+            if kind == "top_lane":
+                self._open_mode_switcher_modal()
+            elif kind == "top_model":
+                self.action_open_models()
+            elif kind == "top_gateway":
+                if self._picker_guard():
+                    self._open_connect_modal(None, None)
+            elif kind in {"status_ctx", "status_cache"}:
+                self._open_command_overlay("context")
+            elif kind == "status_usage":
+                self._open_command_overlay("usage")
+            elif kind == "status_vault":
+                self._open_vault_inspector()
+            elif kind == "status_session":
+                self.action_open_sessions()
+            elif kind == "status_busy":
+                worker = self.worker
+                if worker is not None:
+                    worker.cancel_current_turn()
+            elif kind == "hint_commands":
+                self.toggle_palette_from_hint()
+            elif kind == "hint_sidebar":
+                self.action_toggle_inspector()
+            elif kind == "hint_esc":
+                self.action_dismiss_or_cancel()
+
+        def open_chip_detail(self, chip: ChipDetail) -> None:
+            if self._unmounting or self._ui_shutdown or not self._widget_ready:
+                return
+            if self._active_modal is not None or self._modal_pending_request is not None:
+                return
+            if self._text_modal_open():
+                return
+            self.last_chip_detail = chip
+            try:
+                modal = CommandOverlayModal(chip.title, chip.subtitle, chip.body)
+                self.push_screen(modal, callback=lambda _r: self._focus_composer())
+            except Exception:
+                self.last_error = _scrub(
+                    self._state_vault, "UI error: gagal menampilkan detail chip"
+                ).text
+
+        def handle_mascot_click(self) -> None:
+            """Playful wink/bounce + sidebar toggle without stealing focus."""
+            self.mascot_click_count += 1
+            self._mascot_wink_until = time.monotonic() + 0.9
+            self.mascot_tick += 1
+            self._toggle_inspector_layout()
+            self._update_mascot_widgets()
+
+        def _mascot_winking(self) -> bool:
+            return bool(self._mascot_wink_until and time.monotonic() < self._mascot_wink_until)
 
         def action_open_models(self) -> None:
             if not self._picker_guard():
@@ -3737,12 +4961,15 @@ if _TEXTUAL_AVAILABLE:
                 return
             self.scroll_inspector(self._inspector_page_step())
 
-        def action_toggle_inspector(self) -> None:
+        def _toggle_inspector_layout(self) -> None:
             if self.layout_tier == "wide":
                 self._inspector_wide_open = not self._inspector_wide_open
             else:
                 self._inspector_overlay_open = not self._inspector_overlay_open
             self._refresh_layout_classes()
+
+        def action_toggle_inspector(self) -> None:
+            self._toggle_inspector_layout()
             self._focus_composer()
 
         def action_tab_kapsul(self) -> None:
@@ -3845,21 +5072,47 @@ if _TEXTUAL_AVAILABLE:
 
         def _update_palette_widget(self) -> None:
             try:
-                widget = self.query_one("#palette", Static)
+                widget = self.query_one("#palette", PalettePopover)
             except NoMatches:
                 return
             widget.set_class(bool(self.palette_visible), "palette-open")
-            if self.palette_visible:
-                widget.update(
-                    render.render_palette(
-                        self.palette_items,
-                        self.palette_index,
-                        self.palette_query,
-                        max_items=8,
-                    )
-                )
-            else:
-                widget.update(Text(""))
+            try:
+                self.screen.set_class(bool(self.palette_visible), "palette-open")
+            except Exception:
+                pass
+            widget.update_palette(
+                self.palette_items,
+                self.palette_index,
+                self.palette_query,
+                max_items=8,
+                visible=bool(self.palette_visible),
+            )
+
+        def hover_palette_command(self, command: PaletteCommand) -> None:
+            for index, item in enumerate(self.palette_items):
+                if item.name == command.name:
+                    if index != self.palette_index:
+                        self.palette_index = index
+                        self._update_palette_widget()
+                    return
+
+        def activate_palette_command(self, command: PaletteCommand) -> None:
+            """Single click on a palette row runs the command immediately."""
+            self._palette_forced = False
+            self._palette_suppressed_text = None
+            name = str(command.name or "").strip()
+            if not name:
+                return
+            if "<" in command.usage:
+                try:
+                    composer = self._composer_widget()
+                    composer.value = name + " "
+                    composer.focus()
+                except NoMatches:
+                    pass
+                self._sync_palette()
+                return
+            self.submit_composer_text(name)
 
         def move_palette_selection(self, delta: int) -> bool:
             self._sync_palette()
@@ -3930,6 +5183,16 @@ if _TEXTUAL_AVAILABLE:
             self._sync_palette()
             return True
 
+        def toggle_palette_from_hint(self) -> None:
+            if self.palette_visible:
+                self._palette_forced = False
+                self._palette_suppressed_text = self._composer_text()
+            else:
+                self._palette_forced = True
+                self._palette_suppressed_text = None
+            self._sync_palette()
+            self._focus_composer()
+
         def action_toggle_palette(self) -> None:
             if self._palette_forced and self.palette_visible:
                 self._palette_forced = False
@@ -3950,6 +5213,8 @@ if _TEXTUAL_AVAILABLE:
                         PickerModal,
                         PreferencesModal,
                         CommandOverlayModal,
+                        ModeSwitcherModal,
+                        NewSessionModal,
                         ConnectModal,
                         ConnectModelModal,
                         ConnectProviderModal,
@@ -3980,6 +5245,8 @@ if _TEXTUAL_AVAILABLE:
                     PickerModal,
                     PreferencesModal,
                     CommandOverlayModal,
+                    ModeSwitcherModal,
+                    NewSessionModal,
                     ConnectModal,
                     ConnectModelModal,
                     ConnectProviderModal,
@@ -4039,11 +5306,25 @@ if _TEXTUAL_AVAILABLE:
             if worker is None:
                 return
             if parsed is not None:
-                if parsed[0] == "/connect":
-                    parts = parsed[1].split()
+                name = parsed[0]
+                args = parsed[1].strip()
+                if name == "/connect":
+                    parts = args.split()
                     provider = parts[0] if parts else None
                     auth_name = parts[1] if len(parts) > 1 else None
                     self._open_connect_modal(provider, auth_name)
+                    return
+                if name == "/model" and not args:
+                    self.action_open_models()
+                    return
+                if name == "/session":
+                    if args:
+                        self.switch_session(args.split()[0])
+                    else:
+                        self.action_open_sessions()
+                    return
+                if name == "/new" and not args:
+                    self._open_new_session_modal()
                     return
                 worker.command(text)
             else:
@@ -4443,13 +5724,18 @@ if _TEXTUAL_AVAILABLE:
                         workspace=self._workspace_label(),
                         mascot_state=self.mascot_state,
                         tick=self.mascot_tick,
+                        wink=self._mascot_winking(),
                     )
                 )
 
         def _update_mascot_widgets(self) -> None:
             try:
                 self.query_one("#composer-mascot", Static).update(
-                    render_inline_mascot(self.mascot_state, self.mascot_tick)
+                    render_inline_mascot(
+                        self.mascot_state,
+                        self.mascot_tick,
+                        wink=self._mascot_winking(),
+                    )
                 )
             except NoMatches:
                 pass
@@ -4496,6 +5782,8 @@ if _TEXTUAL_AVAILABLE:
                 ).text
 
         def _on_command_overlay_dismissed(self, _result: Any) -> None:
+            # /context and /usage never populate the legacy bottom panel; only
+            # clear the modal state so no duplicate render can linger.
             if (
                 self.state.command_panel_open
                 and self.state.command_panel_kind in {"context", "usage"}
@@ -4510,6 +5798,13 @@ if _TEXTUAL_AVAILABLE:
         def _tick(self) -> None:
             if self._unmounting:
                 return
+            wink_until = float(getattr(self, "_mascot_wink_until", 0.0) or 0.0)
+            if wink_until and time.monotonic() >= wink_until:
+                self._mascot_wink_until = 0.0
+                try:
+                    self._update_mascot_widgets()
+                except NoMatches:
+                    return
             expired_now = False
             if (
                 self.state.cache_expires_at is not None
@@ -4552,33 +5847,61 @@ if _TEXTUAL_AVAILABLE:
             state = self.state
             spinner = self._spinner_frame()
             elapsed = self._elapsed_seconds()
-            self.query_one("#status-bar", Static).update(
-                render.render_status_bar(
+            try:
+                self.query_one("#status-bar", StatusBar).update_state(
                     state,
                     spinner=spinner,
                     elapsed_seconds=elapsed,
                     width=self._current_width(),
                 )
-            )
+            except Exception:
+                self.query_one("#status-bar", Static).update(
+                    render.render_status_bar(
+                        state,
+                        spinner=spinner,
+                        elapsed_seconds=elapsed,
+                        width=self._current_width(),
+                    )
+                )
             self.query_one("#rail-strip", Static).update(
                 render.render_rail_strip(
                     state, spinner=spinner, elapsed_seconds=elapsed
                 )
             )
-            self.query_one("#transcript-footer", Static).update(
-                render.render_footer_text(
+            try:
+                self.query_one("#transcript-footer", FooterBar).update_state(
                     state,
                     spinner=spinner,
                     elapsed_seconds=elapsed,
                     width=max(24, self._current_width() - 4),
                 )
-            )
+            except Exception:
+                self.query_one("#transcript-footer", Static).update(
+                    render.render_footer_text(
+                        state,
+                        spinner=spinner,
+                        elapsed_seconds=elapsed,
+                        width=max(24, self._current_width() - 4),
+                    )
+                )
 
         def _transcript_widget(self) -> Any:
             return self.query_one("#transcript-pane", RichLog)
 
         def _stream_live_widget(self) -> Any:
             return self.query_one("#stream-live", Static)
+
+        def _write_chip(self, block: Any, chip: ChipDetail) -> None:
+            if block is None:
+                return
+            try:
+                widget = self._transcript_widget()
+                if isinstance(widget, TranscriptPane):
+                    widget.write_chip(block, chip)
+                    return
+                widget.write(block, expand=True)
+            except Exception:
+                pass
 
         def _write_block(self, block: Any) -> None:
             if block is None:
@@ -4691,18 +6014,38 @@ if _TEXTUAL_AVAILABLE:
                 event = self._pending_tool_calls.pop(call_id, None)
                 if event is None:
                     continue
-                self._write_block(
-                    render.render_tool_card(
-                        event.tool_name.text,
-                        event.arguments.text,
-                        "",
-                        finished=False,
-                    )
+                block = render.render_tool_chip(
+                    event.tool_name.text,
+                    event.arguments.text,
+                    "",
+                    finished=False,
+                )
+                self._write_chip(
+                    block,
+                    ChipDetail(
+                        title=event.tool_name.text or "tool",
+                        subtitle="tool call · belum selesai",
+                        body=render.render_tool_detail(
+                            event.tool_name.text,
+                            event.arguments.text,
+                            "",
+                        ),
+                        kind="tool_call",
+                    ),
                 )
                 self._emit_new_vault_markers(
                     event.arguments.text, source="tool_call"
                 )
             self._pending_tool_order.clear()
+
+        def _receipt_detail_for(self, receipt_id: str) -> Any | None:
+            rid = str(receipt_id or "").strip()
+            if not rid:
+                return None
+            for item in getattr(self.state, "receipt_details", []) or []:
+                if str(getattr(item, "receipt_id", "") or "") == rid:
+                    return item
+            return None
 
         def _render_receipt(
             self, receipt_id: str, pointer: str, tool_name: str = ""
@@ -4717,8 +6060,18 @@ if _TEXTUAL_AVAILABLE:
             if len(self._shown_receipts) > 500:
                 keep = sorted(self._shown_receipts)[-250:]
                 self._shown_receipts = set(keep)
-            self._write_block(
-                render.render_receipt_card(rid, pointer, tool_name)
+            details = self._receipt_detail_for(rid)
+            body = render.render_receipt_detail(
+                rid, pointer, tool_name, details=details
+            )
+            self._write_chip(
+                render.render_receipt_chip(rid, pointer, tool_name),
+                ChipDetail(
+                    title=f"Receipt {rid}",
+                    subtitle=tool_name or "receipt · klik untuk detail",
+                    body=body,
+                    kind="receipt",
+                ),
             )
             self._emit_new_vault_markers(pointer, source="receipt")
             return True
@@ -4742,20 +6095,31 @@ if _TEXTUAL_AVAILABLE:
             if not event.ok:
                 error_code, _message = render.parse_tool_error(text)
             token_estimate = max(1, len(text) // 4)
-            self._write_block(
-                render.render_tool_card(
-                    tool_name,
-                    arguments,
-                    text,
-                    ok=bool(event.ok),
-                    error_code=error_code,
-                    token_estimate=token_estimate,
-                )
+            chip = render.render_tool_chip(
+                tool_name,
+                arguments,
+                text,
+                ok=bool(event.ok),
+                error_code=error_code,
+                token_estimate=token_estimate,
             )
-            if event.ok and tool_name in _PATCH_TOOLS:
-                diff_card = render.render_diff_card(text)
-                if diff_card is not None:
-                    self._write_block(diff_card)
+            detail = render.render_tool_detail(
+                tool_name,
+                arguments,
+                text,
+                ok=bool(event.ok),
+                error_code=error_code,
+                token_estimate=token_estimate,
+            )
+            self._write_chip(
+                chip,
+                ChipDetail(
+                    title=tool_name or "tool",
+                    subtitle="ok · klik untuk detail" if event.ok else (error_code or "error"),
+                    body=detail,
+                    kind="tool",
+                ),
+            )
             self._emit_new_vault_markers(text, source="tool")
 
         def _render_plan_event(self, event: ev.PlanEvent) -> None:
@@ -4880,19 +6244,19 @@ if _TEXTUAL_AVAILABLE:
                 self._emit_new_vault_markers(event.line.text, source="router")
             elif isinstance(event, ev.ReportEvent):
                 self._flush_stream_buffer()
-                if event.kind in {"context", "usage", "model", "mode", "effort"}:
-                    # Model/mode/effort stay in the dedicated command panel;
-                    # /context and /usage open the centered CommandOverlayModal
-                    # while keeping state.command_panel populated for compat.
-                    self._emit_new_vault_markers(
-                        event.text.text, source="report"
-                    )
+                if event.kind in {"context", "usage"}:
+                    # Modal-only commands: never populate #command-panel behind
+                    # the centered overlay, and never flood the transcript.
                     if (
-                        event.kind in {"context", "usage"}
-                        and not self._replaying
+                        not self._replaying
                         and not self._unmounting
                     ):
                         self._open_command_overlay(event.kind)
+                elif event.kind in {"model", "mode", "effort"}:
+                    # Non-modal reports stay in the dedicated command panel.
+                    self._emit_new_vault_markers(
+                        event.text.text, source="report"
+                    )
             elif isinstance(event, ev.TurnResultEvent):
                 self._flush_pending_tool_calls()
                 text = event.text.text
@@ -4945,8 +6309,9 @@ if _TEXTUAL_AVAILABLE:
 
         def _update_inspector_widget(self, *, reset_scroll: bool = False) -> None:
             try:
-                self.query_one("#inspector-pane", InspectorPane).set_content(
-                    render.render_inspector(self.state, self._inspector_tab),
+                self.query_one("#inspector-pane", InspectorPane).set_state(
+                    self.state,
+                    self._inspector_tab,
                     reset_scroll=reset_scroll,
                 )
             except NoMatches:
@@ -4963,7 +6328,12 @@ if _TEXTUAL_AVAILABLE:
             except NoMatches:
                 return
             state = self.state
-            if state.command_panel_open and state.command_panel_text:
+            modal_overlay_kind = state.command_panel_kind in {"context", "usage"}
+            if (
+                state.command_panel_open
+                and state.command_panel_text
+                and not modal_overlay_kind
+            ):
                 panel.update(render.render_command_panel(state))
                 slot.set_class(True, "has-panel")
             else:
@@ -5002,9 +6372,14 @@ if _TEXTUAL_AVAILABLE:
             spinner = self._spinner_frame()
             elapsed = self._elapsed_seconds()
             width = self._current_width()
-            self.query_one("#top-bar", Static).update(
-                render.render_top_bar(state, width=width)
-            )
+            try:
+                self.query_one("#top-bar", TopBar).update_state(
+                    state, width=width
+                )
+            except Exception:
+                self.query_one("#top-bar", Static).update(
+                    render.render_top_bar(state, width=width)
+                )
             self.query_one("#rail-pane", Static).update(
                 render.render_timeline(state)
             )
@@ -5013,29 +6388,45 @@ if _TEXTUAL_AVAILABLE:
                     state, spinner=spinner, elapsed_seconds=elapsed
                 )
             )
-            self.query_one("#inspector-pane", InspectorPane).set_content(
-                render.render_inspector(state, self._inspector_tab)
-            )
-            self.query_one("#transcript-footer", Static).update(
-                render.render_footer_text(
+            try:
+                self.query_one("#inspector-pane", InspectorPane).set_state(
+                    state, self._inspector_tab
+                )
+            except Exception:
+                pass
+            try:
+                self.query_one("#transcript-footer", FooterBar).update_state(
                     state,
                     spinner=spinner,
                     elapsed_seconds=elapsed,
                     width=max(24, self._current_width() - 4),
                 )
-            )
-            self.query_one("#composer-hint", Static).update(
-                render.render_composer_hint()
-            )
+            except Exception:
+                self.query_one("#transcript-footer", Static).update(
+                    render.render_footer_text(
+                        state,
+                        spinner=spinner,
+                        elapsed_seconds=elapsed,
+                        width=max(24, self._current_width() - 4),
+                    )
+                )
             self._update_mascot_widgets()
-            self.query_one("#status-bar", Static).update(
-                render.render_status_bar(
+            try:
+                self.query_one("#status-bar", StatusBar).update_state(
                     state,
                     spinner=spinner,
                     elapsed_seconds=elapsed,
                     width=width,
                 )
-            )
+            except Exception:
+                self.query_one("#status-bar", Static).update(
+                    render.render_status_bar(
+                        state,
+                        spinner=spinner,
+                        elapsed_seconds=elapsed,
+                        width=width,
+                    )
+                )
             self._update_command_panel_widget()
             self._update_notice_widget()
             self._update_palette_widget()
@@ -5108,6 +6499,7 @@ def run_tui(
     client: Any | None = None,
     ledger_path: Path | None = None,
     usage_db_path: Path | None = None,
+    mode: str | None = None,
 ) -> None:
     """Launch the Delta Cockpit Textual app (optional ``tui`` extra)."""
     _import_textual()
@@ -5127,5 +6519,6 @@ def run_tui(
         client=client,
         ledger_path=ledger_path,
         usage_db_path=usage_db_path,
+        mode=mode,
     )
     app.run()

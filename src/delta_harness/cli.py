@@ -6757,8 +6757,14 @@ def run_session(
     ledger_path: Path | None = None,
     usage_db_path: Path | None = None,
     mode: str | None = None,
+    repl: bool = False,
 ) -> tuple[int, str]:
-    """Run a CLI session; separated from Typer so tests can inject a client."""
+    """Run a CLI session; separated from Typer so tests can inject a client.
+
+    ``repl`` is accepted for explicit ``--repl`` callers; prompt=None already
+    selects the interactive line-by-line REPL when not non-interactive.
+    """
+    _ = repl
     console = console or Console()
     try:
         resolved = _resolve_config(config_path)
@@ -6947,10 +6953,40 @@ def _root(
             "(workflow menunggu sandbox OS)."
         ),
     ),
+    repl: bool = typer.Option(
+        False,
+        "--repl",
+        help="Use the legacy line-by-line text REPL instead of the TUI.",
+    ),
 ) -> None:
-    """Start the DeltaHarness session."""
+    """Start DeltaHarness (interactive TUI by default, or headless scripts)."""
     if ctx.invoked_subcommand is not None:
         return
+    interactive_bare = (prompt is None) and (not non_interactive) and (not repl)
+    if interactive_bare and tui_app_mod is not None:
+        try:
+            tui_kwargs: dict[str, Any] = {
+                "config_path": config,
+                "model_override": model,
+                "session_id": session,
+            }
+            if mode is not None:
+                tui_kwargs["mode"] = mode
+            tui_app_mod.run_tui(**tui_kwargs)
+            return
+        except getattr(tui_app_mod, "TuiUnavailableError", Exception) as exc:
+            # Optional `textual` extra is not installed: fall back to the
+            # legacy line-by-line REPL.
+            Console().print(
+                f"TUI tidak tersedia ({exc}); memakai REPL teks.",
+                markup=False,
+                highlight=False,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            Console().print(
+                f"Config error: {exc}", markup=False, highlight=False
+            )
+            raise typer.Exit(code=1)
     code, _ = run_session(
         prompt=prompt,
         config_path=config,
@@ -6958,6 +6994,7 @@ def _root(
         non_interactive=non_interactive,
         session_id=session,
         mode=mode,
+        repl=repl,
     )
     if code != 0:
         raise typer.Exit(code=code)

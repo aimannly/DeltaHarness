@@ -199,7 +199,9 @@ def test_render_status_bar_shows_context_cache_cost_vault_and_busy_clock() -> No
 def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
     state = CockpitState()
     footer = str(render.render_footer_text(state))
-    assert "□ menunggu perintah berikutnya" in footer
+    assert "siap" in footer
+    assert "□" not in footer
+    assert "menunggu perintah berikutnya" not in footer
     assert "cache prefix belum terkunci" in footer
     _assert_supported_glyphs(footer)
 

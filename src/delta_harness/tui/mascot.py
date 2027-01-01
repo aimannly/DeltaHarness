@@ -138,13 +138,20 @@ def render_mascot(
     tick: int = 0,
     *,
     accent: str = MASCOT_ACCENT,
+    wink: bool = False,
 ) -> Text:
     """Render the 4-line animated penguin wearing a snow beanie.
 
     ``working`` includes the glowing mini laptop that blinks cyan/mint across
     ticks; ``done`` shows smiling eyes (``^▼^``) with a celebratory sparkle.
+    ``wink=True`` shows a playful one-eye wink + bouncy pom-pom for clicks.
     """
-    cfg = _frame_config(state, tick)
+    cfg = dict(_frame_config(state, tick))
+    if wink:
+        cfg["eye_l"] = "─"
+        cfg["eye_r"] = "•"
+        cfg["spark"] = "✦"
+        cfg["pom_offset"] = 1
     return _render_pixel_penguin(accent=accent, **cfg)  # type: ignore[arg-type]
 
 
@@ -158,9 +165,14 @@ def render_inline_mascot(
     tick: int = 0,
     *,
     accent: str = MASCOT_ACCENT,
+    wink: bool = False,
 ) -> Text:
     """Render a compact 1-line penguin-with-snow-hat badge for the composer."""
-    cfg = _frame_config(state, tick)
+    cfg = dict(_frame_config(state, tick))
+    if wink:
+        cfg["eye_l"] = "─"
+        cfg["eye_r"] = "•"
+        cfg["spark"] = "✦"
     t = Text()
     t.append("●", style=SNOW)
     t.append("▐", style=accent)
