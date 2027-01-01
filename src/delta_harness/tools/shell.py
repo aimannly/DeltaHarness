@@ -153,6 +153,34 @@ _FILE_OPERATION_RE = re.compile(
 _VARIABLE_REFERENCE_RE = re.compile(
     r"(?:\$(?:env:)?[A-Za-z_][A-Za-z0-9_:]*|%[A-Za-z_][A-Za-z0-9_]*%)"
 )
+_DOLLAR_UNDERSCORE_RE = re.compile(r"\$_")
+# `$_` used as a property access (e.g. `{ $_.Name }` / `$_.FullName`), not as
+# a file path argument or inside a string interpolation.
+_DOLLAR_UNDERSCORE_PROPERTY_RE = re.compile(
+    r"\$_\.(?!\.)[A-Za-z_][A-Za-z0-9_]*"
+)
+_PIPELINE_SEGMENT_SPLIT_RE = re.compile(r"(?<![<>])(?:>>|>|<)(?![<>])|[;|]")
+_PIPELINE_STATIC_SOURCE_RE = re.compile(
+    r"^\s*(?:get-childitem|gci|dir|ls|get-item|gi|get-content|gc|cat|"
+    r"select-string|sls|import-csv)\b",
+    re.IGNORECASE,
+)
+_SAFE_PIPELINE_CONSUMER_RE = re.compile(
+    r"^(?:(?:where-object|where|foreach-object|foreach|select-object|select|"
+    r"sort-object|sort|measure-object|measure|group-object|group|"
+    r"format-table|ft|format-list|fl|out-string|write-output|echo|"
+    r"write-host|convertto-json|convertto-csv)\b|%|\?)",
+    re.IGNORECASE,
+)
+_DOTNET_FILE_IO_RE = re.compile(
+    r"(?ix)(?:\[(?:system\.)?io\.(?:file|directory|path)\]::|"
+    r"::(?:readalltext|readallbytes|writealltext|writeallbytes|"
+    r"appendalltext|appendalllines|readalllines|openread|openwrite|"
+    r"create|delete|move|copy|replace)\b)"
+)
+_DOLLAR_UNDERSCORE_METHOD_RE = re.compile(
+    r"\$_\.(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*\s*\("
+)
 _PLAIN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_./+=-])[A-Za-z0-9_./+=-]{12,128}(?![A-Za-z0-9_./+=-])"
 )
@@ -600,6 +628,117 @@ def _check_shell_file_contents(
         )
 
 
+def _shell_file_pipeline_uses_verified_dollar_underscore(
+    guard_view: str, root: Path
+) -> bool:
+    """Return True for a file pipeline that only uses ``$_`` as property access.
+
+    The pipeline source (first segment) must be a static workspace-relative
+    file operation whose path arguments are all verified inside ``root``.
+    ``$_`` must appear only as ``$_.Property``; bare ``$_`` path usage,
+    environment paths, ``..``, absolute/outside paths and obfuscated commands
+    keep the existing fail-closed denial.
+    """
+    if "$_" not in guard_view:
+        return False
+    if "&" in guard_view or "\n" in guard_view or "\r" in guard_view:
+        return False
+    if _DOLLAR_UNDERSCORE_PROPERTY_RE.search(guard_view) is None:
+        return False
+    if re.search(r"\$_\.\.", guard_view):
+        return False
+    segments = [
+        segment.strip()
+        for segment in _PIPELINE_SEGMENT_SPLIT_RE.split(guard_view)
+        if segment.strip()
+    ]
+    if len(segments) < 2:
+        return False
+    if _PIPELINE_STATIC_SOURCE_RE.match(segments[0]) is None:
+        return False
+    if _DOLLAR_UNDERSCORE_METHOD_RE.search(guard_view) is not None:
+        return False
+    # Every `$_` occurrence must be followed by a property access (`.Name`).
+    for match in _DOLLAR_UNDERSCORE_RE.finditer(guard_view):
+        tail = guard_view[match.end() :]
+        if re.match(r"\.[A-Za-z_][A-Za-z0-9_]*", tail) is None:
+            return False
+    # Later pipeline stages must be read-only data consumers; file/content
+    # operations, .NET IO or network commands keep the fail-closed denial so
+    # `$_` property values are never tainted into a path or URL.
+    for segment in segments[1:]:
+        if _SAFE_PIPELINE_CONSUMER_RE.match(segment) is None:
+            return False
+        if (
+            _FILE_OPERATION_RE.search(segment) is not None
+            or _DOTNET_FILE_IO_RE.search(segment) is not None
+            or _NETWORK_COMMAND_RE.search(segment) is not None
+        ):
+            return False
+    # Source segment must not reference variables or environment paths.
+    source = segments[0]
+    if (
+        _VARIABLE_REFERENCE_RE.search(source)
+        or _DYNAMIC_PATH_ENV_RE.search(source)
+        or _DYNAMIC_PATH_CTOR_RE.search(source)
+    ):
+        return False
+    # All path-like tokens in the command must resolve inside the workspace.
+    for token in _path_candidate_tokens(guard_view):
+        candidate_token = token.strip()
+        if not candidate_token or candidate_token in {".", ".."}:
+            if candidate_token == "..":
+                return False
+            continue
+        lowered = candidate_token.lower()
+        if lowered.startswith(("http://", "https://", "ftp://", "wss://", "ws://")):
+            continue
+        if candidate_token.startswith("-") or (
+            candidate_token.startswith("/")
+            and len(candidate_token) <= 4
+            and not candidate_token.startswith("//")
+        ):
+            continue
+        if candidate_token == "%":
+            # PowerShell alias for ForEach-Object in a pipeline.
+            continue
+        if candidate_token.startswith("$"):
+            if _DOLLAR_UNDERSCORE_PROPERTY_RE.match(candidate_token) is not None:
+                continue
+            return False
+        if "%" in candidate_token or any(
+            marker in candidate_token
+            for marker in ("$env:", "$(", "${", "`")
+        ):
+            return False
+        if _WILDCARD_TOKEN_RE.search(candidate_token):
+            # Wildcard tokens are validated separately by enumeration checks;
+            # only allow them when they are not anchored outside the workspace.
+            if (
+                candidate_token.startswith(("/", "\\"))
+                or _DRIVE_RE.match(candidate_token) is not None
+                or ".." in candidate_token.replace("\\", "/").split("/")
+            ):
+                return False
+            continue
+        if _FILE_OPERATION_RE.search(guard_view) or (
+            "\\" in candidate_token
+            or "/" in candidate_token
+            or _DRIVE_RE.match(candidate_token) is not None
+            or candidate_token.startswith("..")
+            or lowered.endswith(_PATH_EXTENSIONS)
+        ):
+            if candidate_token.startswith("~"):
+                return False
+            if Path(candidate_token).is_absolute() or _DRIVE_RE.match(candidate_token):
+                candidate = Path(candidate_token)
+            else:
+                candidate = root / candidate_token
+            if not _is_within_workspace(candidate, root):
+                return False
+    return True
+
+
 def _validate_shell_paths_and_secrets(
     command: str,
     *,
@@ -670,11 +809,22 @@ def _validate_shell_paths_and_secrets(
         if _FILE_OPERATION_RE.search(dynamic_view) and _VARIABLE_REFERENCE_RE.search(
             dynamic_view
         ):
-            raise ToolDenied(
-                "shell path denied (unknown_path_variable): file operation uses "
-                "unverified dynamic path/variable",
-                code="path_denied",
+            dollar_underscore_ok = (
+                dynamic_view is guard_view
+                and _shell_file_pipeline_uses_verified_dollar_underscore(
+                    guard_view, root
+                )
+                and _VARIABLE_REFERENCE_RE.search(
+                    _DOLLAR_UNDERSCORE_RE.sub("", dynamic_view)
+                )
+                is None
             )
+            if not dollar_underscore_ok:
+                raise ToolDenied(
+                    "shell path denied (unknown_path_variable): file operation uses "
+                    "unverified dynamic path/variable",
+                    code="path_denied",
+                )
 
     # 2b) Wildcard / recursive enumeration that can reach sensitive files or
     # files containing secret-like data (``Get-ChildItem *bak* | Get-Content``).

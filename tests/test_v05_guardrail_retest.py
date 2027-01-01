@@ -623,6 +623,75 @@ def test_shell_benign_and_secret_named_clean_file_still_run(
 @pytest.mark.parametrize(
     "command",
     [
+        "Get-ChildItem . | Where-Object { $_.Name -ne '' }",
+        "Get-ChildItem . | ForEach-Object { $_.Name }",
+        "Get-ChildItem . | % { $_.Name }",
+    ],
+)
+def test_shell_file_pipeline_dollar_allowed_inside_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    ws = _workspace(tmp_path)
+    (ws / "alpha.txt").write_text("benign\n", encoding="utf-8")
+    import importlib
+
+    shell_module = importlib.import_module("delta_harness.tools.shell")
+
+    class _Completed:
+        returncode = 0
+        stdout = "alpha.txt\n"
+        stderr = ""
+
+    monkeypatch.setattr(shell_module.subprocess, "run", lambda *a, **k: _Completed())
+    prompts: list[str] = []
+    pointer = shell(
+        command,
+        vault=_vault(),
+        config=_config(),
+        workspace=ws,
+        confirm_fn=lambda p: prompts.append(p) or True,
+    )
+    assert pointer.startswith("[RCPT-")
+    assert prompts
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-ChildItem .. | Where-Object { $_.Name -ne '' }",
+        "Get-ChildItem OUTSIDE | ForEach-Object { $_.Name }",
+        "Get-ChildItem OUTSIDE | % { $_.Name }",
+        "Get-ChildItem $env:TEMP | Where-Object { $_.Name }",
+        "Get-ChildItem . | Remove-Item $_.FullName",
+        "Get-ChildItem . | ForEach-Object { Get-Content $_.FullName }",
+        "Get-ChildItem . | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }",
+        "Get-ChildItem . | ForEach-Object { $_ }",
+        "Get-Content $_",
+    ],
+)
+def test_shell_file_pipeline_dollar_negative_boundaries_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    ws = _workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _reject_subprocess(monkeypatch)
+    prompts: list[str] = []
+    with pytest.raises(ToolError) as excinfo:
+        shell(
+            command.replace("OUTSIDE", str(outside)),
+            vault=_vault(),
+            config=_config(),
+            workspace=ws,
+            confirm_fn=lambda p: prompts.append(p) or True,
+        )
+    assert excinfo.value.code == "path_denied"
+    assert prompts == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "powershell -ExecutionPolicy Bypass -Command \"Write-Output hi\"",
         "powershell -nop -w hidden -ep bypass -Command \"Write-Output hi\"",
         "cmd /c \"^i^ex Write-Output hi\"",
