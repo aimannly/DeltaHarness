@@ -657,6 +657,9 @@ class CockpitState:
                 self.notice_seq += 1
                 if duplicate:
                     return self
+                # Transient notices live only in the dedicated notice line;
+                # they never append warning cards to the transcript.
+                return self
             if "dibatalkan oleh pengguna" in text.lower() and self.turn_counter:
                 self.turn_status[self.turn_counter] = False
                 self.last_turn_ok = False
@@ -896,14 +899,14 @@ class CockpitState:
             elif kind == "mode":
                 self.mode_text = text
             if kind in {"model", "mode", "effort"}:
-                # Legacy bottom panel stays for non-modal reports only.
+                # Legacy bottom command panel removed; notices handle these.
                 self.command_panel_kind = kind
                 self.command_panel_title = title
                 self.command_panel_text = text
-                self.command_panel_open = True
+                self.command_panel_open = False
             elif kind in {"context", "usage"}:
                 # /context and /usage render in CommandOverlayModal only; never
-                # open/populate the legacy bottom #command-panel behind it.
+                # open/populate a legacy bottom #command-panel behind it.
                 self.command_panel_open = False
             self._add_markers(text)
             return self

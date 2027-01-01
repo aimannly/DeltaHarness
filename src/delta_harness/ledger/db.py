@@ -78,6 +78,15 @@ def init_ledger_db(db_path: str | Path) -> Path:
             for row in conn.execute("PRAGMA table_info(file_ledger)").fetchall()
         }
         changed = False
+        session_columns = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        if "title" not in session_columns:
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''"
+            )
+            changed = True
         if "promote_pending" not in columns:
             conn.execute(
                 "ALTER TABLE file_ledger "
@@ -236,12 +245,37 @@ def insert_session(
     pinned_prefix_hash: str,
     active_mode: str = "coding",
     status: str = "active",
+    title: str = "",
 ) -> None:
     conn.execute(
-        "INSERT INTO sessions (session_id, active_mode, status, pinned_prefix_hash) "
-        "VALUES (?, ?, ?, ?)",
-        (session_id, active_mode, status, pinned_prefix_hash),
+        "INSERT INTO sessions "
+        "(session_id, active_mode, status, pinned_prefix_hash, title) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (session_id, active_mode, status, pinned_prefix_hash, str(title or "")),
     )
+
+
+def rename_session(
+    conn: sqlite3.Connection,
+    session_id: str,
+    title: str,
+) -> bool:
+    """Persist a display title for an existing session."""
+    cursor = conn.execute(
+        "UPDATE sessions SET title = ?, "
+        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+        "WHERE session_id = ?",
+        (str(title or "").strip()[:120], str(session_id)),
+    )
+    return cursor.rowcount > 0
+
+
+def delete_session(conn: sqlite3.Connection, session_id: str) -> bool:
+    """Delete a session row (related rows cascade via foreign keys)."""
+    cursor = conn.execute(
+        "DELETE FROM sessions WHERE session_id = ?", (str(session_id),)
+    )
+    return cursor.rowcount > 0
 
 
 def upsert_lane_binding(

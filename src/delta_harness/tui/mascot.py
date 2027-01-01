@@ -17,9 +17,12 @@ from rich.text import Text
 __all__ = [
     "MASCOT_ACCENT",
     "MASCOT_STATES",
+    "THINKING_LEVELS",
     "mascot_frame_lines",
     "render_mascot",
     "render_inline_mascot",
+    "render_thinking_mascot",
+    "thinking_mascot_frame_lines",
 ]
 
 # Penguin + snow beanie + laptop palette (OpenCode obsidian + Claude terracotta)
@@ -34,6 +37,8 @@ LAPTOP_GLOW_A = "#7cb7e8"   # screen glow frame A (cool cyan)
 LAPTOP_GLOW_B = "#6ec89b"   # screen glow frame B (mint)
 
 MASCOT_STATES = ("idle", "thinking", "working", "done")
+THINKING_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+_MAX_FLASH = "#e6f7ff"
 
 
 def _render_pixel_penguin(
@@ -125,6 +130,48 @@ _ANIMATION_CONFIG: dict[str, tuple[dict[str, object], ...]] = {
         {"eye_l": "^", "eye_r": "^", "wing_l": "▘", "wing_r": "▝", "feet_l": "▄", "feet_r": "▄", "spark": "✧", "pom_offset": 0},
         {"eye_l": "^", "eye_r": "^", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "✦", "pom_offset": 0},
     ),
+    # Six thinking-level animations (none -> max).  ``none`` stays calm with
+    # an occasional blink; ``max`` types furiously with fast sparkle/flash.
+    "none": (
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": " ", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": " ", "pom_offset": 0},
+        {"eye_l": "─", "eye_r": "─", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": " ", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": " ", "pom_offset": 0},
+    ),
+    "low": (
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "·", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "·", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "··", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "···", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "··", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "·", "pom_offset": 0},
+    ),
+    "medium": (
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": " ", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "?", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "?", "pom_offset": 1},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": " ", "pom_offset": 0},
+    ),
+    "high": (
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▘", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "✦", "pom_offset": 0},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▝", "feet_l": "▄", "feet_r": "▄", "spark": "✧", "pom_offset": 1},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▘", "wing_r": "▝", "feet_l": "▄", "feet_r": "▄", "spark": "✦", "pom_offset": -1},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "feet_l": "▄", "feet_r": "▄", "spark": "✧", "pom_offset": 0},
+    ),
+    "xhigh": (
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▘", "wing_r": "▌", "spark": "·", "pom_offset": -1, "laptop": True, "laptop_glow": LAPTOP_GLOW_A, "tap_left": True},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▝", "spark": "·", "pom_offset": 1, "laptop": True, "laptop_glow": LAPTOP_GLOW_A, "tap_left": False},
+        {"eye_l": "─", "eye_r": "─", "wing_l": "▘", "wing_r": "▝", "spark": "✦", "pom_offset": 0, "laptop": True, "laptop_glow": LAPTOP_GLOW_A, "tap_left": True},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "spark": "·", "pom_offset": 0, "laptop": True, "laptop_glow": LAPTOP_GLOW_A, "tap_left": False},
+    ),
+    "max": (
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▘", "wing_r": "▌", "spark": "✦", "pom_offset": -1, "laptop": True, "laptop_glow": LAPTOP_GLOW_A, "tap_left": True},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▝", "spark": "!", "pom_offset": 1, "laptop": True, "laptop_glow": _MAX_FLASH, "tap_left": False},
+        {"eye_l": "─", "eye_r": "─", "wing_l": "▘", "wing_r": "▝", "spark": "✦", "pom_offset": 0, "laptop": True, "laptop_glow": LAPTOP_GLOW_B, "tap_left": True},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▝", "spark": "!", "pom_offset": -1, "laptop": True, "laptop_glow": LAPTOP_GLOW_A, "tap_left": False},
+        {"eye_l": "─", "eye_r": "─", "wing_l": "▘", "wing_r": "▌", "spark": "✧", "pom_offset": 1, "laptop": True, "laptop_glow": _MAX_FLASH, "tap_left": True},
+        {"eye_l": "•", "eye_r": "•", "wing_l": "▐", "wing_r": "▌", "spark": "✦", "pom_offset": 0, "laptop": True, "laptop_glow": LAPTOP_GLOW_B, "tap_left": False},
+    ),
 }
 
 
@@ -188,3 +235,38 @@ def render_inline_mascot(
     elif str(cfg.get("spark", "")).strip():
         t.append(f" {cfg['spark']}", style=SPARK)
     return t
+
+
+def normalize_thinking_level(level: object) -> str:
+    """Normalize an effort/thinking level to one of :data:`THINKING_LEVELS`."""
+    raw = str(level or "").strip().lower()
+    if raw in THINKING_LEVELS:
+        return raw
+    if raw in {"", "off", "idle", "auto", "disabled"}:
+        return "none"
+    return "none"
+
+
+def render_thinking_mascot(
+    level: str = "none",
+    tick: int = 0,
+    *,
+    accent: str = MASCOT_ACCENT,
+    wink: bool = False,
+) -> Text:
+    """Render the 4-line penguin animated for a thinking-level state.
+
+    ``none`` is calm with an occasional blink, ``low`` shows slow dots,
+    ``medium`` flashes a subtle ``?``, ``high`` sparkles around the hat,
+    ``xhigh`` types on a lit cyan laptop and ``max`` adds fast laptop typing
+    with ``✦`` / ``!`` flashes.
+    """
+    resolved = normalize_thinking_level(level)
+    return render_mascot(resolved, tick, accent=accent, wink=wink)
+
+
+def thinking_mascot_frame_lines(
+    level: str = "none", tick: int = 0
+) -> tuple[str, ...]:
+    """Return plain-text lines for a thinking-level mascot frame."""
+    return tuple(render_thinking_mascot(level, tick).plain.split("\n"))

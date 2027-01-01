@@ -64,6 +64,7 @@ def test_palette_catalog_contains_only_real_commands_and_filters_queries() -> No
         "/cancel",
         "/handoff",
         "/new",
+        "/sessions",
         "/explore",
         "/learnings",
         "/model",
@@ -72,7 +73,7 @@ def test_palette_catalog_contains_only_real_commands_and_filters_queries() -> No
         "/connect",
         "/exit",
     )
-    assert len(palette.COMMANDS) == len(set(palette.command_names())) == 18
+    assert len(palette.COMMANDS) == len(set(palette.command_names())) == 19
     assert palette.palette_query_for_text("/") == ""
     assert palette.palette_query_for_text("/con") == "con"
     assert palette.palette_query_for_text("/etc/hosts") is None
@@ -99,10 +100,9 @@ def test_render_top_bar_badges_connection_and_unknown_labels() -> None:
     text = str(render.render_top_bar(state))
     assert "Δ DeltaHarness" in text
     assert "v0.5" in text
-    assert "EXEC" in text
-    assert "model tidak diketahui" in text
-    assert "belum terhubung" in text
-    assert "9router:" not in text
+    assert "EXEC" not in text
+    assert "model" not in text
+    assert "●" not in text
     assert "\n" not in text
     _assert_supported_glyphs(text)
 
@@ -113,30 +113,20 @@ def test_render_top_bar_badges_connection_and_unknown_labels() -> None:
     state.gateway_endpoint = "openrouter.ai"
     state.connection = "ok"
     text = str(render.render_top_bar(state))
-    assert "muse-ember" in text
-    assert "openrouter:openrouter.ai" in text
+    assert "muse-ember" not in text
+    assert "openrouter:openrouter.ai" not in text
     assert "9router:" not in text
+    assert "openrouter: ok" not in text
     assert "\n" not in text
 
-    state.gateway_endpoint = ""
-    text = str(render.render_top_bar(state))
-    assert "openrouter: ok" in text
-
     state.lane = "planner"
-    state.gateway_endpoint = "openrouter.ai"
-    text = str(render.render_top_bar(state))
-    assert "PLAN" in text
-    state.gateway_endpoint = ""
-    state.connection = "retry"
-    assert "openrouter: retry" in str(render.render_top_bar(state))
-    state.connection = "error"
-    assert "openrouter: error" in str(render.render_top_bar(state))
-    state.connection = "unknown"
-    assert "openrouter" in str(render.render_top_bar(state))
-    state.provider = ""
-    state.gateway_endpoint = ""
-    state.connection = "unknown"
-    assert "belum terhubung" in str(render.render_top_bar(state))
+    planner_top = str(render.render_top_bar(state))
+    assert "PLAN" not in planner_top
+    state.lane = "executor"
+    strip = str(render.render_composer_strip(state, provider="openrouter"))
+    assert "BUILD" in strip and "muse-ember" in strip and "openrouter" in strip
+    state.lane = "planner"
+    assert "PLAN" in str(render.render_composer_strip(state, provider="openrouter"))
 
 
 def test_render_status_bar_shows_context_cache_cost_vault_and_busy_clock() -> None:
@@ -238,10 +228,10 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
         lines = top.splitlines()
         assert len(lines) == 1
         assert all(len(line) <= usable for line in lines)
-        for token in ("DeltaHarness", "EXEC", "belum terhubung"):
+        for token in ("DeltaHarness",):
             assert token in top
-        if width == 70:
-            assert "model" in top
+        assert "●" not in top
+        assert "EXEC" not in top
         _assert_supported_glyphs(top)
 
     state = CockpitState()
@@ -255,9 +245,9 @@ def test_render_footer_composer_header_and_compact_bars_fit_columns() -> None:
     assert len(lines) == 1
     assert all(len(line) <= 66 for line in lines)
     assert "Δ DeltaHarness" in top
-    assert "EXEC" in top
-    assert "9router: ok" in top
-    assert "kenari" in top
+    assert "EXEC" not in top
+    assert "9router" not in top
+    assert "kenari" not in top
 
     state.context_tokens = 62_000
     state.context_limit = 120_000
@@ -800,7 +790,7 @@ def test_render_palette_windows_items_and_marks_selection() -> None:
     assert "/context" in full
     assert "/planner" in full
     assert "/learnings" not in full
-    assert "10 perintah berikutnya" in full
+    assert "11 perintah berikutnya" in full
     assert "▸ /context" in full
     _assert_supported_glyphs(full)
 

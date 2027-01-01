@@ -40,6 +40,7 @@ __all__ = [
     "OnboardingError",
     "ProviderChoice",
     "apply_connect_config",
+    "clear_provider_model_metadata",
     "choose_model_via_prompt",
     "existing_key_usable",
     "fetch_provider_models",
@@ -54,6 +55,7 @@ __all__ = [
     "prompt_connect_base_url",
     "prompt_connect_plan",
     "prompt_custom_provider",
+    "provider_model_metadata",
     "provider_protocol_for",
     "resolve_auth_name",
     "resolve_base_url_for_provider",
@@ -751,18 +753,66 @@ def fetch_provider_models(
         return []
     models: list[str] = []
     seen: set[str] = set()
+    metadata: dict[str, dict[str, Any]] = {}
     for item in raw_items:
         model_id = None
+        item_meta: dict[str, Any] = {}
         if isinstance(item, Mapping):
             value = item.get("id") or item.get("name")
             if isinstance(value, str):
                 model_id = value.strip()
+            for key in (
+                "supported_effort",
+                "supported_efforts",
+                "reasoning_effort",
+                "reasoning_levels",
+                "effort_levels",
+                "capabilities",
+                "reasoning",
+                "metadata",
+            ):
+                if key in item:
+                    item_meta[key] = item.get(key)
         elif isinstance(item, str):
             model_id = item.strip()
         if model_id and model_id not in seen:
             seen.add(model_id)
             models.append(model_id)
+            if item_meta:
+                metadata[model_id] = item_meta
+    if metadata:
+        _MODEL_METADATA_CACHE[(clean_provider, base.lower())] = dict(metadata)
     return models
+
+
+# Cached reasoning metadata parsed from provider ``/models`` responses.  Keyed
+# by ``(provider, normalized base_url)``; never contains credentials.
+_MODEL_METADATA_CACHE: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+
+
+def provider_model_metadata(
+    provider: str, base_url: str = ""
+) -> dict[str, dict[str, Any]]:
+    """Return cached per-model metadata for a provider/base_url pair."""
+    clean_provider = str(provider or "").strip().lower()
+    base = str(base_url or "").strip().rstrip("/").lower()
+    if (clean_provider, base) in _MODEL_METADATA_CACHE:
+        return dict(_MODEL_METADATA_CACHE[(clean_provider, base)])
+    if base:
+        for (prov, cached_base), value in _MODEL_METADATA_CACHE.items():
+            if prov == clean_provider and cached_base == base:
+                return dict(value)
+    # Fall back to any cached entry for this provider.
+    merged: dict[str, dict[str, Any]] = {}
+    for (prov, _base), value in _MODEL_METADATA_CACHE.items():
+        if prov == clean_provider:
+            merged.update(value)
+    return merged
+
+
+def clear_provider_model_metadata() -> None:
+    """Clear the cached provider model metadata (tests)."""
+    _MODEL_METADATA_CACHE.clear()
 
 
 def resolve_model_choice(

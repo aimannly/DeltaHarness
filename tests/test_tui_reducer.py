@@ -632,7 +632,11 @@ def test_reducer_snapshot_layer_tokens_and_gateway_endpoint() -> None:
         ),
     )
     assert state.gateway_endpoint == "20128"
-    assert "9router:20128" in str(render.render_top_bar(state))
+    top = str(render.render_top_bar(state))
+    assert top.strip() == "Δ DeltaHarness v0.5"
+    assert "●" not in top
+    strip = str(render.render_composer_strip(state, provider="9router"))
+    assert "9router" in strip and "BUILD" in strip and "m/x" in strip
     reduce_event(
         state,
         ev.InspectionSnapshotEvent(

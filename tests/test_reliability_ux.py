@@ -33,7 +33,12 @@ from delta_harness.router import (
 from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
 from delta_harness.tui import render
-from delta_harness.tui.app import CockpitApp, CommandOverlayModal, PickerModal
+from delta_harness.tui.app import (
+    CockpitApp,
+    CommandOverlayModal,
+    ModeSwitcherModal,
+    PickerModal,
+)
 from delta_harness.tui.state import CockpitState, reduce_event
 
 CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
@@ -768,13 +773,13 @@ def test_render_command_panel_and_notice_line() -> None:
             kind="model",
         ),
     )
-    assert state.command_panel_open is True
+    # The legacy bottom #command-panel was removed in the v0.5 revamp;
+    # /model reports through the transient notice line instead.
+    assert state.command_panel_open is False
     assert state.command_panel_kind == "model"
     assert state.model_text == "Model aktif: glm-4-7-flash:free"
-    panel = str(render.render_command_panel(state))
-    assert "Model" in panel
-    assert "Model aktif: glm-4-7-flash:free" in panel
-    assert "esc tutup" in panel
+    # A closed legacy panel renders nothing.
+    assert str(render.render_command_panel(state)) == ""
 
     reduce_event(
         state,
@@ -857,12 +862,10 @@ def test_pilot_commands_open_dedicated_panels_and_errors_are_transient(
                     assert "Cache Prefix" in overlay_text
                 else:
                     assert "Status Usage" in overlay_text
-                # /context and /usage never populate the legacy bottom panel.
+                # /context and /usage never populate a legacy bottom panel.
                 assert app.state.command_panel_open is False
-                assert not app.query_one("#command-panel-slot").has_class("has-panel")
-                assert not str(
-                    app.query_one("#command-panel").render()
-                ).strip()
+                assert list(app.query("#command-panel-slot")) == []
+                assert list(app.query("#command-panel")) == []
                 await pilot.press("escape")
                 await wait_until(
                     lambda: not isinstance(app.screen, CommandOverlayModal),
@@ -883,20 +886,20 @@ def test_pilot_commands_open_dedicated_panels_and_errors_are_transient(
             await wait_until(lambda: not isinstance(app.screen, PickerModal), pilot)
             composer.focus()
 
-            # /mode still reports in the dedicated panel (non-modal command).
+            # Bare /mode routes directly to ModeSwitcherModal (never a panel).
             composer.value = "/mode"
             composer.focus()
             await pilot.press("enter")
             await wait_until(
-                lambda: app.state.command_panel_open
-                and app.state.command_panel_kind == "mode",
-                pilot,
+                lambda: isinstance(app.screen, ModeSwitcherModal), pilot
             )
-            panel_text = str(app.query_one("#command-panel").render())
-            assert "Mode" in panel_text
-            assert app.query_one("#command-panel-slot").has_class("has-panel")
+            assert app.state.command_panel_open is False
+            assert list(app.query("#command-panel")) == []
             await pilot.press("escape")
-            await wait_until(lambda: not app.state.command_panel_open, pilot)
+            await wait_until(
+                lambda: not isinstance(app.screen, ModeSwitcherModal), pilot
+            )
+            composer.focus()
 
             # Invalid model selection is a transient notice, not a transcript card.
             composer.value = "/model 99"

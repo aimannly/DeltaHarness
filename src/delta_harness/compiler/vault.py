@@ -336,6 +336,12 @@ _SAFE_ID_LABEL_RE = re.compile(
 _SAFE_PLAIN_ID_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:usr|order)[_-][A-Za-z0-9]{8,}(?![A-Za-z0-9])"
 )
+# DeltaHarness session IDs (``S-<12 hex>`` or test ids such as ``S-pilot``)
+# are correlation handles, not secrets.  Keep them stable everywhere even
+# when their hex portion would otherwise trip the entropy heuristics.
+_SAFE_SESSION_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])S-[A-Za-z0-9][A-Za-z0-9_-]{2,}(?![A-Za-z0-9_])"
+)
 _HEX_DIR_SAFE_RE = re.compile(r"(?<=[\\/])[0-9A-Fa-f]{16,}(?=[\\/])")
 _UNTRUSTED_MARKER_KEY = "_untrusted_tool_result"
 _UNTRUSTED_MARKER_RE = re.compile(
@@ -635,6 +641,8 @@ def _is_safe_literal_token(token: str) -> bool:
     if first == "$" and text.startswith("${"):
         return True
     length = len(text)
+    if _SAFE_SESSION_ID_RE.fullmatch(text):
+        return True
     if length == 36 and _SAFE_UUID_RE.fullmatch(text):
         return True
     if length == 40 and _SAFE_SHA40_RE.fullmatch(text):
@@ -1439,6 +1447,10 @@ def _safe_literal_spans(text: str) -> list[tuple[int, int]]:
         spans.extend(
             match.span() for match in _SAFE_PLAIN_ID_RE.finditer(text)
         )
+    if "S-" in text:
+        spans.extend(
+            match.span() for match in _SAFE_SESSION_ID_RE.finditer(text)
+        )
     if "/" in text or "\\" in text:
         spans.extend(
             match.span() for match in _HEX_DIR_SAFE_RE.finditer(text)
@@ -1765,6 +1777,14 @@ class LocalTokenVault:
             ):
                 continue
             if _SAFE_SHA40_RE.fullmatch(value) or _SAFE_TIMESTAMP_RE.fullmatch(value):
+                continue
+            if (
+                match.start() >= 2
+                and text[match.start() - 2 : match.start()] == "S-"
+                and _SAFE_SESSION_ID_RE.fullmatch(
+                    "S-" + value
+                )
+            ):
                 continue
             # Max entropy is log2(unique); cheap prefilter for low-variety runs.
             if len(set(value)) < hex_unique_floor:

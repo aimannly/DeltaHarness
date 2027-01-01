@@ -209,7 +209,7 @@ def test_render_hero_hint_theme_top_status_and_palette_overlay() -> None:
         assert field in render.THEME_LIGHT
         assert render.THEME_DARK[field] != render.THEME_LIGHT[field]
 
-    # Hero card: 4-line mascot + real model/workspace metadata.
+    # Hero card: compact welcome info (mascot lives in the composer).
     state = CockpitState(model_id="kenari/muse-ember-1-1")
     hero = str(
         render.render_hero(
@@ -219,25 +219,22 @@ def test_render_hero_hint_theme_top_status_and_palette_overlay() -> None:
             tick=0,
         )
     )
-    assert len(hero.splitlines()) >= 4
+    assert len(hero.splitlines()) >= 2
     assert "DeltaHarness" in hero
     assert "v0.5" in hero
     assert "OpenCode × Claude" not in hero
     assert "kenari/muse-ember-1-1" in hero
-    assert "/ commands" in hero
-    assert "ctrl+b sidebar" in hero
-    assert "esc overlay" in hero
-    assert "▓" in hero  # working mascot laptop
+    assert "/ commands" not in hero
+    assert "ctrl+b sidebar" not in hero
+    assert "esc overlay" not in hero
+    assert "▓" not in hero
     _assert_design_glyphs(hero)
 
     hint = str(render.render_composer_hint())
-    assert "enter kirim" in hint
-    assert "/ commands" in hint
-    assert "ctrl+b sidebar" in hint
-    assert "esc overlay" in hint
+    assert hint == ""
     _assert_design_glyphs(hint)
 
-    # Top bar new single-line spec.
+    # Top bar snake: brand only; model/agent/provider moved to the composer.
     state.provider = "9router"
     state.gateway_endpoint = "localhost:20128"
     state.connection = "ok"
@@ -246,9 +243,10 @@ def test_render_hero_hint_theme_top_status_and_palette_overlay() -> None:
     assert "\n" not in top
     assert "Δ DeltaHarness" in top
     assert "v0.5" in top
-    assert "EXEC" in top
-    assert "kenari/muse-ember-1-1" in top
-    assert "● 9router:localhost:20128" in top
+    assert "EXEC" not in top
+    assert "kenari/muse-ember-1-1" not in top
+    assert "●" not in top
+    assert "9router" not in top
     _assert_design_glyphs(top)
     narrow_top = str(render.render_top_bar(state, width=70))
     assert "\n" not in narrow_top
@@ -289,7 +287,7 @@ def test_render_hero_hint_theme_top_status_and_palette_overlay() -> None:
     plain = palette_text.plain
     assert "SLASH COMMANDS" in plain
     assert "↑↓ pilih · enter jalankan · esc tutup" in plain
-    assert "... 10 perintah berikutnya" in plain
+    assert "... 11 perintah berikutnya" in plain
     lines = plain.splitlines()
     row_lines = [line for line in lines if line.startswith(("▸ ", "  /"))]
     assert len(row_lines) == 8
@@ -297,10 +295,10 @@ def test_render_hero_hint_theme_top_status_and_palette_overlay() -> None:
     assert len(lines[1]) >= 2 + 13 + 52
     assert any(render.ACCENT_SOFT in str(span.style) for span in palette_text.spans)
     assert lines[2].startswith("  /usage")
-    tail = render.render_palette(items, selected_index=17, max_items=8)
+    tail = render.render_palette(items, selected_index=18, max_items=8)
     assert "/learnings" in tail.plain
     assert "/exit" in tail.plain
-    assert "10 perintah sebelumnya" in tail.plain
+    assert "11 perintah sebelumnya" in tail.plain
 
 
 def _make_app(tmp_path: Path, *, handler: Any) -> Any:
@@ -384,7 +382,14 @@ def test_pilot_hero_hides_after_first_message_and_mascot_states(
             assert "DeltaHarness" in hero_text
             assert "OpenCode × Claude" not in hero_text
             assert "ws" in hero_text
-            assert "/ commands" in hero_text
+            assert "/ commands" not in hero_text
+            assert "esc overlay" not in hero_text
+            assert "9router" not in str(app.query_one("#top-bar").render())
+            mascot = app.query_one("#composer-mascot")
+            assert len(str(mascot.render()).splitlines()) == 4
+            assert "BUILD" in str(
+                app.query_one("#composer-lane-pill").render()
+            )
             badge = app.query_one("#composer-mascot")
             badge_before = str(badge.render())
             tick_before = app.mascot_tick
@@ -565,7 +570,7 @@ def test_closed_palette_state_and_overlay_layout(tmp_path: Path) -> None:
             text = str(palette_widget.render())
             assert "SLASH COMMANDS" in text
             assert "▸ /context" in text
-            assert "... 10 perintah berikutnya" in text
+            assert "... 11 perintah berikutnya" in text
             # Wrap-around navigation from first item to last.
             await pilot.press("up")
             await pilot.pause(0.05)

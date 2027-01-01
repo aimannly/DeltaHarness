@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     active_mode TEXT NOT NULL CHECK (active_mode IN ('coding', 'workflow', 'multi-agent')),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'completed', 'aborted')),
     pinned_prefix_hash TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
     total_turns INTEGER NOT NULL DEFAULT 0,
     total_tokens_used INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

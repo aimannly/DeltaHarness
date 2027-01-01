@@ -466,3 +466,53 @@ def test_ledger_migration_adds_plan_approval_binding_columns(tmp_path) -> None:
         assert columns["approval_hash"]["type"] == "TEXT"
     finally:
         conn.close()
+
+def test_sessions_title_column_and_legacy_migration(tmp_path) -> None:
+    db_path = tmp_path / "ledger.db"
+    init_ledger_db(db_path)
+    conn = connect(db_path)
+    try:
+        columns = [row[0] for row in _columns(conn, "sessions")]
+        assert "title" in columns
+        conn.execute(
+            "INSERT INTO sessions (session_id, active_mode, pinned_prefix_hash) "
+            "VALUES ('S-title', 'coding', 'hash')"
+        )
+        title = conn.execute(
+            "SELECT title FROM sessions WHERE session_id = 'S-title'"
+        ).fetchone()[0]
+        assert title == ""
+    finally:
+        conn.close()
+
+    legacy_path = tmp_path / "legacy.db"
+    legacy = sqlite3.connect(legacy_path)
+    try:
+        legacy.execute(
+            "CREATE TABLE sessions ("
+            "session_id TEXT PRIMARY KEY, "
+            "active_mode TEXT NOT NULL CHECK (active_mode IN ('coding', 'workflow', 'multi-agent')), "
+            "status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'completed', 'aborted')), "
+            "pinned_prefix_hash TEXT NOT NULL, "
+            "total_turns INTEGER NOT NULL DEFAULT 0, "
+            "total_tokens_used INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), "
+            "updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
+        )
+        legacy.execute(
+            "INSERT INTO sessions (session_id, active_mode, pinned_prefix_hash) "
+            "VALUES ('S-legacy', 'coding', 'hash')"
+        )
+        legacy.commit()
+    finally:
+        legacy.close()
+    init_ledger_db(legacy_path)
+    migrated = connect(legacy_path)
+    try:
+        columns = [row[0] for row in _columns(migrated, "sessions")]
+        assert "title" in columns
+        assert migrated.execute(
+            "SELECT title FROM sessions WHERE session_id = 'S-legacy'"
+        ).fetchone()[0] == ""
+    finally:
+        migrated.close()

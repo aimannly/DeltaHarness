@@ -450,8 +450,14 @@ def test_top_bar_shows_real_provider_and_host_instead_of_9router() -> None:
     state = CockpitState()
     state.apply(event)
     text = str(render.render_top_bar(state))
-    assert "anthropic:api.anthropic.com" in text
+    # v0.5 revamp: endpoint/badge/model moved out of the top bar into the
+    # composer strip; the top bar keeps only the brand line.
+    assert text.strip() == "Δ DeltaHarness v0.5"
+    assert "●" not in text
+    assert "anthropic:api.anthropic.com" not in text
     assert "9router:" not in text
+    strip = str(render.render_composer_strip(state, provider="anthropic"))
+    assert "BUILD" in strip and "anthropic" in strip
 
 
 def test_tui_connect_change_url_updates_config_auth_and_top_bar(
@@ -562,12 +568,22 @@ def test_tui_connect_change_url_updates_config_auth_and_top_bar(
             deadline = loop.time() + 5.0
             while loop.time() < deadline:
                 top = str(app.query_one("#top-bar").render())
-                if "openrouter" in top and "proxy.example.test" in top:
+                strip = " ".join(
+                    str(app.query_one(selector).render())
+                    for selector in (
+                        "#composer-lane-pill",
+                        "#composer-model-pill",
+                        "#composer-provider-pill",
+                    )
+                )
+                if "openrouter" in strip:
                     break
                 await pilot.pause(0.05)
             else:
-                raise AssertionError(f"top bar did not update: {top}")
-            assert "9router:" not in top
+                raise AssertionError(f"composer strip did not update: {strip}")
+            assert "9router" not in strip
+            assert "9router" not in top
+            assert "●" not in top
             transcript = app.query_one("#transcript-pane", RichLog)
             rendered = "\n".join(strip.text for strip in transcript.lines)
             assert secret not in rendered
@@ -680,12 +696,21 @@ def test_tui_connect_custom_asks_name_and_type(
             deadline = loop.time() + 5.0
             while loop.time() < deadline:
                 top = str(app.query_one("#top-bar").render())
-                if "proxy" in top and "proxy.example.test" in top:
+                strip = " ".join(
+                    str(app.query_one(selector).render())
+                    for selector in (
+                        "#composer-lane-pill",
+                        "#composer-model-pill",
+                        "#composer-provider-pill",
+                    )
+                )
+                if "proxy" in strip:
                     break
                 await pilot.pause(0.05)
             else:
-                raise AssertionError(f"top bar did not update: {top}")
-            assert "9router:" not in top
+                raise AssertionError(f"composer strip did not update: {strip}")
+            assert "9router" not in strip
+            assert "9router" not in top
             composer.value = "/exit"
             await pilot.press("enter")
 

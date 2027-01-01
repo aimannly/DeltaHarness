@@ -83,9 +83,12 @@ __all__ = [
     "normalize_theme_name",
     "parse_tool_error",
     "render_assistant_markdown",
+    "composer_lane_badge",
     "render_command_panel",
     "render_composer_header",
     "render_composer_hint",
+    "render_composer_strip",
+    "render_thinking_button",
     "render_confirmation_body",
     "render_confirmation_detail",
     "render_confirmation_header",
@@ -578,6 +581,14 @@ def lane_badge(state: CockpitState) -> str:
     return "EXEC"
 
 
+def composer_lane_badge(state: CockpitState) -> str:
+    """Return the composer-strip agent badge (``BUILD`` / ``PLAN``)."""
+    lane = str(state.lane or "").strip().lower()
+    if lane == "planner":
+        return "PLAN"
+    return "BUILD"
+
+
 _HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
 
 
@@ -702,60 +713,20 @@ def _draw_top_line(parts: dict[str, str], *, bg: str, divider: str = "│") -> T
 def render_top_bar(state: CockpitState, *, width: int | None = None) -> Text:
     """Render the single-line obsidian top bar.
 
-    Format: ``Δ DeltaHarness v0.5 · <mode> · <model> · ● <provider/gateway>``.
-    The line is clipped instead of wrapped on narrow terminals.
+    The v0.5 revamp keeps the top bar to the brand only: model/agent info
+    lives in the composer strip and the provider endpoint/badge is removed
+    from this bar.  The line is clipped instead of wrapped on narrow
+    terminals.
     """
-    badge = lane_badge(state)
-    badge_style = f"bold {YELLOW}" if badge == "PLAN" else f"bold {CYAN}"
-    model = _model_segment(state)
-    router_text, router_style = _router_segment(state)
-    sep = "  ·  "
-    usable: int | None = None
-    if width is not None:
-        usable = max(24, int(width) - 4)
-        brand_len = len("Δ DeltaHarness v0.5")
-        fixed = (
-            brand_len
-            + len(sep)
-            + len(badge)
-            + len(sep)
-            + len(sep)
-            + len("● ")
-            + len(router_text)
-        )
-        budget = usable - fixed
-        if budget < 10:
-            sep = " · "
-            fixed = (
-                brand_len
-                + len(sep)
-                + len(badge)
-                + len(sep)
-                + len(sep)
-                + len("● ")
-                + len(router_text)
-            )
-            budget = usable - fixed
-        if budget < len(model):
-            if budget <= 2:
-                model = ""
-            else:
-                model = model[: budget - 2].rstrip() + ".."
-
+    del state
     out = Text()
     out.append("Δ ", style=f"bold {ACCENT}")
     out.append("DeltaHarness", style=f"bold {TEXT}")
     out.append(" v0.5", style=DIM)
-    out.append(sep, style=DIM)
-    out.append(badge, style=badge_style)
-    if model:
-        out.append(sep, style=DIM)
-        out.append(model, style=MUTED)
-    out.append(sep, style=DIM)
-    out.append("● ", style=router_style)
-    out.append(router_text, style=router_style)
-    if usable is not None and len(out.plain) > usable:
-        out = _restyle_clipped(out, usable)
+    if width is not None:
+        usable = max(24, int(width) - 4)
+        if len(out.plain) > usable:
+            out = _restyle_clipped(out, usable)
     return out
 
 
@@ -1035,56 +1006,22 @@ def render_hero(
     tick: int = 0,
     wink: bool = False,
 ) -> Text:
-    """Render the welcome hero card (4-line mascot + real session meta)."""
-    from delta_harness.tui.mascot import render_mascot
-
-    sprite = render_mascot(mascot_state, tick, wink=wink)
-    s_lines = sprite.split("\n")
+    """Render the compact welcome hero card (mascot lives in the composer)."""
+    del mascot_state, tick, wink
     out = Text()
-    meta: list[list[tuple[str, str]]] = [
-        [],
-        [
-            ("DeltaHarness ", f"bold {TEXT}"),
-            ("v0.5", DIM),
-        ],
-        [
-            (_model_segment(state), MUTED),
-            ("  ·  ", DIM),
-            (workspace or UNKNOWN, DIM),
-        ],
-        [
-            ("/", f"bold {ACCENT}"),
-            (" commands  ·  ", DIM),
-            ("ctrl+b", f"bold {MUTED}"),
-            (" sidebar  ·  ", DIM),
-            ("esc", f"bold {MUTED}"),
-            (" overlay", DIM),
-        ],
-    ]
-    for index in range(max(4, len(s_lines))):
-        if index:
-            out.append("\n")
-        out.append("  ")
-        if index < len(s_lines):
-            out.append_text(s_lines[index])
-        out.append("    ")
-        if index < len(meta):
-            for chunk, style in meta[index]:
-                out.append(chunk, style=style)
+    out.append("Δ ", style=f"bold {ACCENT}")
+    out.append("DeltaHarness ", style=f"bold {TEXT}")
+    out.append("v0.5", style=DIM)
+    out.append("\n")
+    out.append(_model_segment(state), style=MUTED)
+    out.append("  ·  ", style=DIM)
+    out.append(workspace or UNKNOWN, style=DIM)
     return out
 
 
 def render_composer_hint() -> Text:
-    t = Text()
-    t.append("enter", style=f"bold {MUTED}")
-    t.append(" kirim  ·  ", style=DIM)
-    t.append("/", style=f"bold {ACCENT}")
-    t.append(" commands  ·  ", style=DIM)
-    t.append("ctrl+b", style=f"bold {MUTED}")
-    t.append(" sidebar  ·  ", style=DIM)
-    t.append("esc", style=f"bold {MUTED}")
-    t.append(" overlay", style=DIM)
-    return t
+    """Legacy composer hint renderer (hints are consolidated in the footer)."""
+    return Text("")
 
 
 def render_context_overlay(
@@ -3328,6 +3265,38 @@ def render_composer_header(state: CockpitState) -> Text:
     return out
 
 
+def render_composer_strip(
+    state: CockpitState, *, provider: str = ""
+) -> Text:
+    """Render the composer bottom strip: ``[BUILD] model ▾ · provider``."""
+    badge = composer_lane_badge(state)
+    badge_style = (
+        f"bold {BG} on {YELLOW}" if badge == "PLAN" else f"bold {BG} on {ACCENT}"
+    )
+    out = Text()
+    out.append(f" {badge} ", style=badge_style)
+    out.append("  ")
+    out.append(_model_segment(state), style=f"bold {TEXT}")
+    out.append(" ▾", style=MUTED)
+    provider_name = str(provider or getattr(state, "provider", "") or "").strip()
+    if provider_name:
+        out.append("  ·  ", style=DIM)
+        out.append(provider_name, style=MUTED)
+    return out
+
+
+def render_thinking_button(
+    display: str = "auto",
+    *,
+    enabled: bool = True,
+) -> Text:
+    """Render the compact thinking-level button label (``✦ high ▾``)."""
+    label = str(display or "off").strip().lower()
+    if not enabled or label == "off":
+        return Text("✦ off", style=f"bold {DIM}")
+    return Text(f"✦ {label} ▾", style=f"bold {ACCENT}")
+
+
 def render_footer_text(
     state: CockpitState,
     *,
@@ -3335,32 +3304,28 @@ def render_footer_text(
     elapsed_seconds: float | None = None,
     width: int | None = None,
 ) -> Text:
-    """Render the pinned transcript footer line (idle hint / busy clock)."""
+    """Render the pinned transcript footer line (status + compact hints)."""
     out = Text()
     if state.busy:
         elapsed = 0.0 if elapsed_seconds is None else max(0.0, float(elapsed_seconds))
         out.append(f"{spinner or '|'} ", style=f"bold {CYAN}")
         out.append(f"bekerja {elapsed:.1f}s", style=CYAN)
-        out.append("   ·   ", style=MUTED)
+        out.append(" · ", style=MUTED)
         out.append("Esc batalkan", style=YELLOW)
         return _restyle_clipped(out, width) if width is not None else out
     out.append("siap", style=MUTED)
-    out.append("   ·   ", style=MUTED)
+    out.append(" · ", style=MUTED)
     hash_prefix = _pinned_hash_prefix(state)
+    suffix = f" (hash {hash_prefix})" if hash_prefix else ""
+    if width is not None and int(width) < 110:
+        suffix = ""
     if hash_prefix:
-        suffix = f" (hash {hash_prefix})"
-        if width is not None and (
-            len(out.plain) + len("cache prefix terkunci") + len(suffix)
-            > int(width)
-            or int(width) < 64
-        ):
-            suffix = ""
         out.append("cache prefix terkunci", style=GREEN)
         out.append(suffix, style=MUTED)
     else:
         out.append("cache prefix belum terkunci", style=MUTED)
     if state.search_query:
-        out.append("   ·   ", style=MUTED)
+        out.append(" · ", style=MUTED)
         total = max(0, int(state.search_match_count))
         index = max(0, int(state.search_match_index))
         if total:
@@ -3370,6 +3335,12 @@ def render_footer_text(
             )
         else:
             out.append(f'cari "{state.search_query}" 0/0', style=MUTED)
+    out.append(" · ", style=MUTED)
+    out.append("/ commands", style=MUTED)
+    out.append(" · ", style=MUTED)
+    out.append("ctrl+b sidebar", style=MUTED)
+    out.append(" · ", style=MUTED)
+    out.append("esc overlay", style=MUTED)
     if width is not None and len(out.plain) > int(width):
         return _restyle_clipped(out, int(width))
     return out
@@ -3387,7 +3358,9 @@ def render_status_hint(state: CockpitState) -> Block:
 
 
 def render_keymap_help() -> Text:
-    """Render the compact keyboard shortcut catalog for the help overlay."""
+    """Render the shortcuts, slash commands and tips guide."""
+    from delta_harness.tui.palette import COMMANDS
+
     out = Text()
     out.append("KEYMAP", style=f"bold {CYAN}")
     out.append(" · bantuan pintasan keyboard", style=MUTED)
@@ -3398,6 +3371,21 @@ def render_keymap_help() -> Text:
             out.append("\n  ")
             out.append(entry.keys, style=f"bold {YELLOW}")
             out.append("  " + entry.label, style=TEXT)
+    out.append("\n\nSLASH COMMANDS", style=f"bold {PURPLE}")
+    for command in COMMANDS:
+        out.append("\n  ")
+        out.append(f"{command.name:<14}", style=f"bold {ACCENT}")
+        out.append(command.description, style=TEXT)
+    out.append("\n\nTIPS", style=f"bold {PURPLE}")
+    for tip in (
+        "Shift+Enter / Ctrl+J inserts a newline; Enter sends the prompt.",
+        "Esc closes the active modal, palette, or cancels the running turn.",
+        "Use /learnings to review auto-learnings with Approve, Reject, and Detail.",
+        "Use /sessions to filter, rename (F2), or delete (Ctrl+D) saved sessions.",
+        "Open Settings from the status bar to toggle Inspector, MCP, and Plugins.",
+    ):
+        out.append("\n  · ")
+        out.append(tip, style=TEXT)
     out.append("\n\nF1 / Esc menutup bantuan ini.", style=MUTED)
     return out
 

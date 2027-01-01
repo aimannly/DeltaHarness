@@ -24,6 +24,7 @@ from delta_harness.tui.app import (
     ModeSwitcherModal,
     NewSessionModal,
     PickerModal,
+    SessionPickerModal,
 )
 
 CONFIG_PATH = Path(__file__).resolve().parent / "fixtures" / "harness.config.json"
@@ -151,13 +152,10 @@ def test_pilot_palette_click_context_modal_real_hash_and_no_command_panel(
             # Real deterministic hash, not a vault placeholder.
             assert match.group(1) in (app.state.pinned_hash or "")
             assert re.fullmatch(r"[0-9a-f]{12,64}", app.state.pinned_hash)
-            # No duplicate legacy bottom panel behind the modal.
+            # No duplicate legacy bottom panel exists behind the modal.
             assert app.state.command_panel_open is False
-            slot = app.query_one("#command-panel-slot")
-            assert slot.has_class("has-panel") is False
-            assert not str(
-                app.query_one("#command-panel", Static).render()
-            ).strip()
+            assert list(app.query("#command-panel")) == []
+            assert list(app.query("#command-panel-slot")) == []
             # Dismiss and cleanly exit.
             await pilot.press("q")
             await _wait_until(
@@ -226,10 +224,13 @@ def test_pilot_clickable_top_status_and_hint_chips(tmp_path: Path) -> None:
             await pilot.pause(0.2)
             composer = app.query_one("#composer")
 
-            # Top-bar pills (by widget and by parent coordinate).
+            # Composer-strip pills (by widget): [BUILD]/[PLAN], model, provider.
             top_bar = app.query_one("#top-bar")
             top_text = str(top_bar.render())
-            await pilot.click("#top-lane-pill")
+            assert "Δ DeltaHarness" in top_text
+            assert "●" not in top_text
+            assert "EXEC" not in top_text
+            await pilot.click("#composer-lane-pill")
             await _wait_until(
                 lambda: isinstance(app.screen, ModeSwitcherModal), pilot
             )
@@ -237,30 +238,19 @@ def test_pilot_clickable_top_status_and_hint_chips(tmp_path: Path) -> None:
             await _wait_until(
                 lambda: not isinstance(app.screen, ModeSwitcherModal), pilot
             )
-            await pilot.click("#top-model-pill")
+            await pilot.click("#composer-model-pill")
             await _wait_until(lambda: isinstance(app.screen, PickerModal), pilot)
             await pilot.press("escape")
             await _wait_until(
                 lambda: not isinstance(app.screen, PickerModal), pilot
             )
-            await pilot.click("#top-gateway-pill")
+            await pilot.click("#composer-provider-pill")
             await _wait_until(
                 lambda: isinstance(app.screen, ConnectProviderModal), pilot
             )
             await pilot.press("escape")
             await _wait_until(
                 lambda: not isinstance(app.screen, ConnectProviderModal), pilot
-            )
-            # Parent-offset click on the EXEC badge dispatches via coordinates.
-            exec_col = top_text.find("EXEC")
-            assert exec_col >= 0
-            await pilot.click("#top-bar", offset=(exec_col + 2, 0))
-            await _wait_until(
-                lambda: isinstance(app.screen, ModeSwitcherModal), pilot
-            )
-            await pilot.press("escape")
-            await _wait_until(
-                lambda: not isinstance(app.screen, ModeSwitcherModal), pilot
             )
 
             # Status-bar pills.
@@ -295,27 +285,40 @@ def test_pilot_clickable_top_status_and_hint_chips(tmp_path: Path) -> None:
             assert app.inspector_tab == "Receipts"
             assert app._inspector_wide_open is True
             await pilot.click("#status-session")
-            await _wait_until(lambda: isinstance(app.screen, PickerModal), pilot)
+            await _wait_until(
+                lambda: isinstance(app.screen, SessionPickerModal), pilot
+            )
             assert "PILIH SESI" in str(
                 app.screen.query_one("#picker-results", Static).render()
             )
             await pilot.press("escape")
             await _wait_until(
-                lambda: not isinstance(app.screen, PickerModal), pilot
+                lambda: not isinstance(app.screen, SessionPickerModal), pilot
             )
 
-            # Hint chips: / commands, ctrl+b sidebar, esc overlay.
+            # Footer hint links: / commands, ctrl+b sidebar, esc overlay.
             composer.focus()
-            await pilot.click("#hint-commands")
+            footer = app.query_one("#transcript-footer")
+            footer_text = str(footer.render())
+            commands_col = footer_text.find("/ commands")
+            assert commands_col >= 0
+            pad_x = int(footer.content_region.x - footer.region.x)
+            await pilot.click(
+                "#transcript-footer", offset=(pad_x + commands_col + 1, 0)
+            )
             await pilot.pause(0.15)
             assert app.palette_visible is True
             assert app.focused is composer
-            await pilot.click("#hint-esc")
+            await pilot.press("escape")
             await pilot.pause(0.15)
             assert app.palette_visible is False
+            sidebar_col = footer_text.find("ctrl+b sidebar")
+            assert sidebar_col >= 0
             inspector = app.query_one("#inspector-pane")
             before_visible = app._inspector_wide_open
-            await pilot.click("#hint-sidebar")
+            await pilot.click(
+                "#transcript-footer", offset=(pad_x + sidebar_col + 1, 0)
+            )
             await pilot.pause(0.15)
             assert app._inspector_wide_open is not before_visible
             assert inspector.display is app._inspector_wide_open
@@ -344,14 +347,17 @@ def test_pilot_inspector_tab_widgets_are_clickable_and_single_row(
                 render.INSPECTOR_ALL_TABS
             )
             tab_row = app.query_one("#inspector-tabs")
-            assert tab_row.region.height == 1
+            assert tab_row.region.height == 2
             assert app.inspector_tab == "Kapsul"
             assert app.query_one("#inspector-tab-kapsul").has_class("active")
+            assert app.query_one("#inspector-tab-kapsul").active is True
+            assert app.query_one("#inspector-tab-kapsul").active is True
             await pilot.click("#inspector-tab-ledger")
             await pilot.pause(0.15)
             assert app.inspector_tab == "Ledger"
             assert app.query_one("#inspector-tab-ledger").has_class("active")
             assert not app.query_one("#inspector-tab-kapsul").has_class("active")
+            assert app.query_one("#inspector-tab-kapsul").active is False
             body = str(
                 app.query_one("#inspector-content", Static).render()
             )
@@ -359,6 +365,15 @@ def test_pilot_inspector_tab_widgets_are_clickable_and_single_row(
             await pilot.click("#inspector-tab-receipts")
             await pilot.pause(0.15)
             assert app.inspector_tab == "Receipts"
+            # All primary/deep tab chips (Usage, Agent, ...) are visible and clickable.
+            await pilot.click("#inspector-tab-usage")
+            await pilot.pause(0.15)
+            assert app.inspector_tab == "Usage"
+            assert app.query_one("#inspector-tab-usage").active is True
+            await pilot.click("#inspector-tab-agent")
+            await pilot.pause(0.15)
+            assert app.inspector_tab == "Agent"
+            assert app.query_one("#inspector-tab-agent").active is True
             # Keyboard parity for deep tabs still works.
             await pilot.press("ctrl+5")
             await pilot.pause(0.15)
@@ -516,12 +531,16 @@ def test_pilot_model_slash_opens_clickable_picker_and_session_dialogs(
             # /session opens the session picker; /new opens the reset dialog.
             composer.value = "/session"
             await pilot.press("enter")
-            await _wait_until(lambda: isinstance(app.screen, PickerModal), pilot)
+            await _wait_until(
+                lambda: isinstance(app.screen, SessionPickerModal), pilot
+            )
             assert "PILIH SESI" in str(
                 app.screen.query_one("#picker-results", Static).render()
             )
             await pilot.press("escape")
-            await _wait_until(lambda: not isinstance(app.screen, PickerModal), pilot)
+            await _wait_until(
+                lambda: not isinstance(app.screen, SessionPickerModal), pilot
+            )
             composer.value = "/new"
             await pilot.press("enter")
             await _wait_until(

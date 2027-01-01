@@ -15,12 +15,14 @@ import queue
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from rich.text import Text
 
 from delta_harness import onboarding
+from delta_harness import reasoning
 from delta_harness.auth import register_config_secrets, resolve_auth_entry
 from delta_harness.compiler.vault import LocalTokenVault, ScrubbedText
 from delta_harness.config import (
@@ -33,14 +35,18 @@ from delta_harness.config import (
     save_tui_preferences,
     tui_preferences,
 )
+from delta_harness.ledger import db as ledger_db
 from delta_harness.slash_commands import parse_slash_command
 from delta_harness.tui import adapter as tui_adapter
 from delta_harness.tui import events as ev
+from delta_harness.tui import extras as extras_mod
 from delta_harness.tui import keymap as keymap_mod
+from delta_harness.tui import mascot as mascot_mod
 from delta_harness.tui import palette as palette_mod
 from delta_harness.tui import render
 from delta_harness.tui import search as search_mod
-from delta_harness.tui.mascot import render_inline_mascot
+from delta_harness.tui import thinking as thinking_mod
+from delta_harness.tui.mascot import render_inline_mascot, render_thinking_mascot
 from delta_harness.tui.confirmation import (
     CONFIRM_KIND_PROTECTED_PATH,
     CONFIRM_KIND_SHELL,
@@ -56,7 +62,15 @@ from delta_harness.tui.palette import (
 )
 from delta_harness.tui.state import CockpitState, reduce_event
 
-__all__ = ["CockpitApp", "TuiUnavailableError", "run_tui"]
+__all__ = [
+    "CockpitApp",
+    "LearningsModal",
+    "SessionPickerModal",
+    "SettingsHubModal",
+    "ThinkingLevelModal",
+    "TuiUnavailableError",
+    "run_tui",
+]
 
 _USAGE_DAYS = (1, 7, 14, 30)
 _VAULT_MARKER_RE = re.compile(r"\[SEC_\d+\]")
@@ -93,6 +107,7 @@ try:  # Textual is an optional dependency.
     )
     from textual.css.query import NoMatches
     from textual.screen import ModalScreen
+    from textual.strip import Strip
     from textual.widgets import Button, Input, RichLog, Static, TextArea
 
     _TEXTUAL_AVAILABLE = True
@@ -113,6 +128,7 @@ except Exception:  # pragma: no cover - exercised only without the extra
     VerticalScroll = object  # type: ignore[assignment,misc]
     textual_events = Any  # type: ignore[assignment,misc]
     NoMatches = LookupError  # type: ignore[assignment,misc]
+    Strip = Any  # type: ignore[assignment,misc]
     _TEXTUAL_AVAILABLE = False
 
 
@@ -311,6 +327,13 @@ class _SessionWorker:
                         result.put((True, value))
                     except BaseException as exc:
                         result.put((False, exc))
+                elif kind == "call_async":
+                    fn, result = payload
+                    try:
+                        value = await fn()
+                        result.put((True, value))
+                    except BaseException as exc:
+                        result.put((False, exc))
                 elif kind == "prompt":
                     await self._run_active(self._process_prompt(payload))
                 elif kind == "command":
@@ -486,6 +509,27 @@ class _SessionWorker:
             (fn, result, True) if use_thread else (fn, result)
         )
         self._requests.put(("call", payload))
+        self._wake()
+        try:
+            ok, value = result.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise RuntimeError("session worker did not answer in time") from exc
+        if ok:
+            return value
+        raise value
+
+    def _call_async(
+        self,
+        coro_factory: Callable[[], Any],
+        *,
+        timeout: float = 30.0,
+    ) -> Any:
+        if self._startup_error is not None or not self._thread.is_alive():
+            raise RuntimeError(
+                self._startup_error or "session worker is not running"
+            )
+        result: queue.SimpleQueue[tuple[bool, Any]] = queue.SimpleQueue()
+        self._requests.put(("call_async", (coro_factory, result)))
         self._wake()
         try:
             ok, value = result.get(timeout=timeout)
@@ -796,6 +840,11 @@ class _SessionWorker:
                 session._emit_session_info_event()
             except Exception:
                 pass
+            try:
+                # Re-evaluate thinking capability and auto-downgrade if needed.
+                self._reconcile_thinking_level()
+            except Exception:
+                pass
             return text
 
         return self._call(run)
@@ -838,7 +887,8 @@ class _SessionWorker:
                 return []
             vault = session.vault
             rows = session.conn.execute(
-                "SELECT session_id, active_mode, status, total_turns, updated_at "
+                "SELECT session_id, active_mode, status, total_turns, updated_at, "
+                "COALESCE(title, '') AS title "
                 "FROM sessions ORDER BY updated_at DESC, session_id ASC LIMIT 30"
             ).fetchall()
             result: list[dict[str, Any]] = []
@@ -851,6 +901,7 @@ class _SessionWorker:
                 result.append(
                     {
                         "session_id": vault.scrub(session_id).text,
+                        "title": vault.scrub(str(row[5] or "")).text,
                         "status": vault.scrub(str(row[2] or "")).text,
                         "detail": vault.scrub(detail).text,
                         "active": session_id == session.session_id,
@@ -859,6 +910,287 @@ class _SessionWorker:
             return result
 
         return self._call(run)
+
+    def rename_session(self, session_id: str, title: str) -> bool:
+        """Persist a new display title for a session on the worker thread."""
+
+        def run() -> bool:
+            session = self.session
+            if session is None:
+                return False
+            changed = ledger_db.rename_session(
+                session.conn, str(session_id or "").strip(), str(title or "")
+            )
+            session.conn.commit()
+            return bool(changed)
+
+        try:
+            return bool(self._call(run))
+        except Exception:
+            return False
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete a non-active session row on the worker thread."""
+
+        def run() -> bool:
+            session = self.session
+            if session is None:
+                return False
+            clean = str(session_id or "").strip()
+            if not clean or clean == session.session_id:
+                return False
+            changed = ledger_db.delete_session(session.conn, clean)
+            session.conn.commit()
+            return bool(changed)
+
+        try:
+            return bool(self._call(run))
+        except Exception:
+            return False
+
+    def thinking_state(self) -> dict[str, Any]:
+        """Resolve the active lane thinking/effort state on the worker thread."""
+
+        def run() -> dict[str, Any]:
+            session = self.session
+            if session is None:
+                return {}
+            try:
+                return thinking_mod.resolve_thinking_state(session).as_dict()
+            except Exception:
+                return {}
+
+        try:
+            return dict(self._call(run) or {})
+        except Exception:
+            return {}
+
+    def set_thinking_level(self, level: str) -> str:
+        """Persist the requested effort level for the active lane."""
+
+        def run() -> str:
+            session = self.session
+            if session is None:
+                return "Session belum siap."
+            result = session.set_lane_reasoning_effort(session.lane, level)
+            try:
+                session._emit_session_info_event()
+            except Exception:
+                pass
+            return session.vault.scrub(str(result)).text
+
+        try:
+            return str(self._call(run))
+        except Exception as exc:
+            return f"Effort tidak dapat diganti: {exc}"
+
+    def pending_learnings(self) -> list[dict[str, Any]]:
+        """Return all learnings rows (pending first) scrubbed for the modal."""
+
+        def run() -> list[dict[str, Any]]:
+            session = self.session
+            if session is None:
+                return []
+            vault = session.vault
+            rows: list[dict[str, Any]] = []
+            try:
+                raw = session.conn.execute(
+                    "SELECT learning_id, category, tier_status, hits, "
+                    "rule_line_scrubbed, scope_tags FROM agent_learnings "
+                    "ORDER BY CASE tier_status WHEN 'proposed' THEN 0 ELSE 1 END, "
+                    "hits DESC, last_hit_at DESC, learning_id ASC LIMIT 80"
+                ).fetchall()
+            except Exception:
+                raw = []
+            for row in raw:
+                rows.append(
+                    {
+                        "learning_id": vault.scrub(str(row[0] or "")).text,
+                        "category": vault.scrub(str(row[1] or "")).text,
+                        "status": vault.scrub(str(row[2] or "")).text,
+                        "hits": int(row[3] or 0),
+                        "rule_line": vault.scrub(str(row[4] or "")).text,
+                        "scope": vault.scrub(str(row[5] or "")).text,
+                    }
+                )
+            return rows
+
+        try:
+            return list(self._call(run) or [])
+        except Exception:
+            return []
+
+    def decide_learning(self, learning_id: str, action: str) -> str:
+        """Approve/reject one learning on the worker thread (scrubbed result)."""
+
+        def run() -> str:
+            session = self.session
+            if session is None:
+                return "Session belum siap."
+            vault = session.vault
+            clean = str(learning_id or "").strip()
+            act = str(action or "").strip().lower()
+            try:
+                store = session.memory_store
+                if act == "approve":
+                    result = store.approve(clean)
+                    try:
+                        session._refresh_jit_store()
+                    except Exception:
+                        pass
+                    text = f"Learnings {clean}: {result.get('tier_status')}"
+                elif act == "reject":
+                    result = store.reject(clean)
+                    try:
+                        session._refresh_jit_store()
+                    except Exception:
+                        pass
+                    text = f"Learnings {clean}: {result.get('tier_status')}"
+                else:
+                    text = f"Learnings: aksi tidak dikenal {action!r}"
+            except Exception as exc:
+                text = f"Learnings: {exc}"
+            text = vault.scrub(text).text
+            try:
+                session._emit_warning_event(text, source="learnings", level="warning", transient=True)
+            except Exception:
+                pass
+            try:
+                session._emit_session_info_event()
+            except Exception:
+                pass
+            return text
+
+        try:
+            return str(self._call(run))
+        except Exception as exc:
+            return f"Learnings: {exc}"
+
+    def start_new_session(self) -> str:
+        """Run /new on the worker loop and return the new session id."""
+
+        def run() -> str:
+            session = self.session
+            if session is None:
+                return ""
+            try:
+                import asyncio as _asyncio
+
+                _asyncio.run(session.handle_new())
+            except Exception:
+                pass
+            try:
+                session._emit_session_info_event()
+            except Exception:
+                pass
+            return str(getattr(session, "session_id", "") or "")
+
+        try:
+            return str(self._call_async(lambda: self._async_new_session()) or "")
+        except Exception:
+            return ""
+
+    async def _async_new_session(self) -> str:
+        session = self.session
+        if session is None:
+            return ""
+        try:
+            await session.handle_new()
+        except Exception:
+            pass
+        try:
+            session._emit_session_info_event()
+        except Exception:
+            pass
+        return str(getattr(session, "session_id", "") or "")
+
+    def switch_model_provider(self, selection: str) -> str:
+        """Switch the active lane model/provider and return a notice text."""
+
+        def run() -> str:
+            session = self.session
+            if session is None:
+                return "Session belum siap."
+            try:
+                if session is None:
+                    return "Session belum siap."
+                result = session.select_model(str(selection or "").strip())
+            except Exception as exc:
+                result = f"Model tidak dapat diganti: {exc}"
+            try:
+                self._reconcile_thinking_level()
+            except Exception:
+                pass
+            try:
+                session._emit_session_info_event()
+            except Exception:
+                pass
+            return session.vault.scrub(str(result)).text
+
+        try:
+            return str(self._call(run))
+        except Exception as exc:
+            return f"Model tidak dapat diganti: {exc}"
+
+    def refresh_model_metadata(self) -> None:
+        """Best-effort fetch of provider ``/models`` metadata for reasoning caps."""
+
+        def run() -> None:
+            session = self.session
+            if session is None:
+                return
+            try:
+                binding = session.binding
+                provider_key = str(
+                    getattr(binding, "provider_key", "") or getattr(binding, "provider", "") or ""
+                ).strip()
+                base_url = str(getattr(binding, "base_url", "") or "").strip()
+                if not provider_key or not base_url:
+                    return
+                secret = ""
+                try:
+                    from delta_harness.auth import resolve_auth_entry as _resolve
+
+                    secret = _resolve(provider_key, base_url) or ""
+                except Exception:
+                    secret = ""
+                try:
+                    from delta_harness.auth import resolve_auth_name as _unused  # noqa: F401
+                except Exception:
+                    pass
+                from delta_harness import onboarding as _onboarding
+
+                _onboarding.fetch_provider_models(
+                    provider_key,
+                    base_url,
+                    secret,
+                    protocol=str(getattr(binding, "protocol", "") or "openai-compatible"),
+                    timeout=0.6,
+                )
+            except Exception:
+                pass
+
+        try:
+            self._call(run, use_thread=True, timeout=2.0)
+        except Exception:
+            pass
+
+    def config_snapshot(self) -> dict[str, Any]:
+        """Return a copy of the live session config (for settings hub)."""
+
+        def run() -> dict[str, Any]:
+            session = self.session
+            if session is None:
+                return {}
+            config = getattr(session, "config", None)
+            if isinstance(config, dict):
+                return dict(config)
+            return {}
+
+        try:
+            return dict(self._call(run) or {})
+        except Exception:
+            return {}
 
     async def _handle_command(self, raw: str) -> None:
         text = str(raw or "").strip()
@@ -893,8 +1225,35 @@ class _SessionWorker:
             return
         if session is None:
             return
-        if name in {"/model", "/mode", "/effort"}:
+        if name == "/new":
+            try:
+                await session.handle_new()
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                session._emit_warning_event(
+                    f"session error: {exc}", source="session", level="error"
+                )
+            try:
+                session._emit_session_info_event()
+            except Exception:
+                pass
+            return
+        if name == "/learnings":
+            self._emit_local_notice(
+                "Learnings dibuka lewat modal interaktif /learnings di TUI."
+            )
+            return
+        if name in {
+            "/model",
+            "/mode",
+            "/effort",
+            "/planner",
+            "/executor",
+            "/swap",
+        }:
             await self._handle_panel_command(name, text, session)
+            self._reconcile_thinking_level()
             return
         try:
             seq_before = getattr(session, "_turn_result_seq", 0)
@@ -904,6 +1263,7 @@ class _SessionWorker:
                 return
             if getattr(session, "_turn_result_seq", 0) == seq_before:
                 session._emit_turn_result(result)
+            self._reconcile_thinking_level()
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # pragma: no cover - defensive
@@ -911,8 +1271,33 @@ class _SessionWorker:
                 f"session error: {exc}", source="session", level="error"
             )
 
+    def _reconcile_thinking_level(self) -> None:
+        """Auto-downgrade to the nearest supported level after model changes."""
+        session = self.session
+        if session is None:
+            return
+        try:
+            state = thinking_mod.resolve_thinking_state(session)
+            if not state.enabled or not state.supported:
+                return
+            if state.requested is None:
+                return
+            if state.requested in state.supported:
+                return
+            target = state.effective or thinking_mod.nearest_supported_level(
+                state.requested, state.supported
+            )
+            if target and target != state.requested:
+                session.set_lane_reasoning_effort(session.lane, target)
+                try:
+                    session._emit_session_info_event()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     async def _handle_panel_command(self, name: str, text: str, session: Any) -> None:
-        """Run /model, /mode, /effort into dedicated panels, not transcript floods."""
+        """Run /model, /mode, /effort as transient notices (no command panel)."""
         error_prefixes = (
             "Model tidak dapat diganti",
             "Model diganti tetapi config gagal",
@@ -930,40 +1315,27 @@ class _SessionWorker:
             if getattr(session, "_turn_result_seq", 0) != seq_before:
                 return
             result_text = str(result)
-            title = {
-                "/model": "Model",
-                "/mode": "Mode",
-                "/effort": "Effort",
-            }.get(name, "Panel")
-            kind = name.lstrip("/")
             if result_text.startswith(error_prefixes):
                 try:
                     session._emit_warning_event(
                         result_text,
-                        source=kind,
+                        source=name.lstrip("/"),
                         level="error",
                         transient=True,
                     )
                 except TypeError:
                     session._emit_warning_event(
-                        result_text, source=kind, level="error"
+                        result_text, source=name.lstrip("/"), level="error"
                     )
                 return
-            if name == "/mode":
-                session._emit_session_info_event()
-            if name == "/model":
-                # Explicit /model <selection> reports are calm transient notices;
-                # bare /model opens the clickable picker modal on the UI thread.
-                self._emit_local_notice(result_text)
-                return
-            self.adapter(
-                tui_adapter.make_report_event(
-                    session.vault,
-                    title=title,
-                    text=result_text,
-                    kind=kind,
-                )
-            )
+            if name in {"/mode", "/effort", "/model", "/planner", "/executor", "/swap"}:
+                try:
+                    session._emit_session_info_event()
+                except Exception:
+                    pass
+            # All three commands report through the single transient notice
+            # line (no legacy #command-panel or transcript flood).
+            self._emit_local_notice(result_text)
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # pragma: no cover - defensive
@@ -1076,7 +1448,7 @@ if _TEXTUAL_AVAILABLE:
                 handler(self.action, self.payload)
 
     class TopBar(Horizontal):
-        """Single-line clickable top bar with hover pills."""
+        """Single-line clickable top brand bar (agent/model moved to composer)."""
 
         def __init__(self, *, id: str | None = None) -> None:
             super().__init__(id=id)
@@ -1090,76 +1462,29 @@ if _TEXTUAL_AVAILABLE:
                 classes="pill",
                 markup=False,
             )
-            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
-            yield ClickablePill(
-                Text("EXEC", style=f"bold {render.BG} on {render.CYAN}"),
-                id="top-lane-pill",
-                classes="pill",
-                action="top_lane",
-            )
-            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
-            yield ClickablePill(
-                Text("model tidak diketahui"),
-                id="top-model-pill",
-                classes="pill",
-                action="top_model",
-            )
-            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
-            yield ClickablePill(
-                Text("● belum terhubung"),
-                id="top-gateway-pill",
-                classes="pill",
-                action="top_gateway",
-            )
 
         def render(self) -> Any:
-            # Preserve legacy ``str(top_bar.render())`` text assertions while
-            # the real clickable pills are rendered as child widgets.  Keep
-            # the parent text invisible (same fg/bg) so no ghost copy shows
-            # behind the children.
             plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
             return Text(plain, style=f"{render.BG} on {render.BG}")
 
         def update_state(self, state: CockpitState, *, width: int | None = None) -> None:
             summary = render.render_top_bar(state, width=width)
             self._summary = summary
-            plain = summary.plain
             self._segment_spans = []
-            badge = render.lane_badge(state)
-            model = render._model_segment(state)
-            router_text, router_style = render._router_segment(state)
-            for kind, token in (
-                ("top_lane", badge),
-                ("top_model", model),
-                ("top_gateway", f"● {router_text}"),
-            ):
-                if not token:
-                    continue
-                index = plain.find(token)
-                if index >= 0:
-                    self._segment_spans.append((index, index + len(token), kind))
             try:
-                lane = self.query_one("#top-lane-pill", ClickablePill)
-                is_plan = badge == "PLAN"
-                lane.set_class(is_plan, "plan")
-                lane.update(
-                    Text(
-                        badge,
-                        style=(
-                            f"bold {render.BG} on {render.YELLOW}"
-                            if is_plan
-                            else f"bold {render.BG} on {render.CYAN}"
-                        ),
-                    )
+                self.query_one("#top-brand", Static).update(
+                    Text("Δ DeltaHarness v0.5", style=f"bold {render.TEXT}")
                 )
-                self.query_one("#top-model-pill", ClickablePill).update(
-                    Text(model, style=render.MUTED)
-                )
-                gateway = self.query_one("#top-gateway-pill", ClickablePill)
-                gateway.update(Text(f"● {router_text}", style=router_style))
             except Exception:
                 pass
             self.refresh()
+
+        def _dispatch_column(self, col: int) -> bool:
+            del col
+            return False
+
+        def on_click(self, event: Any) -> None:
+            event.stop()
 
         def _dispatch_column(self, col: int) -> bool:
             for adjusted in (col, col + 2):
@@ -1184,7 +1509,7 @@ if _TEXTUAL_AVAILABLE:
                 event.stop()
 
     class StatusBar(Horizontal):
-        """Single-line clickable status bar (ctx/cache/est/vault/session)."""
+        """Single-line clickable status bar with ⚙ Settings at the far right."""
 
         def __init__(self, *, id: str | None = None) -> None:
             super().__init__(id=id)
@@ -1192,21 +1517,28 @@ if _TEXTUAL_AVAILABLE:
             self._segment_spans: list[tuple[int, int, str]] = []
 
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
-            yield ClickablePill("ctx tidak diketahui", id="status-ctx", classes="pill", action="status_ctx")
-            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
-            yield ClickablePill("cache tidak diketahui", id="status-cache", classes="pill", action="status_cache")
-            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
-            yield ClickablePill("est Rp tidak diketahui", id="status-est", classes="pill", action="status_usage")
-            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
-            yield ClickablePill("vault 0", id="status-vault", classes="pill", action="status_vault")
-            yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
-            yield ClickablePill("sesi tidak diketahui", id="status-session", classes="pill", action="status_session")
-            yield Static(Text("  ·  ", style=render.DIM), id="status-busy-sep", classes="pill-sep", markup=False)
-            yield ClickablePill("", id="status-busy", classes="pill", action="status_busy")
+            with Horizontal(id="status-left"):
+                yield ClickablePill("ctx tidak diketahui", id="status-ctx", classes="pill", action="status_ctx")
+                yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+                yield ClickablePill("cache tidak diketahui", id="status-cache", classes="pill", action="status_cache")
+                yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+                yield ClickablePill("est Rp tidak diketahui", id="status-est", classes="pill", action="status_usage")
+                yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+                yield ClickablePill("vault 0", id="status-vault", classes="pill", action="status_vault")
+                yield Static(Text("  ·  ", style=render.DIM), classes="pill-sep", markup=False)
+                yield ClickablePill("sesi tidak diketahui", id="status-session", classes="pill", action="status_session")
+                yield Static(Text("  ·  ", style=render.DIM), id="status-busy-sep", classes="pill-sep", markup=False)
+                yield ClickablePill("", id="status-busy", classes="pill", action="status_busy")
+            yield ClickablePill(
+                Text("⚙ Settings", style=f"bold {render.TEXT}"),
+                id="status-settings",
+                classes="pill settings-pill",
+                action="open_settings",
+            )
 
         def render(self) -> Any:
             plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
-            return Text(plain, style=f"{render.BG} on {render.BG}")
+            return Text(f"{plain}  ·  ⚙ Settings", style=f"{render.BG} on {render.BG}")
 
         def update_state(
             self,
@@ -1362,7 +1694,7 @@ if _TEXTUAL_AVAILABLE:
                         return
 
     class FooterBar(Horizontal):
-        """Calm transcript footer with clickable hint chips (no box glyph)."""
+        """Calm transcript footer line with compact, clickable hints."""
 
         def __init__(self, *, id: str | None = None) -> None:
             super().__init__(id=id)
@@ -1370,27 +1702,6 @@ if _TEXTUAL_AVAILABLE:
 
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
             yield Static(Text(""), id="footer-status", classes="footer-status", markup=False)
-            yield Static(Text("  ·  ", style=render.DIM), id="footer-sep", classes="hint-static", markup=False)
-            yield ClickablePill(
-                Text("/ commands", style=render.MUTED),
-                id="footer-commands",
-                classes="hint-chip",
-                action="hint_commands",
-            )
-            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
-            yield ClickablePill(
-                Text("ctrl+b sidebar", style=render.MUTED),
-                id="footer-sidebar",
-                classes="hint-chip",
-                action="hint_sidebar",
-            )
-            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
-            yield ClickablePill(
-                Text("esc overlay", style=render.MUTED),
-                id="footer-esc",
-                classes="hint-chip",
-                action="hint_esc",
-            )
 
         def render(self) -> Any:
             plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
@@ -1415,6 +1726,26 @@ if _TEXTUAL_AVAILABLE:
             except Exception:
                 pass
             self.refresh()
+
+        def on_click(self, event: Any) -> None:
+            try:
+                col = int(event.screen_x) - int(self.content_region.x)
+                line = str(self._summary.plain if isinstance(self._summary, Text) else self._summary)
+                app = self.app
+            except Exception:
+                return
+            for token, action in (
+                ("/ commands", "hint_commands"),
+                ("ctrl+b sidebar", "hint_sidebar"),
+                ("esc overlay", "hint_esc"),
+            ):
+                start = line.find(token)
+                if start >= 0 and start <= col < start + len(token):
+                    handler = getattr(app, "handle_pill_action", None)
+                    if callable(handler):
+                        handler(action, None)
+                    event.stop()
+                    return
 
     class PaletteRow(Static):
         """One clickable slash-command row inside the floating palette."""
@@ -1640,6 +1971,69 @@ if _TEXTUAL_AVAILABLE:
             self._chip_regions.clear()
             return super().clear()
 
+        def on_resize(self, event: Any) -> None:
+            # Keep the transcript within its viewport width so long unbroken
+            # tokens never create a horizontal scrollbar at narrow sizes.
+            try:
+                width = int(self.scrollable_content_region.width or 0)
+            except Exception:
+                width = 0
+            if width <= 0 or not self.lines:
+                return
+            try:
+                from rich.cells import cell_len
+            except Exception:
+                cell_len = len  # type: ignore[assignment]
+            changed = False
+            new_lines: list[Any] = []
+            for strip in self.lines:
+                total = int(getattr(strip, "cell_length", 0) or 0)
+                if total <= width:
+                    new_lines.append(strip)
+                    continue
+                try:
+                    trimmed = Strip([], 0)
+                    text = str(getattr(strip, "text", "") or "")
+                    content_len = int(cell_len(text.rstrip(" \t")))
+                    if content_len <= 0:
+                        new_lines.append(trimmed)
+                        changed = True
+                        continue
+                    cropped = strip.crop(0, content_len)
+                    if content_len <= width:
+                        new_lines.append(cropped)
+                    else:
+                        cuts = list(range(width, content_len, width))
+                        cuts.append(content_len)
+                        new_lines.extend(list(cropped.divide(cuts)))
+                    changed = True
+                except Exception:
+                    new_lines.append(strip)
+            if changed:
+                self.lines = new_lines
+                try:
+                    self._widest_line_width = max(
+                        [int(getattr(s, "cell_length", 0) or 0) for s in new_lines]
+                        or [0]
+                    )
+                except Exception:
+                    self._widest_line_width = width
+                try:
+                    self.virtual_size = type(self.virtual_size)(
+                        self._widest_line_width, len(self.lines)
+                    )
+                except Exception:
+                    pass
+                try:
+                    self.refresh()
+                except Exception:
+                    pass
+            if int(getattr(self, "scroll_x", 0) or 0) > 0:
+                try:
+                    self.scroll_to(x=0, animate=False)
+                except Exception:
+                    pass
+
         def write_chip(self, block: Any, chip: ChipDetail) -> None:
             old_total = int(getattr(self, "_start_line", 0)) + len(self.lines)
             self.write(block, expand=True)
@@ -1680,9 +2074,17 @@ if _TEXTUAL_AVAILABLE:
     class InspectorTab(Static):
         """Single clickable inspector tab chip."""
 
-        def __init__(self, label: str, *, id: str | None = None) -> None:
+        def __init__(
+            self,
+            label: str,
+            *,
+            id: str | None = None,
+            tab_label: str | None = None,
+        ) -> None:
             super().__init__(Text(label), id=id, classes="inspector-tab", markup=False)
-            self.tab_label = str(label)
+            self.tab_label = str(tab_label if tab_label is not None else label)
+            self.display_label = str(label)
+            self.active = False
 
         def on_click(self, event: Any) -> None:
             event.stop()
@@ -1718,11 +2120,29 @@ if _TEXTUAL_AVAILABLE:
                 id="inspector-header",
                 markup=False,
             )
-            with HorizontalScroll(id="inspector-tabs"):
-                for label in render.INSPECTOR_ALL_TABS:
-                    yield InspectorTab(
-                        label, id=f"inspector-tab-{label.lower()}"
-                    )
+            with Vertical(id="inspector-tabs"):
+                with Horizontal(id="inspector-tabs-primary", classes="inspector-tab-row"):
+                    primary = list(render.INSPECTOR_TABS)
+                    for index, label in enumerate(primary):
+                        token = render._INSPECTOR_TAB_DISPLAY.get(label, label)
+                        yield InspectorTab(
+                            token,
+                            id=f"inspector-tab-{label.lower()}",
+                            tab_label=label,
+                        )
+                        if index < len(primary) - 1:
+                            yield Static(" ", classes="tab-gap", markup=False)
+                with Horizontal(id="inspector-tabs-deep", classes="inspector-tab-row"):
+                    deep = list(render.INSPECTOR_DEEP_TABS)
+                    for index, label in enumerate(deep):
+                        token = render._INSPECTOR_TAB_DISPLAY.get(label, label)
+                        yield InspectorTab(
+                            token,
+                            id=f"inspector-tab-{label.lower()}",
+                            tab_label=label,
+                        )
+                        if index < len(deep) - 1:
+                            yield Static(" ", classes="tab-gap", markup=False)
             yield Static("", id="inspector-content", markup=False)
 
         def render(self) -> Any:
@@ -1745,12 +2165,10 @@ if _TEXTUAL_AVAILABLE:
                 except Exception:
                     continue
                 if label == self._active_tab:
+                    tab.active = True
                     tab.add_class("active")
-                    try:
-                        tab.scroll_visible(animate=False)
-                    except Exception:
-                        pass
                 else:
+                    tab.active = False
                     tab.remove_class("active")
 
         def set_state(
@@ -1929,48 +2347,162 @@ if _TEXTUAL_AVAILABLE:
             button_id = str(getattr(event.button, "id", "") or "")
             self._decide(button_id == "confirm-allow")
 
-    class ConnectProviderModal(ModalScreen[Any]):
-        """Provider chooser for ``/connect`` with no implicit active default."""
+    class ProviderRow(Static):
+        """One directly clickable provider row inside the /connect picker."""
 
-        BINDINGS = [Binding("escape", "cancel", "Batal")]
+        def __init__(
+            self,
+            *,
+            name: str,
+            detail: str,
+            row_id: str,
+        ) -> None:
+            super().__init__(Text(""), id=row_id, classes="provider-row", markup=False)
+            self.provider_name = str(name)
+            self.detail = str(detail)
+            line = Text()
+            line.append(f" {self.provider_name}", style=f"bold {render.TEXT}")
+            if self.detail:
+                line.append(f"  {self.detail}", style=render.MUTED)
+            self.update(line)
+
+        def on_click(self, event: Any) -> None:
+            event.stop()
+            try:
+                screen = self.screen
+            except Exception:
+                return
+            handler = getattr(screen, "_choose", None)
+            if callable(handler):
+                handler(self.provider_name)
+
+    class ConnectProviderModal(ModalScreen[Any]):
+        """Interactive provider chooser for ``/connect`` with clickable rows."""
+
+        BINDINGS = [
+            Binding("escape", "cancel", "Cancel", priority=True),
+            Binding("up", "prev", show=False, priority=True),
+            Binding("down", "next", show=False, priority=True),
+        ]
 
         def __init__(self, *, choices: list[dict[str, Any]]) -> None:
             super().__init__()
             self.choices = list(choices)
+            self._filtered: list[dict[str, Any]] = list(choices)
+            self._rows: dict[str, ProviderRow] = {}
+            self._selected = 0
 
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
-            yield Static(
-                "PILIH PROVIDER (wajib dipilih, tidak otomatis ke provider aktif)",
-                id="connect-provider-header",
-                markup=False,
-            )
-            lines = ["Provider tersedia:"]
-            for index, choice in enumerate(self.choices, start=1):
-                detail = str(choice.get("kind") or "").strip()
-                base_url = str(choice.get("base_url") or "").strip()
-                if base_url:
-                    detail = f"{detail}, {base_url}" if detail else base_url
-                suffix = f" ({detail})" if detail else ""
-                lines.append(f"  {index}. {choice.get('name', '')}{suffix}")
-            yield Static(
-                "\n".join(lines),
-                id="connect-provider-list",
-                markup=False,
-            )
-            yield Static("", id="connect-provider-error", markup=False)
-            yield Input(
-                id="connect-provider-input",
-                placeholder="nomor atau nama provider (mis. openrouter/custom)",
-            )
-            with Horizontal(id="connect-provider-actions"):
-                yield Button("Batal (Esc)", id="connect-provider-cancel")
-                yield Button("Lanjut", id="connect-provider-save", variant="primary")
+            with Container(id="connect-provider-card"):
+                yield Static(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Select Provider", f"bold {render.TEXT}"),
+                        ("  /connect", render.DIM),
+                    ),
+                    id="connect-provider-header",
+                    markup=False,
+                )
+                yield Input(
+                    id="connect-provider-input",
+                    placeholder="Filter providers...",
+                )
+                with VerticalScroll(id="connect-provider-list"):
+                    for index, choice in enumerate(self.choices):
+                        name = str(choice.get("name") or "")
+                        detail = str(choice.get("kind") or "").strip()
+                        base_url = str(choice.get("base_url") or "").strip()
+                        if base_url:
+                            detail = f"{detail}, {base_url}" if detail else base_url
+                        row = ProviderRow(
+                            name=name,
+                            detail=detail,
+                            row_id=f"connect-provider-row-{index}",
+                        )
+                        self._rows[name] = row
+                        yield row
+                    yield Static(
+                        "No providers match your filter.",
+                        id="connect-provider-empty",
+                        markup=False,
+                    )
+                yield Static("", id="connect-provider-error", markup=False)
+                with Horizontal(id="connect-provider-actions"):
+                    yield Button("Cancel (Esc)", id="connect-provider-cancel")
+                    yield Button("Continue", id="connect-provider-save", variant="primary")
 
         def on_mount(self) -> None:
             try:
                 self.query_one("#connect-provider-input", Input).focus()
             except Exception:
                 pass
+            self._apply_filter("")
+
+        def _apply_filter(self, query: str) -> None:
+            needle = str(query or "").strip().casefold()
+            visible: list[dict[str, Any]] = []
+            for choice in self.choices:
+                name = str(choice.get("name") or "")
+                needle_text = (
+                    name
+                    + " "
+                    + str(choice.get("kind") or "")
+                    + " "
+                    + str(choice.get("base_url") or "")
+                ).casefold()
+                matches = not needle or needle in needle_text
+                row = self._rows.get(name)
+                if row is not None:
+                    row.display = matches
+                if matches:
+                    visible.append(choice)
+            self._filtered = visible
+            if self._selected >= len(self._filtered):
+                self._selected = max(0, len(self._filtered) - 1)
+            self._refresh_selection()
+            try:
+                empty = self.query_one("#connect-provider-empty", Static)
+                empty.display = not bool(visible)
+            except Exception:
+                pass
+
+        def _refresh_selection(self) -> None:
+            names = {str(choice.get("name") or "") for choice in self._filtered}
+            for name, row in self._rows.items():
+                row.set_class(name in names, "filtered")
+            if self._filtered:
+                selected_name = str(self._filtered[self._selected].get("name") or "")
+                for name, row in self._rows.items():
+                    row.set_class(name == selected_name, "selected")
+
+        def on_input_changed(self, event: Any) -> None:
+            self._selected = 0
+            self._apply_filter(str(getattr(event, "value", "") or ""))
+
+        def _choose(self, name: str) -> None:
+            clean = str(name or "").strip()
+            if not clean:
+                return
+            known = {str(choice.get("name") or "") for choice in self.choices}
+            if clean not in known:
+                try:
+                    self.query_one("#connect-provider-error", Static).update(
+                        f"Provider {clean!r} not found."
+                    )
+                except Exception:
+                    pass
+                return
+            self.dismiss({"provider": clean})
+
+        def action_prev(self) -> None:
+            if self._filtered:
+                self._selected = (self._selected - 1) % len(self._filtered)
+                self._refresh_selection()
+
+        def action_next(self) -> None:
+            if self._filtered:
+                self._selected = (self._selected + 1) % len(self._filtered)
+                self._refresh_selection()
 
         def _result(self) -> None:
             try:
@@ -1981,7 +2513,14 @@ if _TEXTUAL_AVAILABLE:
                 raw = ""
             error = self.query_one("#connect-provider-error", Static)
             if not raw:
-                error.update("Pilih provider dulu (tidak ada pilihan otomatis).")
+                if self._filtered:
+                    chosen_name = str(
+                        self._filtered[min(self._selected, len(self._filtered) - 1)].get("name")
+                        or ""
+                    )
+                    self._choose(chosen_name)
+                    return
+                error.update("Choose a provider first (no automatic default).")
                 return
             chosen = ""
             if raw.isdigit():
@@ -1993,12 +2532,24 @@ if _TEXTUAL_AVAILABLE:
                     if str(choice.get("name") or "").lower() == raw.lower():
                         chosen = str(choice.get("name") or "")
                         break
+                if not chosen and len(self._filtered) == 1:
+                    chosen = str(self._filtered[0].get("name") or "")
+                if not chosen and self._filtered:
+                    match = next(
+                        (
+                            str(choice.get("name") or "")
+                            for choice in self._filtered
+                            if str(choice.get("name") or "").lower().startswith(raw.lower())
+                        ),
+                        "",
+                    )
+                    chosen = match
             if not chosen:
                 error.update(
-                    f"Provider {raw!r} tidak dikenal; pilih nomor dari daftar."
+                    f"Provider {raw!r} not found; pick a row or refine the filter."
                 )
                 return
-            self.dismiss({"provider": chosen})
+            self._choose(chosen)
 
         def on_input_submitted(self, event: Any) -> None:
             event.stop()
@@ -2920,31 +3471,47 @@ if _TEXTUAL_AVAILABLE:
             self.dismiss(None)
 
     class NewSessionModal(ModalScreen[Any]):
-        """Session reset/picker dialog for ``/new``."""
+        """Centered rounded card for ``/new`` session rotation."""
 
-        BINDINGS = [Binding("escape", "cancel", "Batal", priority=True)]
+        BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
 
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
-            yield Static(
-                Text.assemble(
-                    ("SESI BARU", f"bold {render.ACCENT}"),
-                    ("  ·  /new", render.DIM),
-                ),
-                id="new-session-header",
-                markup=False,
-            )
-            yield Static(
-                Text(
-                    "Mulai sesi baru dengan checkpoint Turn-1, atau pilih sesi yang sudah ada.",
-                    style=render.MUTED,
-                ),
-                id="new-session-hint",
-                markup=False,
-            )
-            with Container(id="new-session-modal-body"):
-                yield Button("Mulai sesi baru (/new)", id="session-new-confirm", variant="primary")
-                yield Button("Pilih sesi...", id="session-new-pick", variant="default")
-                yield Button("Batal (Esc)", id="session-new-cancel", variant="error")
+            with Container(id="new-session-card"):
+                with Horizontal(id="new-session-header-row"):
+                    yield Static(
+                        Text.assemble(
+                            ("Δ ", f"bold {render.ACCENT}"),
+                            ("New Session", f"bold {render.TEXT}"),
+                            ("  /new", render.DIM),
+                        ),
+                        id="new-session-header",
+                        markup=False,
+                    )
+                yield Static(
+                    Text(
+                        "Save a checkpoint to AGENTS_CHECKPOINT.md, then switch "
+                        "to a clean canvas with a fresh S-... session ID.",
+                        style=render.MUTED,
+                    ),
+                    id="new-session-hint",
+                    markup=False,
+                )
+                with Vertical(id="new-session-modal-body"):
+                    yield Button(
+                        "Start a new session (switch to a clean canvas)",
+                        id="session-new-confirm",
+                        variant="primary",
+                    )
+                    yield Button(
+                        "Choose an existing session... (/sessions)",
+                        id="session-new-pick",
+                        variant="default",
+                    )
+                    yield Button(
+                        "Cancel (Esc)",
+                        id="session-new-cancel",
+                        variant="default",
+                    )
 
         def on_button_pressed(self, event: Any) -> None:
             event.stop()
@@ -2957,6 +3524,1603 @@ if _TEXTUAL_AVAILABLE:
                 self.dismiss(None)
 
         def action_cancel(self) -> None:
+            self.dismiss(None)
+
+    class ThinkingLevelModal(ModalScreen[Any]):
+        """Interactive thinking/effort picker opened from the composer button."""
+
+        BINDINGS = [
+            Binding("escape", "cancel", "Cancel", priority=True),
+            Binding("up", "prev", show=False, priority=True),
+            Binding("down", "next", show=False, priority=True),
+        ]
+
+        def __init__(
+            self,
+            *,
+            levels: list[str] | tuple[str, ...],
+            current: str,
+            enabled: bool = True,
+            auto: bool = False,
+            note: str = "",
+            model_label: str = "",
+            source: str = "",
+        ) -> None:
+            super().__init__()
+            self.levels = [str(level) for level in levels]
+            self.current = str(current or "auto")
+            self.enabled = bool(enabled)
+            self.auto = bool(auto)
+            self.note = str(note or "")
+            self.model_label = str(model_label or "")
+            self.source = str(source or "")
+
+        def _subtext(self) -> str:
+            if not self.enabled:
+                base = "Reasoning is not supported for this model; disabled (off)."
+                return f"{base}  ({self.note})" if self.note else base
+            if self.auto:
+                origin = f"source: {self.source}" if self.source else "fallback"
+                base = f"(auto) fallback from model family/provider preset ({origin})"
+                return f"{base}  ·  {self.note}" if self.note else base
+            base = "supported levels from provider metadata"
+            return f"{base}  ·  {self.note}" if self.note else base
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            with Container(id="thinking-card"):
+                yield Static(
+                    Text.assemble(
+                        ("✦ ", f"bold {render.ACCENT}"),
+                        ("Thinking Level", f"bold {render.TEXT}"),
+                        ("  reasoning_effort", render.DIM),
+                    ),
+                    id="thinking-header",
+                    markup=False,
+                )
+                yield Static(
+                    Text(self._subtext(), style=render.MUTED),
+                    id="thinking-subtext",
+                    markup=False,
+                )
+                if self.model_label:
+                    yield Static(
+                        Text(self.model_label, style=render.DIM),
+                        id="thinking-model",
+                        markup=False,
+                    )
+                with Vertical(id="thinking-levels"):
+                    if not self.enabled:
+                        yield Button(
+                            "off  (disabled)",
+                            id="thinking-level-off",
+                            classes="thinking-option active",
+                            disabled=True,
+                        )
+                    else:
+                        for level in self.levels:
+                            selected = level == self.current
+                            if self.current == "auto" and not selected:
+                                pass
+                            yield Button(
+                                f"{'▸ ' if selected else '  '}{level}",
+                                id=f"thinking-level-{level}",
+                                classes="thinking-option"
+                                + (" active" if selected else ""),
+                            )
+                yield Static(
+                    Text(
+                        "Click a level or use ↑/↓ + Enter · Esc closes",
+                        style=render.DIM,
+                    ),
+                    id="thinking-footer",
+                    markup=False,
+                )
+
+        def _pick(self, level: str) -> None:
+            if not self.enabled:
+                self.dismiss(None)
+                return
+            if level in self.levels:
+                self.dismiss(level)
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            if button_id.startswith("thinking-level-"):
+                self._pick(button_id[len("thinking-level-") :])
+            elif button_id == "thinking-cancel":
+                self.dismiss(None)
+
+        def action_prev(self) -> None:
+            if not self.enabled or not self.levels:
+                return
+            try:
+                index = self.levels.index(self.current)
+            except ValueError:
+                index = 0
+            self._pick(self.levels[(index - 1) % len(self.levels)])
+
+        def action_next(self) -> None:
+            if not self.enabled or not self.levels:
+                return
+            try:
+                index = self.levels.index(self.current)
+            except ValueError:
+                index = -1
+            self._pick(self.levels[(index + 1) % len(self.levels)])
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+    class LearningsModal(ModalScreen[Any]):
+        """Structured auto-learnings cards with Approve / Reject / Detail."""
+
+        BINDINGS = [
+            Binding("escape", "close", "Close", priority=True),
+            Binding("q", "close", "Close", priority=True),
+        ]
+
+        def __init__(self, *, rows: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.rows = [dict(row) for row in rows]
+            self.detail_id: str | None = None
+
+        def _pending_count(self) -> int:
+            return sum(1 for row in self.rows if row.get("status") == "proposed")
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            with Container(id="learnings-card"):
+                yield Static(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Auto-Learnings", f"bold {render.TEXT}"),
+                        (
+                            f"  /learnings · {self._pending_count()} pending approval",
+                            render.DIM,
+                        ),
+                    ),
+                    id="learnings-header",
+                    markup=False,
+                )
+                with VerticalScroll(id="learnings-list"):
+                    if not self.rows:
+                        yield Static(
+                            Text(
+                                "No auto-learnings yet. Repeated tool errors will "
+                                "appear here for approval.",
+                                style=render.MUTED,
+                            ),
+                            id="learnings-empty",
+                            markup=False,
+                        )
+                    else:
+                        for index, row in enumerate(self.rows):
+                            yield from self._card(index, row)
+                yield Static("", id="learnings-detail", markup=False)
+                yield Static(
+                    Text(
+                        "✓ Approve promotes to active rule · × Reject discards · "
+                        "Detail shows full text · Esc closes",
+                        style=render.DIM,
+                    ),
+                    id="learnings-footer",
+                    markup=False,
+                )
+
+        def _card(self, index: int, row: dict[str, Any]) -> Any:
+            learning_id = str(row.get("learning_id") or f"L-{index}")
+            category = str(row.get("category") or "")
+            status = str(row.get("status") or "")
+            hits = int(row.get("hits") or 0)
+            rule = str(row.get("rule_line") or "").strip()
+            scope = str(row.get("scope") or "").strip()
+            with Vertical(classes="learning-card", id=f"learning-card-{index}"):
+                header = Text()
+                header.append(f"{learning_id} ", style=f"bold {render.TEXT}")
+                header.append(f"[{category}]", style=render.ACCENT)
+                header.append(f"  {hits} hits", style=render.MUTED)
+                if status:
+                    status_style = (
+                        render.YELLOW
+                        if status == "proposed"
+                        else (render.GREEN if status in {"hot_md", "graduated_tier0"} else render.MUTED)
+                    )
+                    header.append(f"  · {status}", style=status_style)
+                if scope:
+                    header.append(f"  · {scope}", style=render.DIM)
+                yield Static(header, classes="learning-card-header", markup=False)
+                yield Static(
+                    Text(rule or "(no rule text)", style=render.TEXT),
+                    classes="learning-card-rule",
+                    markup=False,
+                )
+                with Horizontal(classes="learning-card-actions"):
+                    approve = Button(
+                        "✓ Approve",
+                        id=f"learning-approve-{index}",
+                        classes="learning-btn approve",
+                        disabled=status not in {"proposed", "cold", "rejected"},
+                    )
+                    reject = Button(
+                        "× Reject",
+                        id=f"learning-reject-{index}",
+                        classes="learning-btn reject",
+                        disabled=status in {"rejected", "archived"},
+                    )
+                    detail = Button(
+                        "Detail",
+                        id=f"learning-detail-{index}",
+                        classes="learning-btn detail",
+                    )
+                    yield approve
+                    yield reject
+                    yield detail
+
+        def _refresh_list(self) -> None:
+            try:
+                container = self.query_one("#learnings-list", VerticalScroll)
+                cards = list(container.query(".learning-card"))
+                for index, card in enumerate(cards):
+                    if index >= len(self.rows):
+                        continue
+                    row = self.rows[index]
+                    status = str(row.get("status") or "")
+                    try:
+                        approve = card.query_one(
+                            f"#learning-approve-{index}", Button
+                        )
+                        reject = card.query_one(
+                            f"#learning-reject-{index}", Button
+                        )
+                        approve.disabled = status not in {"proposed", "cold", "rejected"}
+                        reject.disabled = status in {"rejected", "archived"}
+                    except Exception:
+                        pass
+                    try:
+                        header = card.query_one(".learning-card-header", Static)
+                        text = Text()
+                        learning_id = str(row.get("learning_id") or "")
+                        text.append(f"{learning_id} ", style=f"bold {render.TEXT}")
+                        text.append(
+                            f"[{row.get('category') or ''}]", style=render.ACCENT
+                        )
+                        text.append(
+                            f"  {int(row.get('hits') or 0)} hits", style=render.MUTED
+                        )
+                        if status:
+                            status_style = (
+                                render.YELLOW
+                                if status == "proposed"
+                                else (
+                                    render.GREEN
+                                    if status in {"hot_md", "graduated_tier0"}
+                                    else render.MUTED
+                                )
+                            )
+                            text.append(f"  · {status}", style=status_style)
+                        header.update(text)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        def _decide(self, index: int, action: str) -> None:
+            if index < 0 or index >= len(self.rows):
+                return
+            row = self.rows[index]
+            learning_id = str(row.get("learning_id") or "")
+            try:
+                app = self.app
+            except Exception:
+                return
+            worker = getattr(app, "worker", None)
+            result = ""
+            if worker is not None:
+                try:
+                    result = worker.decide_learning(learning_id, action)
+                except Exception as exc:
+                    result = f"Learnings: {exc}"
+            if action == "approve":
+                row["status"] = "hot_md"
+            elif action == "reject":
+                row["status"] = "rejected"
+            self._refresh_list()
+            try:
+                detail = self.query_one("#learnings-detail", Static)
+                detail.update(Text(result or f"{learning_id}: {row.get('status')}", style=render.GREEN if action == "approve" else render.MUTED))
+            except Exception:
+                pass
+            try:
+                refresher = getattr(app, "refresh_learnings_modal", None)
+                if callable(refresher):
+                    refresher()
+            except Exception:
+                pass
+
+        def _show_detail(self, index: int) -> None:
+            if index < 0 or index >= len(self.rows):
+                return
+            row = self.rows[index]
+            body = Text()
+            body.append(f"{row.get('learning_id') or ''}", style=f"bold {render.TEXT}")
+            body.append(f"  [{row.get('category') or ''}]", style=render.ACCENT)
+            body.append(
+                f"  status: {row.get('status') or ''} · hits: {row.get('hits') or 0}",
+                style=render.MUTED,
+            )
+            if row.get("scope"):
+                body.append(f"\nscope: {row.get('scope')}", style=render.DIM)
+            body.append(f"\nrule: {row.get('rule_line') or ''}", style=render.TEXT)
+            try:
+                self.query_one("#learnings-detail", Static).update(body)
+            except Exception:
+                pass
+            self.detail_id = str(row.get("learning_id") or "")
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            if not button_id.startswith("learning-"):
+                return
+            prefix, _, raw_index = button_id[len("learning-") :].partition("-")
+            try:
+                index = int(raw_index)
+            except ValueError:
+                return
+            if prefix == "approve":
+                self._decide(index, "approve")
+            elif prefix == "reject":
+                self._decide(index, "reject")
+            elif prefix == "detail":
+                self._show_detail(index)
+
+        def on_click(self, event: Any) -> None:
+            try:
+                card = self.query_one("#learnings-card")
+                region = card.region
+                inside = (
+                    int(region.x) <= int(event.screen_x) < int(region.x + region.width)
+                    and int(region.y) <= int(event.screen_y) < int(region.y + region.height)
+                )
+            except Exception:
+                inside = True
+            if not inside:
+                event.stop()
+                self.dismiss(None)
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+    class SessionPickerModal(ModalScreen[Any]):
+        """Session picker with filter, Rename (F2) and Delete (Ctrl+D)."""
+
+        BINDINGS = [
+            Binding("escape", "cancel", "Cancel", priority=True),
+            Binding("up", "prev", show=False, priority=True),
+            Binding("down", "next", show=False, priority=True),
+            Binding("enter", "accept", show=False, priority=True),
+            Binding("f2", "rename", "Rename (F2)", priority=True),
+            Binding("ctrl+d", "delete", "Delete (Ctrl+D)", priority=True),
+        ]
+
+        def __init__(
+            self,
+            *,
+            items: list[dict[str, Any]],
+            active_session_id: str = "",
+        ) -> None:
+            super().__init__()
+            self._items = [dict(item) for item in items]
+            self._active_session_id = str(active_session_id or "")
+            self._query = ""
+            self._selected = 0
+            self._filtered = self._filter("")
+            self._mode = "list"  # list | rename | delete
+            self._pending_id = ""
+            self._notice = ""
+
+        def _filter(self, query: str) -> list[dict[str, Any]]:
+            needle = str(query or "").strip().casefold()
+            if not needle:
+                return list(self._items)
+            return [
+                item
+                for item in self._items
+                if needle
+                in (
+                    str(item.get("label") or "")
+                    + " "
+                    + str(item.get("title") or "")
+                    + " "
+                    + str(item.get("detail") or "")
+                ).casefold()
+            ]
+
+        def _selected_item(self) -> dict[str, Any] | None:
+            if not self._filtered:
+                return None
+            return self._filtered[max(0, min(self._selected, len(self._filtered) - 1))]
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            with Container(id="session-picker-card"):
+                yield Static(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Choose Session", f"bold {render.TEXT}"),
+                        (
+                            "  /sessions · ↑↓ pick · Enter open · F2 rename · Ctrl+D delete",
+                            render.DIM,
+                        ),
+                    ),
+                    id="session-picker-header",
+                    markup=False,
+                )
+                yield Input(
+                    value=self._query,
+                    id="picker-input",
+                    placeholder="Filter sessions...",
+                )
+                with VerticalScroll(id="picker-scroll"):
+                    yield Static(
+                        render.render_picker(
+                            "Pilih sesi",
+                            self._filtered,
+                            self._selected,
+                            self._query,
+                        ),
+                        id="picker-results",
+                        markup=False,
+                    )
+                yield Input(
+                    id="session-rename-input",
+                    placeholder="New session title...",
+                )
+                yield Static("", id="session-picker-notice", markup=False)
+                with Horizontal(id="picker-actions"):
+                    yield Button(
+                        "Rename (F2)",
+                        id="session-picker-rename",
+                        classes="session-action rename",
+                    )
+                    yield Button(
+                        "Delete (Ctrl+D)",
+                        id="session-picker-delete",
+                        classes="session-action delete",
+                        variant="error",
+                    )
+                    yield Button(
+                        "Cancel (Esc)",
+                        id="session-picker-cancel",
+                        classes="session-action cancel",
+                    )
+
+        def on_mount(self) -> None:
+            try:
+                self.query_one("#session-rename-input", Input).display = False
+            except Exception:
+                pass
+            self._refresh()
+            try:
+                self.query_one("#picker-input", Input).focus()
+            except Exception:
+                pass
+
+        def _refresh(self) -> None:
+            self._filtered = self._filter(self._query)
+            if self._filtered:
+                self._selected = max(0, min(self._selected, len(self._filtered) - 1))
+            else:
+                self._selected = 0
+            try:
+                self.query_one("#picker-results", Static).update(
+                    render.render_picker(
+                        "Pilih sesi",
+                        self._filtered,
+                        self._selected,
+                        self._query,
+                    )
+                )
+            except Exception:
+                pass
+            try:
+                notice = self.query_one("#session-picker-notice", Static)
+                if self._mode == "delete" and self._pending_id:
+                    notice.update(
+                        Text(
+                            f"Delete {self._pending_id}? Press Delete (Ctrl+D) again or click Delete to confirm.",
+                            style=f"bold {render.RED}",
+                        )
+                    )
+                elif self._notice:
+                    notice.update(Text(self._notice, style=render.MUTED))
+                else:
+                    notice.update(Text(""))
+            except Exception:
+                pass
+            try:
+                delete_btn = self.query_one(
+                    "#session-picker-delete", Button
+                )
+                item = self._selected_item()
+                delete_btn.disabled = item is None or bool(item.get("active"))
+                rename_btn = self.query_one("#session-picker-rename", Button)
+                rename_btn.disabled = item is None
+            except Exception:
+                pass
+
+        def on_input_changed(self, event: Any) -> None:
+            if getattr(event.input, "id", "") != "picker-input":
+                return
+            self._query = str(getattr(event, "value", "") or "")
+            self._selected = 0
+            self._mode = "list"
+            self._pending_id = ""
+            self._refresh()
+
+        def on_input_submitted(self, event: Any) -> None:
+            event.stop()
+            input_id = str(getattr(getattr(event, "input", None), "id", "") or "")
+            if input_id == "session-rename-input":
+                self._commit_rename()
+            elif input_id == "picker-input":
+                self.action_accept()
+
+        def action_prev(self) -> None:
+            if self._filtered:
+                self._selected = (self._selected - 1) % len(self._filtered)
+                self._refresh()
+
+        def action_next(self) -> None:
+            if self._filtered:
+                self._selected = (self._selected + 1) % len(self._filtered)
+                self._refresh()
+
+        def action_accept(self) -> None:
+            if self._mode == "rename":
+                self._commit_rename()
+                return
+            item = self._selected_item()
+            if item is None:
+                return
+            self.dismiss(
+                {
+                    "action": "switch",
+                    "session_id": str(item.get("label") or ""),
+                }
+            )
+
+        def _start_rename(self) -> None:
+            item = self._selected_item()
+            if item is None:
+                return
+            sid = str(item.get("label") or "")
+            self._pending_id = sid
+            self._mode = "rename"
+            try:
+                rename_input = self.query_one("#session-rename-input", Input)
+                rename_input.display = True
+                rename_input.value = str(item.get("title") or "")
+                rename_input.placeholder = f"New title for {sid}"
+                rename_input.focus()
+            except Exception:
+                pass
+            self._refresh()
+
+        def _commit_rename(self) -> None:
+            sid = self._pending_id or str(
+                (self._selected_item() or {}).get("label") or ""
+            )
+            try:
+                title = str(
+                    self.query_one("#session-rename-input", Input).value or ""
+                ).strip()
+            except Exception:
+                title = ""
+            try:
+                rename_input = self.query_one("#session-rename-input", Input)
+                rename_input.display = False
+            except Exception:
+                pass
+            self._mode = "list"
+            self._pending_id = ""
+            if not sid or not title:
+                self._notice = "Rename cancelled: empty title."
+                self._refresh()
+                return
+            try:
+                app = self.app
+                worker = getattr(app, "worker", None)
+                ok = False
+                if worker is not None:
+                    ok = bool(worker.rename_session(sid, title))
+            except Exception:
+                ok = False
+            if ok:
+                for item in self._items:
+                    if str(item.get("label") or "") == sid:
+                        item["title"] = title
+                        old_detail = str(item.get("detail") or "")
+                        rest = old_detail.split(" · ", 1)[1] if " · " in old_detail else old_detail
+                        item["detail"] = f"{title} · {rest}" if rest else title
+                self._notice = f"Renamed {sid} to {title}."
+            else:
+                self._notice = f"Could not rename {sid}."
+            self._refresh()
+            try:
+                self.query_one("#picker-input", Input).focus()
+            except Exception:
+                pass
+
+        def action_rename(self) -> None:
+            if self._mode == "rename":
+                self._commit_rename()
+            else:
+                self._start_rename()
+
+        def _perform_delete(self) -> None:
+            sid = self._pending_id
+            item = next(
+                (
+                    row
+                    for row in self._items
+                    if str(row.get("label") or "") == sid
+                ),
+                None,
+            )
+            if not sid or item is None:
+                return
+            if item.get("active"):
+                self._notice = "Cannot delete the active session."
+                self._mode = "list"
+                self._pending_id = ""
+                self._refresh()
+                return
+            try:
+                app = self.app
+                worker = getattr(app, "worker", None)
+                ok = False
+                if worker is not None:
+                    ok = bool(worker.delete_session(sid))
+            except Exception:
+                ok = False
+            self._items = [
+                row
+                for row in self._items
+                if str(row.get("label") or "") != sid
+            ]
+            self._mode = "list"
+            self._pending_id = ""
+            self._notice = (
+                f"Deleted {sid}." if ok else f"Could not delete {sid}."
+            )
+            self._refresh()
+
+        def action_delete(self) -> None:
+            item = self._selected_item()
+            if item is None:
+                return
+            sid = str(item.get("label") or "")
+            if item.get("active"):
+                self._notice = "Cannot delete the active session."
+                self._refresh()
+                return
+            self._pending_id = sid
+            self._mode = "delete"
+            self._perform_delete()
+
+        def action_cancel(self) -> None:
+            if self._mode == "rename":
+                self._mode = "list"
+                self._pending_id = ""
+                try:
+                    self.query_one("#session-rename-input", Input).display = False
+                except Exception:
+                    pass
+                self._refresh()
+                return
+            if self._mode == "delete":
+                self._mode = "list"
+                self._pending_id = ""
+                self._refresh()
+                return
+            self.dismiss(None)
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            if button_id == "session-picker-rename":
+                if self._mode == "rename":
+                    self._commit_rename()
+                else:
+                    self._start_rename()
+            elif button_id == "session-picker-delete":
+                self.action_delete()
+            else:
+                self.dismiss(None)
+
+        def _item_line_map(self) -> dict[int, int]:
+            total = len(self._filtered)
+            if not total:
+                return {}
+            bounded = max(0, min(self._selected, total - 1))
+            max_items = 10
+            start = 0
+            end = total
+            if total > max_items:
+                start = max(0, min(bounded - (max_items // 2), total - max_items))
+                end = start + max_items
+            line = 1
+            if start > 0:
+                line += 1
+            mapping: dict[int, int] = {}
+            for index in range(start, end):
+                mapping[line] = index
+                line += 1
+            return mapping
+
+        def on_click(self, event: Any) -> None:
+            try:
+                results = self.query_one("#picker-results", Static)
+                scroll = self.query_one("#picker-scroll", VerticalScroll)
+                line = int(
+                    int(event.screen_y)
+                    - int(results.region.y)
+                    + int(float(getattr(scroll, "scroll_y", 0) or 0))
+                )
+            except Exception:
+                return
+            index = self._item_line_map().get(line)
+            if index is None:
+                return
+            self._selected = index
+            event.stop()
+            self.action_accept()
+
+    class SettingsHubModal(ModalScreen[Any]):
+        """Wide settings hub opened from the ``⚙ Settings`` status-bar button."""
+
+        BINDINGS = [
+            Binding("escape", "close", "Close", priority=True),
+            Binding("q", "close", "Close", priority=True),
+        ]
+
+        def __init__(
+            self,
+            *,
+            sidebar_on: bool = False,
+            mcp_enabled: bool = False,
+            plugins_enabled: bool = False,
+            mcp_servers: list[dict[str, Any]] | None = None,
+            plugins: list[dict[str, Any]] | None = None,
+            skills: list[dict[str, Any]] | None = None,
+        ) -> None:
+            super().__init__()
+            self.sidebar_on = bool(sidebar_on)
+            self.mcp_enabled = bool(mcp_enabled)
+            self.plugins_enabled = bool(plugins_enabled)
+            self.mcp_servers = list(mcp_servers or [])
+            self.plugins = list(plugins or [])
+            self.skills = list(skills or [])
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            with Container(id="settings-card"):
+                yield Static(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Settings & Features", f"bold {render.TEXT}"),
+                        ("  click an item to open or toggle", render.DIM),
+                    ),
+                    id="settings-header",
+                    markup=False,
+                )
+                with VerticalScroll(id="settings-scroll"):
+                    yield Static(
+                        Text("WORKSPACE & INSPECTION", style=f"bold {render.MUTED}"),
+                        classes="settings-group",
+                        markup=False,
+                    )
+                    with Horizontal(classes="settings-row", id="settings-row-sidebar"):
+                        yield Static(
+                            Text("Sidebar Inspector", style=f"bold {render.TEXT}"),
+                            classes="settings-label",
+                            markup=False,
+                        )
+                        yield Static(
+                            Text(
+                                "Capsule, Ledger, Receipts & Budget (Ctrl+B)",
+                                style=render.MUTED,
+                            ),
+                            classes="settings-desc",
+                            markup=False,
+                        )
+                        yield Button(
+                            "ON" if self.sidebar_on else "OFF",
+                            id="settings-sidebar-toggle",
+                            classes="settings-toggle on" if self.sidebar_on else "settings-toggle off",
+                        )
+                    with Horizontal(classes="settings-row", id="settings-row-usage"):
+                        yield Static(
+                            Text("Usage Statistic", style=f"bold {render.TEXT}"),
+                            classes="settings-label",
+                            markup=False,
+                        )
+                        yield Static(
+                            Text(
+                                "Local token & cost report (same as /usage)",
+                                style=render.MUTED,
+                            ),
+                            classes="settings-desc",
+                            markup=False,
+                        )
+                        yield Button(
+                            "Open ›",
+                            id="settings-open-usage",
+                            classes="settings-open",
+                        )
+                    with Horizontal(classes="settings-row", id="settings-row-help"):
+                        yield Static(
+                            Text("DeltaHarness Help", style=f"bold {render.TEXT}"),
+                            classes="settings-label",
+                            markup=False,
+                        )
+                        yield Static(
+                            Text(
+                                "Guide to shortcuts, slash commands & tips",
+                                style=render.MUTED,
+                            ),
+                            classes="settings-desc",
+                            markup=False,
+                        )
+                        yield Button(
+                            "Open ›",
+                            id="settings-open-help",
+                            classes="settings-open",
+                        )
+                    yield Static(
+                        Text("EXTENSIONS & TOOLS", style=f"bold {render.MUTED}"),
+                        classes="settings-group",
+                        markup=False,
+                    )
+                    with Horizontal(classes="settings-row", id="settings-row-mcp"):
+                        yield ClickablePill(
+                            Text("MCP Servers", style=f"bold {render.TEXT}"),
+                            id="settings-mcp-label",
+                            classes="settings-label pill",
+                            action="settings_mcp_view",
+                        )
+                        yield Static(
+                            Text(
+                                "Enable/connect MCP tools for the active session",
+                                style=render.MUTED,
+                            ),
+                            classes="settings-desc",
+                            markup=False,
+                        )
+                        yield Button(
+                            "ON" if self.mcp_enabled else "OFF",
+                            id="settings-mcp-toggle",
+                            classes="settings-toggle on" if self.mcp_enabled else "settings-toggle off",
+                        )
+                        yield Button(
+                            "View ›",
+                            id="settings-mcp-view",
+                            classes="settings-open",
+                        )
+                    with Horizontal(classes="settings-row", id="settings-row-plugins"):
+                        yield ClickablePill(
+                            Text("Plugins", style=f"bold {render.TEXT}"),
+                            id="settings-plugins-label",
+                            classes="settings-label pill",
+                            action="settings_plugins_view",
+                        )
+                        yield Static(
+                            Text(
+                                "Manage installed DeltaHarness plugins",
+                                style=render.MUTED,
+                            ),
+                            classes="settings-desc",
+                            markup=False,
+                        )
+                        yield Button(
+                            "ON" if self.plugins_enabled else "OFF",
+                            id="settings-plugins-toggle",
+                            classes="settings-toggle on" if self.plugins_enabled else "settings-toggle off",
+                        )
+                        yield Button(
+                            "View ›",
+                            id="settings-plugins-view",
+                            classes="settings-open",
+                        )
+                    with Horizontal(classes="settings-row", id="settings-row-skills"):
+                        yield ClickablePill(
+                            Text("Skills (auto-detect)", style=f"bold {render.TEXT}"),
+                            id="settings-skills-label",
+                            classes="settings-label pill",
+                            action="settings_skills_view",
+                        )
+                        yield Static(
+                            Text(
+                                "Auto-detected from project skills folders",
+                                style=render.MUTED,
+                            ),
+                            classes="settings-desc",
+                            markup=False,
+                        )
+                        yield Button(
+                            "AUTO",
+                            id="settings-skills-auto",
+                            classes="settings-toggle auto",
+                        )
+                    yield Static(
+                        Text(
+                            f"Skills detected: {len(self.skills)}  ·  MCP: {len(self.mcp_servers)}  ·  Plugins: {len(self.plugins)}",
+                            style=render.DIM,
+                        ),
+                        id="settings-summary",
+                        markup=False,
+                    )
+                    yield Static(
+                        self._skills_inline_text(),
+                        id="settings-skills-list",
+                        markup=False,
+                    )
+                yield Static(
+                    Text(
+                        "esc / q close overlay  ·  click outside the modal to close",
+                        style=render.DIM,
+                    ),
+                    id="settings-footer",
+                    markup=False,
+                )
+
+        def _skills_inline_text(self) -> Text:
+            out = Text()
+            out.append("DETECTED SKILLS (auto-refresh)", style=f"bold {render.MUTED}")
+            if not self.skills:
+                out.append("\n  No skills detected.", style=render.DIM)
+                return out
+            for skill in self.skills[:6]:
+                out.append("\n  ")
+                out.append(str(skill.get("name") or "skill"), style=f"bold {render.TEXT}")
+                out.append(
+                    f" — {str(skill.get('description') or 'No description.')}",
+                    style=render.MUTED,
+                )
+            if len(self.skills) > 6:
+                out.append(
+                    f"\n  ... +{len(self.skills) - 6} more", style=render.DIM
+                )
+            return out
+
+        def on_mount(self) -> None:
+            try:
+                self._refresh_timer = self.set_interval(
+                    1.5, self._auto_refresh_skills
+                )
+            except Exception:
+                self._refresh_timer = None
+
+        def on_unmount(self) -> None:
+            timer = getattr(self, "_refresh_timer", None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+
+        def _auto_refresh_skills(self) -> None:
+            try:
+                app = self.app
+                handler = getattr(app, "refresh_settings_skills", None)
+                if callable(handler):
+                    handler(self)
+            except Exception:
+                pass
+
+        def _refresh_toggles(self) -> None:
+            for button_id, value in (
+                ("#settings-sidebar-toggle", self.sidebar_on),
+                ("#settings-mcp-toggle", self.mcp_enabled),
+                ("#settings-plugins-toggle", self.plugins_enabled),
+            ):
+                try:
+                    button = self.query_one(button_id, Button)
+                    button.label = "ON" if value else "OFF"
+                    button.set_class(value, "on")
+                    button.set_class(not value, "off")
+                except Exception:
+                    pass
+
+        def update_data(
+            self,
+            *,
+            mcp_servers: list[dict[str, Any]] | None = None,
+            plugins: list[dict[str, Any]] | None = None,
+            skills: list[dict[str, Any]] | None = None,
+            sidebar_on: bool | None = None,
+        ) -> None:
+            if mcp_servers is not None:
+                self.mcp_servers = list(mcp_servers)
+            if plugins is not None:
+                self.plugins = list(plugins)
+            if skills is not None:
+                self.skills = list(skills)
+            if sidebar_on is not None:
+                self.sidebar_on = bool(sidebar_on)
+            self._refresh_toggles()
+            try:
+                self.query_one("#settings-summary", Static).update(
+                    Text(
+                        f"Skills detected: {len(self.skills)}  ·  MCP: {len(self.mcp_servers)}  ·  Plugins: {len(self.plugins)}",
+                        style=render.DIM,
+                    )
+                )
+                self.query_one("#settings-skills-list", Static).update(
+                    self._skills_inline_text()
+                )
+            except Exception:
+                pass
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            try:
+                app = self.app
+            except Exception:
+                return
+            if button_id == "settings-sidebar-toggle":
+                self.sidebar_on = not self.sidebar_on
+                self._refresh_toggles()
+                handler = getattr(app, "handle_pill_action", None)
+                if callable(handler):
+                    handler("settings_sidebar", self.sidebar_on)
+            elif button_id == "settings-open-usage":
+                handler = getattr(app, "open_usage_from_settings", None)
+                if callable(handler):
+                    handler()
+            elif button_id == "settings-open-help":
+                handler = getattr(app, "open_help_from_settings", None)
+                if callable(handler):
+                    handler()
+            elif button_id == "settings-mcp-toggle":
+                self.mcp_enabled = not self.mcp_enabled
+                self._refresh_toggles()
+                handler = getattr(app, "toggle_mcp_enabled", None)
+                if callable(handler):
+                    handler(self.mcp_enabled)
+            elif button_id == "settings-mcp-view":
+                handler = getattr(app, "open_mcp_view", None)
+                if callable(handler):
+                    handler()
+            elif button_id == "settings-plugins-toggle":
+                self.plugins_enabled = not self.plugins_enabled
+                self._refresh_toggles()
+                handler = getattr(app, "toggle_plugins_enabled", None)
+                if callable(handler):
+                    handler(self.plugins_enabled)
+            elif button_id == "settings-plugins-view":
+                handler = getattr(app, "open_plugins_view", None)
+                if callable(handler):
+                    handler()
+            elif button_id == "settings-skills-auto":
+                handler = getattr(app, "open_skills_view", None)
+                if callable(handler):
+                    handler()
+
+        def open_view(self, kind: str) -> None:
+            try:
+                app = self.app
+            except Exception:
+                return
+            mapping = {
+                "mcp": "open_mcp_view",
+                "plugins": "open_plugins_view",
+                "skills": "open_skills_view",
+            }
+            handler = getattr(app, mapping.get(str(kind), ""), None)
+            if callable(handler):
+                handler()
+
+        def on_click(self, event: Any) -> None:
+            try:
+                card = self.query_one("#settings-card")
+                region = card.region
+                inside = (
+                    int(region.x) <= int(event.screen_x) < int(region.x + region.width)
+                    and int(region.y) <= int(event.screen_y) < int(region.y + region.height)
+                )
+            except Exception:
+                inside = True
+            if not inside:
+                event.stop()
+                self.dismiss(None)
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+    class McpServersModal(ModalScreen[Any]):
+        """List configured MCP servers with enabled/disabled toggles."""
+
+        BINDINGS = [
+            Binding("escape", "close", "Close", priority=True),
+            Binding("q", "close", "Close", priority=True),
+        ]
+
+        def __init__(
+            self,
+            *,
+            servers: list[dict[str, Any]],
+            enabled: bool = False,
+        ) -> None:
+            super().__init__()
+            self.servers = [dict(row) for row in servers]
+            self.enabled = bool(enabled)
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            with Container(id="subview-card"):
+                yield Static(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("MCP Servers", f"bold {render.TEXT}"),
+                        (
+                            f"  {'enabled' if self.enabled else 'disabled'} · "
+                            f"{len(self.servers)} configured",
+                            render.DIM,
+                        ),
+                    ),
+                    id="subview-header",
+                    markup=False,
+                )
+                with VerticalScroll(id="subview-scroll"):
+                    if not self.servers:
+                        yield Static(
+                            Text(
+                                "No MCP servers are configured.\n"
+                                "Add an 'mcp_servers' section to harness.config.json "
+                                "or your global config to see them here.",
+                                style=render.MUTED,
+                            ),
+                            id="mcp-empty",
+                            markup=False,
+                        )
+                    else:
+                        for index, server in enumerate(self.servers):
+                            with Horizontal(classes="subview-row", id=f"mcp-row-{index}"):
+                                with Vertical(classes="subview-info"):
+                                    yield Static(
+                                        Text(
+                                            str(server.get("name") or f"server-{index + 1}"),
+                                            style=f"bold {render.TEXT}",
+                                        ),
+                                        classes="subview-name",
+                                        markup=False,
+                                    )
+                                    command = str(server.get("command") or "")
+                                    yield Static(
+                                        Text(
+                                            command or "(no command/url)",
+                                            style=render.DIM,
+                                        ),
+                                        classes="subview-detail",
+                                        markup=False,
+                                    )
+                                yield Static(
+                                    Text(
+                                        str(server.get("status") or "disconnected"),
+                                        style=(
+                                            f"bold {render.GREEN}"
+                                            if server.get("status") == "connected"
+                                            else (
+                                                f"bold {render.RED}"
+                                                if server.get("status") == "disabled"
+                                                else f"bold {render.YELLOW}"
+                                            )
+                                        ),
+                                    ),
+                                    classes="subview-status",
+                                    markup=False,
+                                )
+                                yield Button(
+                                    "Disable" if server.get("enabled", True) else "Enable",
+                                    id=f"mcp-toggle-{index}",
+                                    classes="subview-btn",
+                                )
+                yield Static(
+                    Text("esc / q close · toggle updates the session config", style=render.DIM),
+                    id="subview-footer",
+                    markup=False,
+                )
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            if not button_id.startswith("mcp-toggle-"):
+                return
+            try:
+                index = int(button_id[len("mcp-toggle-") :])
+            except ValueError:
+                return
+            if index < 0 or index >= len(self.servers):
+                return
+            server = self.servers[index]
+            new_value = not bool(server.get("enabled", True))
+            server["enabled"] = new_value
+            server["status"] = (
+                "disconnected"
+                if new_value and self.enabled
+                else "disabled"
+            )
+            try:
+                app = self.app
+                handler = getattr(app, "set_mcp_server_enabled", None)
+                if callable(handler):
+                    updated = handler(str(server.get("name") or ""), new_value)
+                    if isinstance(updated, list):
+                        self.servers = updated
+            except Exception:
+                pass
+            self._refresh_rows()
+
+        def _refresh_rows(self) -> None:
+            for index, server in enumerate(self.servers):
+                try:
+                    status_text = str(server.get("status") or "disconnected")
+                    status_widget = self.query_one(
+                        f"#mcp-row-{index} .subview-status", Static
+                    )
+                    status_widget.update(
+                        Text(
+                            status_text,
+                            style=(
+                                f"bold {render.GREEN}"
+                                if status_text == "connected"
+                                else (
+                                    f"bold {render.RED}"
+                                    if status_text == "disabled"
+                                    else f"bold {render.YELLOW}"
+                                )
+                            ),
+                        )
+                    )
+                    button = self.query_one(f"#mcp-toggle-{index}", Button)
+                    button.label = (
+                        "Disable" if server.get("enabled", True) else "Enable"
+                    )
+                except Exception:
+                    continue
+            try:
+                self.query_one("#subview-header", Static).update(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("MCP Servers", f"bold {render.TEXT}"),
+                        (
+                            f"  {'enabled' if self.enabled else 'disabled'} · "
+                            f"{len(self.servers)} configured",
+                            render.DIM,
+                        ),
+                    )
+                )
+            except Exception:
+                pass
+
+        def on_click(self, event: Any) -> None:
+            try:
+                card = self.query_one("#subview-card")
+                region = card.region
+                inside = (
+                    int(region.x) <= int(event.screen_x) < int(region.x + region.width)
+                    and int(region.y) <= int(event.screen_y) < int(region.y + region.height)
+                )
+            except Exception:
+                inside = True
+            if not inside:
+                event.stop()
+                self.dismiss(None)
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+    class PluginsModal(ModalScreen[Any]):
+        """List installed/registered plugins with per-plugin status."""
+
+        BINDINGS = [
+            Binding("escape", "close", "Close", priority=True),
+            Binding("q", "close", "Close", priority=True),
+        ]
+
+        def __init__(
+            self,
+            *,
+            plugins: list[dict[str, Any]],
+            enabled: bool = False,
+        ) -> None:
+            super().__init__()
+            self.plugins = [dict(row) for row in plugins]
+            self.enabled = bool(enabled)
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            with Container(id="subview-card"):
+                yield Static(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Plugins", f"bold {render.TEXT}"),
+                        (
+                            f"  {'enabled' if self.enabled else 'disabled'} · "
+                            f"{len(self.plugins)} registered",
+                            render.DIM,
+                        ),
+                    ),
+                    id="subview-header",
+                    markup=False,
+                )
+                with VerticalScroll(id="subview-scroll"):
+                    if not self.plugins:
+                        yield Static(
+                            Text(
+                                "No plugins are installed or registered.\n"
+                                "Add entries under 'plugins' in harness.config.json "
+                                "or install a package exposing the "
+                                "'delta_harness.plugins' entry point.",
+                                style=render.MUTED,
+                            ),
+                            id="plugins-empty",
+                            markup=False,
+                        )
+                    else:
+                        for index, plugin in enumerate(self.plugins):
+                            with Horizontal(classes="subview-row", id=f"plugin-row-{index}"):
+                                with Vertical(classes="subview-info"):
+                                    yield Static(
+                                        Text(
+                                            str(plugin.get("name") or f"plugin-{index + 1}"),
+                                            style=f"bold {render.TEXT}",
+                                        ),
+                                        classes="subview-name",
+                                        markup=False,
+                                    )
+                                    detail = " · ".join(
+                                        part
+                                        for part in (
+                                            str(plugin.get("version") or ""),
+                                            str(plugin.get("source") or ""),
+                                        )
+                                        if part
+                                    )
+                                    yield Static(
+                                        Text(detail or "registered", style=render.DIM),
+                                        classes="subview-detail",
+                                        markup=False,
+                                    )
+                                yield Static(
+                                    Text(
+                                        str(plugin.get("status") or ("enabled" if plugin.get("enabled", True) else "disabled")),
+                                        style=(
+                                            f"bold {render.GREEN}"
+                                            if plugin.get("enabled", True) and self.enabled
+                                            else f"bold {render.MUTED}"
+                                        ),
+                                    ),
+                                    classes="subview-status",
+                                    markup=False,
+                                )
+                                yield Button(
+                                    "Disable" if plugin.get("enabled", True) else "Enable",
+                                    id=f"plugin-toggle-{index}",
+                                    classes="subview-btn",
+                                )
+                yield Static(
+                    Text("esc / q close · toggle updates the session config", style=render.DIM),
+                    id="subview-footer",
+                    markup=False,
+                )
+
+        def on_button_pressed(self, event: Any) -> None:
+            event.stop()
+            button_id = str(getattr(event.button, "id", "") or "")
+            if not button_id.startswith("plugin-toggle-"):
+                return
+            try:
+                index = int(button_id[len("plugin-toggle-") :])
+            except ValueError:
+                return
+            if index < 0 or index >= len(self.plugins):
+                return
+            plugin = self.plugins[index]
+            new_value = not bool(plugin.get("enabled", True))
+            plugin["enabled"] = new_value
+            plugin["status"] = "enabled" if new_value and self.enabled else "disabled"
+            try:
+                app = self.app
+                handler = getattr(app, "set_plugin_enabled", None)
+                if callable(handler):
+                    updated = handler(str(plugin.get("name") or ""), new_value)
+                    if isinstance(updated, list):
+                        self.plugins = updated
+            except Exception:
+                pass
+            self._refresh_rows()
+
+        def _refresh_rows(self) -> None:
+            for index, plugin in enumerate(self.plugins):
+                try:
+                    status_text = str(
+                        plugin.get("status")
+                        or ("enabled" if plugin.get("enabled", True) else "disabled")
+                    )
+                    enabled = bool(plugin.get("enabled", True)) and self.enabled
+                    status_widget = self.query_one(
+                        f"#plugin-row-{index} .subview-status", Static
+                    )
+                    status_widget.update(
+                        Text(
+                            status_text,
+                            style=(
+                                f"bold {render.GREEN}"
+                                if enabled
+                                else f"bold {render.MUTED}"
+                            ),
+                        )
+                    )
+                    button = self.query_one(f"#plugin-toggle-{index}", Button)
+                    button.label = (
+                        "Disable" if plugin.get("enabled", True) else "Enable"
+                    )
+                except Exception:
+                    continue
+            try:
+                self.query_one("#subview-header", Static).update(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Plugins", f"bold {render.TEXT}"),
+                        (
+                            f"  {'enabled' if self.enabled else 'disabled'} · "
+                            f"{len(self.plugins)} registered",
+                            render.DIM,
+                        ),
+                    )
+                )
+            except Exception:
+                pass
+
+        def on_click(self, event: Any) -> None:
+            try:
+                card = self.query_one("#subview-card")
+                region = card.region
+                inside = (
+                    int(region.x) <= int(event.screen_x) < int(region.x + region.width)
+                    and int(region.y) <= int(event.screen_y) < int(region.y + region.height)
+                )
+            except Exception:
+                inside = True
+            if not inside:
+                event.stop()
+                self.dismiss(None)
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+    class SkillsModal(ModalScreen[Any]):
+        """Read-only list of auto-detected skills."""
+
+        BINDINGS = [
+            Binding("escape", "close", "Close", priority=True),
+            Binding("q", "close", "Close", priority=True),
+        ]
+
+        def __init__(self, *, skills: list[dict[str, Any]]) -> None:
+            super().__init__()
+            self.skills = [dict(row) for row in skills]
+
+        def _list_text(self) -> Text:
+            out = Text()
+            if not self.skills:
+                out.append(
+                    "No skills detected.\n"
+                    "Add SKILL.md files under .delta_harness/skills, "
+                    "skills/, .opencode/skills, or .claude/skills.",
+                    style=render.MUTED,
+                )
+                return out
+            for index, skill in enumerate(self.skills):
+                if index:
+                    out.append("\n\n")
+                out.append(
+                    str(skill.get("name") or f"skill-{index + 1}"),
+                    style=f"bold {render.TEXT}",
+                )
+                out.append("\n")
+                out.append(
+                    str(skill.get("description") or "No description."),
+                    style=render.MUTED,
+                )
+                meta = " · ".join(
+                    part
+                    for part in (
+                        str(skill.get("source") or ""),
+                        str(skill.get("path") or ""),
+                    )
+                    if part
+                )
+                if meta:
+                    out.append(f"\n{meta}", style=render.DIM)
+            return out
+
+        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
+            with Container(id="subview-card"):
+                yield Static(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Skills (auto-detect)", f"bold {render.TEXT}"),
+                        (f"  AUTO · {len(self.skills)} detected", render.DIM),
+                    ),
+                    id="subview-header",
+                    markup=False,
+                )
+                with VerticalScroll(id="subview-scroll"):
+                    yield Static(
+                        self._list_text(),
+                        id="skills-list",
+                        markup=False,
+                    )
+                yield Static(
+                    Text("esc / q close · auto-refreshed from project & global folders", style=render.DIM),
+                    id="subview-footer",
+                    markup=False,
+                )
+
+        def on_mount(self) -> None:
+            try:
+                self._refresh_timer = self.set_interval(
+                    1.5, self._auto_refresh_skills
+                )
+            except Exception:
+                self._refresh_timer = None
+
+        def on_unmount(self) -> None:
+            timer = getattr(self, "_refresh_timer", None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+
+        def _auto_refresh_skills(self) -> None:
+            try:
+                handler = getattr(self.app, "refresh_settings_skills", None)
+                if callable(handler):
+                    handler(self)
+            except Exception:
+                pass
+
+        def update_skills(self, skills: list[dict[str, Any]]) -> None:
+            self.skills = [dict(row) for row in skills]
+            try:
+                self.query_one("#subview-header", Static).update(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Skills (auto-detect)", f"bold {render.TEXT}"),
+                        (f"  AUTO · {len(self.skills)} detected", render.DIM),
+                    )
+                )
+                self.query_one("#skills-list", Static).update(self._list_text())
+            except Exception:
+                pass
+
+        def on_click(self, event: Any) -> None:
+            try:
+                card = self.query_one("#subview-card")
+                region = card.region
+                inside = (
+                    int(region.x) <= int(event.screen_x) < int(region.x + region.width)
+                    and int(region.y) <= int(event.screen_y) < int(region.y + region.height)
+                )
+            except Exception:
+                inside = True
+            if not inside:
+                event.stop()
+                self.dismiss(None)
+
+        def action_close(self) -> None:
             self.dismiss(None)
 
     class CockpitApp(App[None]):
@@ -3048,6 +5212,8 @@ if _TEXTUAL_AVAILABLE:
             background: #111216;
             color: #eceef2;
             scrollbar-size-vertical: 1;
+            scrollbar-size-horizontal: 0;
+            overflow-x: hidden;
         }
         #stream-live {
             height: auto;
@@ -3107,19 +5273,29 @@ if _TEXTUAL_AVAILABLE:
             color: #eceef2;
         }
         #inspector-tabs {
+            height: 2;
+            max-height: 2;
+            width: 100%;
+            background: #14161c;
+            layout: vertical;
+            overflow-x: hidden;
+            overflow-y: hidden;
+        }
+        .inspector-tab-row {
             height: 1;
-            max-height: 1;
             width: 100%;
             background: #14161c;
             layout: horizontal;
-            overflow-x: auto;
-            overflow-y: hidden;
-            scrollbar-size-horizontal: 0;
+        }
+        .tab-gap {
+            width: 1;
+            height: 1;
+            background: #14161c;
         }
         .inspector-tab {
             height: 1;
             width: auto;
-            padding: 0 1;
+            padding: 0;
             background: #14161c;
             color: #8c92a4;
         }
@@ -3203,6 +5379,18 @@ if _TEXTUAL_AVAILABLE:
         #composer-wrap:focus-within {
             border: round #d97757;
         }
+        #composer-main {
+            height: 4;
+            width: 100%;
+            layout: horizontal;
+            background: #17191f;
+        }
+        #composer-left {
+            width: 1fr;
+            height: 4;
+            layout: vertical;
+            background: #17191f;
+        }
         #composer-row {
             height: 3;
             width: 100%;
@@ -3232,8 +5420,59 @@ if _TEXTUAL_AVAILABLE:
         #composer .text-area--placeholder {
             color: #5c6273;
         }
+        #composer-strip {
+            height: 1;
+            width: 100%;
+            padding: 0 1;
+            background: #17191f;
+            layout: horizontal;
+            align: left middle;
+            overflow-x: hidden;
+        }
+        #composer-strip .pill {
+            height: 1;
+            width: auto;
+            padding: 0;
+            background: #17191f;
+            color: #eceef2;
+        }
+        #composer-strip .pill:hover {
+            background: #2b201d;
+            color: #d97757;
+        }
+        #composer-strip .pill-sep {
+            height: 1;
+            width: auto;
+            padding: 0;
+            background: #17191f;
+            color: #5c6273;
+        }
+        #composer-side {
+            height: 4;
+            width: auto;
+            layout: horizontal;
+            align: right middle;
+            background: #17191f;
+            padding: 0 1 0 0;
+        }
+        #composer-thinking {
+            height: 1;
+            width: auto;
+            padding: 0 1;
+            margin: 0 1 0 0;
+            background: #17191f;
+            color: #d97757;
+        }
+        #composer-thinking:hover {
+            background: #2b201d;
+            color: #eceef2;
+        }
+        #composer-thinking.disabled {
+            color: #5c6273;
+        }
         #composer-mascot {
             width: auto;
+            height: 4;
             padding: 0 1;
             background: #17191f;
         }
@@ -3241,29 +5480,8 @@ if _TEXTUAL_AVAILABLE:
             background: #2b201d;
         }
         #composer-hint {
-            height: 1;
-            padding: 0 2;
-            color: #5c6273;
-            background: #17191f;
-            layout: horizontal;
-            overflow-x: hidden;
-        }
-        #composer-hint .hint-static {
-            height: 1;
-            width: auto;
-            background: #17191f;
-            color: #5c6273;
-        }
-        #composer-hint .hint-chip {
-            height: 1;
-            width: auto;
-            padding: 0;
-            background: #17191f;
-            color: #8c92a4;
-        }
-        #composer-hint .hint-chip:hover {
-            background: #2b201d;
-            color: #eceef2;
+            display: none;
+            height: 0;
         }
         #status-bar {
             height: 1;
@@ -3273,6 +5491,13 @@ if _TEXTUAL_AVAILABLE:
             color: #8c92a4;
             layout: horizontal;
             overflow-x: hidden;
+        }
+        #status-left {
+            width: 1fr;
+            height: 1;
+            layout: horizontal;
+            overflow-x: hidden;
+            background: #111216;
         }
         #status-bar .pill {
             height: 1;
@@ -3290,6 +5515,18 @@ if _TEXTUAL_AVAILABLE:
             width: auto;
             background: #111216;
             color: #5c6273;
+        }
+        #status-settings {
+            height: 1;
+            width: auto;
+            padding: 0 1;
+            background: #111216;
+            color: #eceef2;
+            text-style: bold;
+        }
+        #status-settings:hover {
+            background: #2b201d;
+            color: #d97757;
         }
         Screen.compact #rail-pane,
         Screen.minimal #rail-pane {
@@ -3545,13 +5782,37 @@ if _TEXTUAL_AVAILABLE:
             padding: 0 1;
             margin-bottom: 1;
         }
-        #mode-modal-body, #new-session-modal-body {
+        #mode-modal-body {
             width: 62;
             max-width: 90%;
             height: auto;
             background: #17191f;
             border: round #d97757;
             padding: 1 2;
+            layout: vertical;
+        }
+        #new-session-card {
+            width: 66;
+            max-width: 92%;
+            height: auto;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #new-session-header-row {
+            height: auto;
+            width: 100%;
+            layout: horizontal;
+        }
+        #new-session-hint {
+            padding: 0;
+            margin: 1 0;
+        }
+        #new-session-modal-body {
+            width: 100%;
+            height: auto;
+            background: #17191f;
             layout: vertical;
         }
         #mode-modal-body Button, #new-session-modal-body Button {
@@ -3564,9 +5825,406 @@ if _TEXTUAL_AVAILABLE:
             background: #1d2028;
             color: #eceef2;
         }
+        #new-session-modal-body Button {
+            height: 3;
+            border: round #262a35;
+        }
+        #new-session-modal-body Button#session-new-confirm {
+            border: round #d97757;
+            background: #2b201d;
+            color: #f3d9cf;
+        }
         #mode-modal-body Button:hover, #new-session-modal-body Button:hover {
             background: #2b201d;
             color: #d97757;
+        }
+        #connect-provider-card {
+            width: 70;
+            max-width: 92%;
+            height: auto;
+            max-height: 88%;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #connect-provider-header {
+            height: 1;
+            margin-bottom: 1;
+        }
+        #connect-provider-list {
+            height: auto;
+            max-height: 18;
+            border: round #262a35;
+            background: #111216;
+            padding: 0 1;
+            margin: 1 0;
+            overflow-y: auto;
+            scrollbar-size-vertical: 1;
+        }
+        .provider-row {
+            height: 1;
+            width: 100%;
+            padding: 0;
+            background: #111216;
+            color: #eceef2;
+        }
+        .provider-row:hover, .provider-row.selected {
+            background: #2b201d;
+            color: #eceef2;
+        }
+        #connect-provider-empty {
+            height: 1;
+            color: #5c6273;
+            background: #111216;
+        }
+        #connect-provider-actions {
+            height: auto;
+            width: 100%;
+            layout: horizontal;
+            align-horizontal: right;
+        }
+        #connect-provider-actions Button {
+            height: 3;
+            min-width: 0;
+            width: auto;
+            margin-left: 1;
+        }
+        ThinkingLevelModal {
+            align: center middle;
+            background: #090a0d 72%;
+        }
+        #thinking-card {
+            width: 56;
+            max-width: 92%;
+            height: auto;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #thinking-header {
+            height: 1;
+            color: #eceef2;
+        }
+        #thinking-subtext, #thinking-model {
+            height: auto;
+            width: 100%;
+            margin-top: 1;
+        }
+        #thinking-levels {
+            height: auto;
+            width: 100%;
+            margin: 1 0;
+            layout: vertical;
+        }
+        #thinking-levels Button {
+            height: 1;
+            min-width: 0;
+            width: 100%;
+            margin: 0 0 1 0;
+            padding: 0 1;
+            border: none;
+            background: #1d2028;
+            color: #eceef2;
+        }
+        #thinking-levels Button:hover, #thinking-levels Button.active {
+            background: #2b201d;
+            color: #d97757;
+        }
+        #thinking-footer {
+            height: 1;
+        }
+        LearningsModal, SessionPickerModal, SettingsHubModal, McpServersModal, PluginsModal, SkillsModal {
+            align: center middle;
+            background: #090a0d 72%;
+        }
+        #learnings-card {
+            width: 78;
+            max-width: 94%;
+            height: auto;
+            max-height: 88%;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #learnings-header {
+            height: 1;
+            margin-bottom: 1;
+        }
+        #learnings-list {
+            height: auto;
+            max-height: 22;
+            overflow-y: auto;
+            scrollbar-size-vertical: 1;
+        }
+        .learning-card {
+            height: auto;
+            width: 100%;
+            border: round #262a35;
+            background: #111216;
+            padding: 0 1;
+            margin: 0 0 1 0;
+            layout: vertical;
+        }
+        .learning-card-header {
+            height: 1;
+            width: 100%;
+        }
+        .learning-card-rule {
+            height: auto;
+            width: 100%;
+        }
+        .learning-card-actions {
+            height: auto;
+            width: 100%;
+            layout: horizontal;
+            margin-top: 0;
+        }
+        .learning-btn {
+            height: 1;
+            min-width: 0;
+            width: auto;
+            margin: 0 1 0 0;
+            padding: 0 1;
+            border: none;
+            text-style: bold;
+        }
+        .learning-btn.approve {
+            background: #1f6f43;
+            color: #ffffff;
+        }
+        .learning-btn.reject {
+            background: #c93a3a;
+            color: #ffffff;
+        }
+        .learning-btn.detail {
+            background: #1d2028;
+            color: #eceef2;
+        }
+        #learnings-detail {
+            height: auto;
+            max-height: 6;
+            width: 100%;
+            color: #eceef2;
+            margin-top: 1;
+        }
+        #learnings-footer {
+            height: 1;
+            margin-top: 1;
+        }
+        #session-picker-card {
+            width: 82;
+            max-width: 94%;
+            height: auto;
+            max-height: 90%;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #session-picker-header {
+            height: 1;
+            margin-bottom: 1;
+        }
+        #session-picker-notice {
+            height: auto;
+            width: 100%;
+        }
+        #session-picker-card #picker-actions {
+            height: auto;
+            width: 100%;
+            layout: horizontal;
+            align-horizontal: right;
+            margin-top: 1;
+        }
+        #session-picker-card #picker-actions Button {
+            height: 1;
+            min-width: 0;
+            width: auto;
+            margin-left: 1;
+            padding: 0 1;
+            border: none;
+            text-style: bold;
+        }
+        #session-picker-rename, #session-picker-cancel {
+            background: #1d2028;
+            color: #eceef2;
+        }
+        #session-picker-delete {
+            background: #c0392b;
+            color: #ffffff;
+            text-style: bold;
+        }
+        #session-picker-delete:hover {
+            background: #d64545;
+            color: #ffffff;
+        }
+        #session-picker-delete:disabled {
+            background: #4a2424;
+            color: #b8a0a0;
+        }
+        #session-rename-input {
+            margin-top: 1;
+            background: #1d2028;
+            color: #eceef2;
+        }
+        #settings-card {
+            width: 84;
+            max-width: 94%;
+            height: auto;
+            max-height: 90%;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #settings-header {
+            height: 1;
+            margin-bottom: 1;
+        }
+        #settings-scroll {
+            height: auto;
+            max-height: 22;
+            overflow-y: auto;
+            scrollbar-size-vertical: 1;
+        }
+        .settings-group {
+            height: 1;
+            margin-top: 1;
+            margin-bottom: 1;
+        }
+        .settings-row {
+            height: 1;
+            width: 100%;
+            padding: 0 1;
+            margin: 0 0 1 0;
+            background: #1d2028;
+            layout: horizontal;
+            align: left middle;
+        }
+        .settings-row:hover {
+            background: #252936;
+        }
+        .settings-label {
+            width: 26;
+            height: 1;
+        }
+        .settings-desc {
+            width: 1fr;
+            height: 1;
+            overflow-x: hidden;
+        }
+        .settings-toggle, .settings-open {
+            height: 1;
+            min-width: 0;
+            width: auto;
+            margin-left: 1;
+            padding: 0 1;
+            border: none;
+            background: #111216;
+            color: #eceef2;
+            text-style: bold;
+        }
+        .settings-toggle.on {
+            background: #1f6f43;
+            color: #d8f5e6;
+        }
+        .settings-toggle.off {
+            background: #2a2e3a;
+            color: #8c92a4;
+        }
+        .settings-toggle.auto {
+            background: #1f6f43;
+            color: #d8f5e6;
+        }
+        .settings-open {
+            background: #2b201d;
+            color: #e6b0a0;
+        }
+        .settings-toggle:hover, .settings-open:hover {
+            background: #3a2a22;
+            color: #ffffff;
+        }
+        #settings-summary {
+            height: auto;
+            width: 100%;
+            margin-top: 1;
+        }
+        #settings-footer {
+            height: 1;
+            margin-top: 1;
+        }
+        #subview-card {
+            width: 78;
+            max-width: 94%;
+            height: auto;
+            max-height: 86%;
+            background: #17191f;
+            border: round #d97757;
+            padding: 1 2;
+            layout: vertical;
+        }
+        #subview-header {
+            height: 1;
+            margin-bottom: 1;
+        }
+        #subview-scroll {
+            height: auto;
+            max-height: 20;
+            border: round #262a35;
+            background: #111216;
+            padding: 0 1;
+            margin: 1 0;
+            overflow-y: auto;
+            scrollbar-size-vertical: 1;
+        }
+        .subview-row {
+            height: auto;
+            min-height: 2;
+            width: 100%;
+            padding: 0 1;
+            margin: 0 0 1 0;
+            layout: horizontal;
+            align: left middle;
+            background: #111216;
+        }
+        .subview-info {
+            width: 1fr;
+            height: auto;
+            layout: vertical;
+        }
+        .subview-name, .subview-detail, .skill-path {
+            height: auto;
+            width: 100%;
+        }
+        .subview-status {
+            width: auto;
+            height: 1;
+            margin: 0 1;
+        }
+        .subview-btn {
+            height: 1;
+            min-width: 0;
+            width: auto;
+            padding: 0 1;
+            border: none;
+            background: #1d2028;
+            color: #eceef2;
+        }
+        .subview-btn:hover {
+            background: #2b201d;
+            color: #d97757;
+        }
+        #subview-footer {
+            height: 1;
+            margin-top: 1;
+        }
+        #mcp-empty, #plugins-empty, #skills-empty {
+            height: auto;
+            width: 100%;
+            padding: 1 0;
         }
         #overlay-body-scroll {
             height: auto;
@@ -3610,9 +6268,14 @@ if _TEXTUAL_AVAILABLE:
         }
         Screen.theme-light #hero,
         Screen.theme-light #composer-wrap,
+        Screen.theme-light #composer-main,
+        Screen.theme-light #composer-left,
         Screen.theme-light #composer-row,
         Screen.theme-light #composer-prompt,
+        Screen.theme-light #composer-side,
+        Screen.theme-light #composer-thinking,
         Screen.theme-light #composer-mascot,
+        Screen.theme-light #composer-strip,
         Screen.theme-light #composer-hint,
         Screen.theme-light #inspector-pane,
         Screen.theme-light #inspector-content,
@@ -3661,7 +6324,14 @@ if _TEXTUAL_AVAILABLE:
         Screen.theme-light #confirm-modal,
         Screen.theme-light #overlay-sheet,
         Screen.theme-light #mode-modal-body,
+        Screen.theme-light #new-session-card,
         Screen.theme-light #new-session-modal-body,
+        Screen.theme-light #connect-provider-card,
+        Screen.theme-light #thinking-card,
+        Screen.theme-light #learnings-card,
+        Screen.theme-light #session-picker-card,
+        Screen.theme-light #settings-card,
+        Screen.theme-light #subview-card,
         Screen.theme-light ConnectModal,
         Screen.theme-light ConnectModelModal,
         Screen.theme-light ConnectProviderModal,
@@ -3670,6 +6340,9 @@ if _TEXTUAL_AVAILABLE:
             background: #ffffff;
             color: #1b1d22;
         }
+        Screen.theme-light #composer-strip .pill,
+        Screen.theme-light #composer-strip .pill-sep,
+        Screen.theme-light #status-left,
         Screen.theme-light #top-bar .pill,
         Screen.theme-light #top-bar .pill-sep,
         Screen.theme-light #status-bar .pill,
@@ -3702,6 +6375,7 @@ if _TEXTUAL_AVAILABLE:
             color: #c25a3a;
         }
         Screen.theme-light #mode-modal-body Button,
+        Screen.theme-light #new-session-card Button,
         Screen.theme-light #new-session-modal-body Button {
             background: #f0ece7;
             color: #1b1d22;
@@ -3898,6 +6572,40 @@ if _TEXTUAL_AVAILABLE:
             self._mascot_wink_until = 0.0
             self.mascot_click_count = 0
             self.last_chip_detail: ChipDetail | None = None
+            # Thinking/effort state resolved from the active provider/model.
+            self._thinking_state: dict[str, Any] = {
+                "levels": [],
+                "supported": [],
+                "requested": None,
+                "effective": None,
+                "display": "off",
+                "auto": True,
+                "source": "",
+                "family": "",
+                "note": "",
+                "enabled": False,
+                "wire_fields": {},
+                "wire_label": "-",
+                "wire_effort": None,
+                "lane": "executor",
+                "provider": "",
+                "model_id": "",
+            }
+            self._thinking_level: str = "off"
+            self._thinking_key: tuple[str, str, str, str] = ("", "", "", "")
+            self._thinking_refreshing = False
+            # Settings hub runtime toggles (session-scoped; no fake defaults).
+            self._settings_sidebar_on = bool(self._inspector_wide_open)
+            self._settings_mcp_enabled = False
+            self._settings_plugins_enabled = False
+            self._settings_mcp_servers: list[dict[str, Any]] = []
+            self._settings_plugins: list[dict[str, Any]] = []
+            self._settings_skills: list[dict[str, Any]] = []
+            self._settings_config: dict[str, Any] = {}
+            self._settings_overrides_mcp: dict[str, bool] = {}
+            self._settings_overrides_plugins: dict[str, bool] = {}
+            self._settings_subview: Any | None = None
+            self._settings_hub_timer: Any = None
 
             self._shown_vault_markers: set[str] = set()
             self._pending_tool_calls: dict[str, ev.ToolCallEvent] = {}
@@ -3935,34 +6643,62 @@ if _TEXTUAL_AVAILABLE:
                     )
                     yield Static("", id="stream-live", markup=False)
                     yield Container(id="plan-card-slot")
-                    with VerticalScroll(id="command-panel-slot"):
-                        yield Static("", id="command-panel", markup=False)
                     yield FooterBar(id="transcript-footer")
                 yield InspectorPane("", id="inspector-pane", markup=False)
             yield Static("", id="rail-strip", markup=False)
             yield PalettePopover(id="palette")
             yield Static("", id="notice-line", markup=False)
             with Container(id="composer-wrap"):
-                with Horizontal(id="composer-row"):
-                    yield Static(
-                        Text("› ", style=f"bold {render.ACCENT}"),
-                        id="composer-prompt",
-                        markup=False,
-                    )
-                    yield CockpitComposer(
-                        id="composer",
-                        placeholder="Tulis prompt atau ketik / untuk command…",
-                        show_line_numbers=False,
-                        soft_wrap=True,
-                    )
-                    yield MascotBadge(
-                        render_inline_mascot(
-                            self.mascot_state, self.mascot_tick
-                        ),
-                        id="composer-mascot",
-                        markup=False,
-                    )
-                yield HintBar(id="composer-hint")
+                with Horizontal(id="composer-main"):
+                    with Vertical(id="composer-left"):
+                        with Horizontal(id="composer-row"):
+                            yield Static(
+                                Text("› ", style=f"bold {render.ACCENT}"),
+                                id="composer-prompt",
+                                markup=False,
+                            )
+                            yield CockpitComposer(
+                                id="composer",
+                                placeholder="Write a prompt or type / for commands…",
+                                show_line_numbers=False,
+                                soft_wrap=True,
+                            )
+                        with Horizontal(id="composer-strip"):
+                            yield ClickablePill(
+                                Text(" BUILD ", style=f"bold {render.BG} on {render.ACCENT}"),
+                                id="composer-lane-pill",
+                                classes="pill",
+                                action="top_lane",
+                            )
+                            yield Static(Text("  "), classes="pill-sep", markup=False)
+                            yield ClickablePill(
+                                Text("model tidak diketahui"),
+                                id="composer-model-pill",
+                                classes="pill",
+                                action="top_model",
+                            )
+                            yield Static(Text("  ·  "), classes="pill-sep", markup=False)
+                            yield ClickablePill(
+                                Text(""),
+                                id="composer-provider-pill",
+                                classes="pill",
+                                action="top_gateway",
+                            )
+                    with Horizontal(id="composer-side"):
+                        yield ClickablePill(
+                            Text("✦ off", style=f"bold {render.DIM}"),
+                            id="composer-thinking",
+                            classes="pill thinking-button",
+                            action="open_thinking",
+                        )
+                        yield MascotBadge(
+                            render_thinking_mascot(
+                                "none", self.mascot_tick
+                            ),
+                            id="composer-mascot",
+                            markup=False,
+                        )
+                yield Static("", id="composer-hint", markup=False)
             yield StatusBar(id="status-bar")
 
         def on_mount(self) -> None:
@@ -4309,21 +7045,180 @@ if _TEXTUAL_AVAILABLE:
 
             def on_closed(choice: Any) -> None:
                 if choice == "new":
-                    worker = self.worker
-                    if worker is not None:
-                        worker.command("/new")
-                elif choice == "pick":
+                    self.start_new_session_clean()
+                    return
+                if choice == "pick":
                     self.action_open_sessions()
                     return
                 self._focus_composer()
 
             self.push_screen(NewSessionModal(), on_closed)
 
+        def start_new_session_clean(self) -> None:
+            """Rotate to a fresh S-... session with a clean transcript canvas."""
+            if self.state.busy:
+                self._notice("Tidak bisa memulai sesi baru saat turn berjalan.")
+                return
+            worker = self.worker
+            new_id = ""
+            if worker is not None:
+                try:
+                    new_id = worker.start_new_session()
+                except Exception:
+                    new_id = ""
+                try:
+                    worker.request_snapshot()
+                except Exception:
+                    pass
+            if not new_id:
+                new_id = f"S-{uuid.uuid4().hex[:12]}"
+            self._session_id = new_id
+            # Clear the canvas immediately (immediate clean session).
+            for attr in (
+                "_processed_events",
+            ):
+                getattr(self, attr).clear()
+            self._stream_buffer = ""
+            self._streamed_text = ""
+            self._shown_vault_markers.clear()
+            self._pending_tool_calls.clear()
+            self._pending_tool_order.clear()
+            self._shown_receipts.clear()
+            self._shown_plan_signature = None
+            self._plan_action_mode = False
+            self._search_matches = []
+            self._thinking_key = ("", "", "", "")
+            self._busy_started_at = None
+            old_state = self.state
+            new_state = CockpitState()
+            # Preserve session-info fields until the next snapshot/session
+            # event arrives, but drop the old transcript and rail entirely.
+            new_state.session_id = new_id
+            new_state.model_id = old_state.model_id
+            new_state.lane = old_state.lane
+            new_state.role = old_state.role
+            new_state.provider = old_state.provider
+            new_state.gateway_endpoint = old_state.gateway_endpoint
+            new_state.context_limit = old_state.context_limit
+            new_state.output_limit = old_state.output_limit
+            self.state = new_state
+            try:
+                self._transcript_widget().clear()
+            except Exception:
+                pass
+            try:
+                self._update_stream_live()
+            except Exception:
+                pass
+            try:
+                self._render_state_widgets()
+                self._sync_palette()
+                self._pump_events()
+            except NoMatches:
+                pass
+            self._think_refresh(force=True)
+            self._notice(f"New session {new_id} · clean canvas.")
+            self._focus_composer()
+
         def _open_vault_inspector(self) -> None:
             self.set_inspector_tab("Receipts", open_overlay=True)
 
+        def _open_thinking_modal(self) -> None:
+            if not self._picker_guard():
+                return
+            info = self._refresh_thinking_state()
+            levels = list(info.get("levels") or info.get("supported") or [])
+            current = str(info.get("display") or "off")
+            auto = bool(info.get("auto", True))
+            enabled = bool(info.get("enabled", False))
+
+            def on_closed(level: Any) -> None:
+                if isinstance(level, str) and level:
+                    self._set_thinking_level(level)
+                self._focus_composer()
+
+            modal = ThinkingLevelModal(
+                levels=levels,
+                current=current,
+                enabled=enabled,
+                auto=auto,
+                note=str(info.get("note") or ""),
+                model_label=f"{info.get('provider') or 'provider'} : {info.get('model_id') or 'model'}",
+                source=str(info.get("source") or ""),
+            )
+            self.push_screen(modal, on_closed)
+
+        def _set_thinking_level(self, level: str) -> None:
+            clean = str(level or "").strip().lower()
+            if not clean:
+                return
+            try:
+                normal = reasoning.normalize_requested(clean)
+            except ValueError:
+                self._notice(f"Unknown effort level: {clean!r}.")
+                return
+            if normal is None:
+                normal = "auto"
+            worker = self.worker
+            if worker is None:
+                return
+            try:
+                result = worker.set_thinking_level(normal)
+            except Exception as exc:
+                result = f"Effort gagal diganti: {exc}"
+            self._think_refresh(force=True)
+            info = self._thinking_state
+            if not info.get("enabled", False):
+                self._notice("Active model does not support reasoning (off).")
+                return
+            self._notice(
+                f"Thinking level: {info.get('display') or normal} · "
+                f"{info.get('wire_label') or '-'}"
+            )
+
+        def _refresh_thinking_state(self) -> dict[str, Any]:
+            """Fetch thinking state from the worker and update UI widgets."""
+            worker = self.worker
+            if worker is None or self.state.busy:
+                return dict(self._thinking_state)
+            try:
+                info = worker.thinking_state()
+            except Exception:
+                info = {}
+            if isinstance(info, dict) and info:
+                self._thinking_state = dict(info)
+                enabled = bool(info.get("enabled", False))
+                self._thinking_level = (
+                    str(info.get("display") or "off")
+                    if enabled
+                    else "off"
+                )
+            self._update_thinking_widget()
+            self._update_mascot_widgets()
+            return dict(self._thinking_state)
+
+        def _think_refresh(self, *, force: bool = False) -> None:
+            """Refresh thinking state (and auto-downgrade) after model changes."""
+            del force
+            worker = self.worker
+            if worker is None or self.state.busy or not self._widget_ready:
+                return
+            try:
+                info = worker.thinking_state()
+            except Exception:
+                return
+            if not isinstance(info, dict) or not info:
+                return
+            self._thinking_state = dict(info)
+            enabled = bool(info.get("enabled", False))
+            self._thinking_level = (
+                str(info.get("display") or "off") if enabled else "off"
+            )
+            self._update_thinking_widget()
+            self._update_mascot_widgets()
+
         def handle_pill_action(self, action: str, payload: Any = None) -> None:
-            """Mouse/keyboard dispatch for clickable top/status/hint pills."""
+            """Mouse/keyboard dispatch for clickable pills."""
             kind = str(action or "").strip()
             if not kind:
                 return
@@ -4334,6 +7229,17 @@ if _TEXTUAL_AVAILABLE:
             elif kind == "top_gateway":
                 if self._picker_guard():
                     self._open_connect_modal(None, None)
+            elif kind == "open_thinking":
+                self._open_thinking_modal()
+            elif kind == "open_settings":
+                self._open_settings_modal()
+            elif kind in {"settings_mcp_view", "settings_plugins_view", "settings_skills_view"}:
+                try:
+                    current = self.screen
+                    if isinstance(current, SettingsHubModal):
+                        current.open_view(kind[len("settings_") : -len("_view")])
+                except Exception:
+                    pass
             elif kind in {"status_ctx", "status_cache"}:
                 self._open_command_overlay("context")
             elif kind == "status_usage":
@@ -4352,6 +7258,239 @@ if _TEXTUAL_AVAILABLE:
                 self.action_toggle_inspector()
             elif kind == "hint_esc":
                 self.action_dismiss_or_cancel()
+            elif kind == "settings_sidebar":
+                # payload is the requested toggle state; align inspector with it.
+                current = (
+                    self._inspector_wide_open
+                    if self.layout_tier == "wide"
+                    else self._inspector_overlay_open
+                )
+                desired = bool(payload) if payload is not None else not current
+                if desired != current:
+                    self._toggle_inspector_layout()
+                self._settings_sidebar_on = desired
+                self._focus_modal_if_any()
+
+        def _focus_modal_if_any(self) -> None:
+            try:
+                current = self.screen
+                if isinstance(current, SettingsHubModal):
+                    try:
+                        current.sidebar_on = (
+                            self._inspector_wide_open
+                            if self.layout_tier == "wide"
+                            else self._inspector_overlay_open
+                        )
+                        current._refresh_toggles()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        def open_usage_from_settings(self) -> None:
+            self._exit_modal_then("usage")
+
+        def open_help_from_settings(self) -> None:
+            self._exit_modal_then("help")
+
+        def _exit_modal_then(self, action: str) -> None:
+            try:
+                current = self.screen
+                if isinstance(current, SettingsHubModal):
+                    current.dismiss({"action": action})
+                    return
+            except Exception:
+                pass
+            if action == "usage":
+                self._open_command_overlay("usage")
+            elif action == "help":
+                self.action_open_help()
+
+        # --- settings hub -------------------------------------------------
+        def _load_settings_data(self) -> None:
+            worker = self.worker
+            config: dict[str, Any] = {}
+            if worker is not None:
+                try:
+                    config = worker.config_snapshot()
+                except Exception:
+                    config = {}
+            if not config:
+                try:
+                    config = dict(resolve_config(self._config_path).data)
+                except Exception:
+                    try:
+                        config = dict(load_config(self._config_path))
+                    except Exception:
+                        config = {}
+            self._settings_config = config
+            self._settings_mcp_servers = extras_mod.discover_mcp_servers(
+                config,
+                overrides=self._settings_overrides_mcp,
+                global_enabled=self._settings_mcp_enabled,
+            )
+            self._settings_plugins = extras_mod.discover_plugins(
+                config,
+                global_enabled=self._settings_plugins_enabled,
+                overrides=self._settings_overrides_plugins,
+            )
+            self._settings_skills = extras_mod.discover_skills(
+                Path(self._workspace or self._config_workspace),
+                home=harness_home(),
+                config=config,
+            )
+            try:
+                self._settings_sidebar_on = (
+                    self._inspector_wide_open
+                    if self.layout_tier == "wide"
+                    else self._inspector_overlay_open
+                )
+            except Exception:
+                self._settings_sidebar_on = False
+
+        def _open_settings_modal(self) -> None:
+            if not self._picker_guard():
+                return
+            self._load_settings_data()
+
+            def on_closed(result: Any) -> None:
+                if isinstance(result, dict):
+                    action = str(result.get("action") or "")
+                    if action == "usage":
+                        self._open_command_overlay("usage")
+                        return
+                    if action == "help":
+                        self.action_open_help()
+                        return
+                self._focus_composer()
+
+            self.push_screen(
+                SettingsHubModal(
+                    sidebar_on=self._settings_sidebar_on,
+                    mcp_enabled=self._settings_mcp_enabled,
+                    plugins_enabled=self._settings_plugins_enabled,
+                    mcp_servers=self._settings_mcp_servers,
+                    plugins=self._settings_plugins,
+                    skills=self._settings_skills,
+                ),
+                on_closed,
+            )
+
+        def toggle_mcp_enabled(self, enabled: bool) -> None:
+            self._settings_mcp_enabled = bool(enabled)
+            self._load_settings_data()
+            self._refresh_settings_modal()
+
+        def toggle_plugins_enabled(self, enabled: bool) -> None:
+            self._settings_plugins_enabled = bool(enabled)
+            self._load_settings_data()
+            self._refresh_settings_modal()
+
+        def set_mcp_server_enabled(
+            self, name: str, enabled: bool
+        ) -> list[dict[str, Any]]:
+            self._settings_overrides_mcp[str(name)] = bool(enabled)
+            self._settings_config = dict(
+                extras_mod.set_config_mcp_enabled(
+                    self._settings_config, str(name), bool(enabled)
+                )
+            )
+            self._settings_mcp_servers = extras_mod.discover_mcp_servers(
+                self._settings_config,
+                overrides=self._settings_overrides_mcp,
+                global_enabled=self._settings_mcp_enabled,
+            )
+            return list(self._settings_mcp_servers)
+
+        def set_plugin_enabled(
+            self, name: str, enabled: bool
+        ) -> list[dict[str, Any]]:
+            self._settings_overrides_plugins[str(name)] = bool(enabled)
+            self._settings_config = dict(
+                extras_mod.set_config_plugin_enabled(
+                    self._settings_config, str(name), bool(enabled)
+                )
+            )
+            self._settings_plugins = extras_mod.discover_plugins(
+                self._settings_config,
+                global_enabled=self._settings_plugins_enabled,
+                overrides=self._settings_overrides_plugins,
+            )
+            return list(self._settings_plugins)
+
+        def open_mcp_view(self) -> None:
+            self._load_settings_data()
+            self.push_screen(
+                McpServersModal(
+                    servers=self._settings_mcp_servers,
+                    enabled=self._settings_mcp_enabled,
+                ),
+                callback=lambda _r: self._focus_composer(),
+            )
+
+        def open_plugins_view(self) -> None:
+            self._load_settings_data()
+            self.push_screen(
+                PluginsModal(
+                    plugins=self._settings_plugins,
+                    enabled=self._settings_plugins_enabled,
+                ),
+                callback=lambda _r: self._focus_composer(),
+            )
+
+        def open_skills_view(self) -> None:
+            self._load_settings_data()
+            self.push_screen(
+                SkillsModal(skills=self._settings_skills),
+                callback=lambda _r: self._focus_composer(),
+            )
+
+        def _refresh_settings_modal(self) -> None:
+            try:
+                current = self.screen
+                if isinstance(current, SettingsHubModal):
+                    current.update_data(
+                        mcp_servers=self._settings_mcp_servers,
+                        plugins=self._settings_plugins,
+                        skills=self._settings_skills,
+                        sidebar_on=self._settings_sidebar_on,
+                    )
+            except Exception:
+                pass
+
+        def refresh_settings_skills(self, modal: Any = None) -> None:
+            """Auto-refresh detected skills for an open SettingsHubModal."""
+            try:
+                self._settings_skills = extras_mod.discover_skills(
+                    Path(self._workspace or self._config_workspace),
+                    home=harness_home(),
+                    config=self._settings_config,
+                )
+            except Exception:
+                return
+            target = modal
+            if target is None:
+                try:
+                    current = self.screen
+                    if isinstance(current, (SettingsHubModal, SkillsModal)):
+                        target = current
+                except Exception:
+                    target = None
+            if target is not None:
+                try:
+                    updater = getattr(target, "update_skills", None)
+                    if callable(updater):
+                        updater(self._settings_skills)
+                    else:
+                        target.update_data(skills=self._settings_skills)
+                except Exception:
+                    pass
+            try:
+                for screen in getattr(self, "screen_stack", []):
+                    if isinstance(screen, SettingsHubModal) and screen is not target:
+                        screen.update_data(skills=self._settings_skills)
+            except Exception:
+                pass
 
         def open_chip_detail(self, chip: ChipDetail) -> None:
             if self._unmounting or self._ui_shutdown or not self._widget_ready:
@@ -4370,11 +7509,10 @@ if _TEXTUAL_AVAILABLE:
                 ).text
 
         def handle_mascot_click(self) -> None:
-            """Playful wink/bounce + sidebar toggle without stealing focus."""
+            """Playful wink/bounce without stealing focus."""
             self.mascot_click_count += 1
             self._mascot_wink_until = time.monotonic() + 0.9
             self.mascot_tick += 1
-            self._toggle_inspector_layout()
             self._update_mascot_widgets()
 
         def _mascot_winking(self) -> bool:
@@ -4406,7 +7544,10 @@ if _TEXTUAL_AVAILABLE:
 
             def on_closed(selection: Any) -> None:
                 if selection:
-                    worker.command(f"/model {selection}")
+                    model_text = worker.switch_model_provider(str(selection))
+                    self._think_refresh(force=True)
+                    if model_text:
+                        self._notice(model_text)
                 self._focus_composer()
 
             self.push_screen(
@@ -4424,31 +7565,90 @@ if _TEXTUAL_AVAILABLE:
             except Exception as exc:
                 self._notice(f"Gagal memuat daftar sesi: {exc}")
                 return
-            if not rows:
-                self._notice("Pilih sesi: belum ada sesi di ledger.")
-                return
             items = [
                 {
                     "label": str(row.get("session_id") or ""),
-                    "detail": f"{row.get('status') or '-'} · {row.get('detail') or ''}",
+                    "title": str(row.get("title") or ""),
+                    "detail": " · ".join(
+                        part
+                        for part in (
+                            str(row.get("title") or "").strip() or "Untitled session",
+                            str(row.get("status") or "-"),
+                            str(row.get("detail") or ""),
+                        )
+                        if part
+                    ),
                     "value": str(row.get("session_id") or ""),
                     "active": bool(row.get("active")),
                 }
                 for row in rows
             ]
 
-            def on_closed(selection: Any) -> None:
-                if selection:
-                    sid = str(selection)
-                    if sid == self._session_id:
-                        self._notice(f"Sesi {sid} sudah aktif.")
-                    else:
-                        self.switch_session(sid)
+            def on_closed(result: Any) -> None:
+                if isinstance(result, dict) and result.get("action") == "switch":
+                    sid = str(result.get("session_id") or "")
+                    if sid:
+                        if sid == self._session_id:
+                            self._notice(f"Session {sid} is already active.")
+                        else:
+                            self.switch_session(sid)
                 self._focus_composer()
 
             self.push_screen(
-                PickerModal(title="Pilih sesi", items=items), on_closed
+                SessionPickerModal(
+                    items=items,
+                    active_session_id=self._session_id or "",
+                ),
+                on_closed,
             )
+
+        def _open_learnings_modal(self) -> None:
+            if not self._picker_guard():
+                return
+            worker = self.worker
+            rows: list[dict[str, Any]] = []
+            if worker is not None:
+                try:
+                    rows = worker.pending_learnings()
+                except Exception:
+                    rows = []
+
+            def on_closed(_result: Any) -> None:
+                try:
+                    if self.worker is not None:
+                        self.worker.request_snapshot()
+                except Exception:
+                    pass
+                self._focus_composer()
+
+            self.push_screen(LearningsModal(rows=rows), on_closed)
+
+        def refresh_learnings_modal(self) -> None:
+            try:
+                worker = self.worker
+                if worker is None:
+                    return
+                current = self.screen
+                if isinstance(current, LearningsModal):
+                    # Keep the modal's local rows/status in sync with SQLite.
+                    fresh = worker.pending_learnings()
+                    if fresh:
+                        by_id = {
+                            str(row.get("learning_id") or ""): row for row in fresh
+                        }
+                        for row in current.rows:
+                            sid = str(row.get("learning_id") or "")
+                            if sid in by_id and str(row.get("status")) not in {
+                                "hot_md",
+                                "rejected",
+                            }:
+                                row.update(by_id[sid])
+                        current._refresh_list()
+            except Exception:
+                pass
+
+        def _run_new_session_command(self) -> None:
+            self.start_new_session_clean()
 
         def switch_session(self, session_id: str) -> bool:
             """Close the current worker session and mount a new one."""
@@ -4483,6 +7683,7 @@ if _TEXTUAL_AVAILABLE:
             self._shown_plan_signature = None
             self._plan_action_mode = False
             self._search_matches = []
+            self._thinking_key = ("", "", "", "")
             self._busy_started_at = None
             try:
                 self._transcript_widget().clear()
@@ -5215,6 +8416,13 @@ if _TEXTUAL_AVAILABLE:
                         CommandOverlayModal,
                         ModeSwitcherModal,
                         NewSessionModal,
+                        ThinkingLevelModal,
+                        LearningsModal,
+                        SessionPickerModal,
+                        SettingsHubModal,
+                        McpServersModal,
+                        PluginsModal,
+                        SkillsModal,
                         ConnectModal,
                         ConnectModelModal,
                         ConnectProviderModal,
@@ -5247,6 +8455,13 @@ if _TEXTUAL_AVAILABLE:
                     CommandOverlayModal,
                     ModeSwitcherModal,
                     NewSessionModal,
+                    ThinkingLevelModal,
+                    LearningsModal,
+                    SessionPickerModal,
+                    SettingsHubModal,
+                    McpServersModal,
+                    PluginsModal,
+                    SkillsModal,
                     ConnectModal,
                     ConnectModelModal,
                     ConnectProviderModal,
@@ -5268,9 +8483,6 @@ if _TEXTUAL_AVAILABLE:
                     pass
                 return
             if self._close_palette():
-                return
-            if self.state.command_panel_open:
-                self.close_command_panel()
                 return
             if self.dismiss_transient_notice():
                 self._focus_composer()
@@ -5317,7 +8529,7 @@ if _TEXTUAL_AVAILABLE:
                 if name == "/model" and not args:
                     self.action_open_models()
                     return
-                if name == "/session":
+                if name in {"/session", "/sessions"}:
                     if args:
                         self.switch_session(args.split()[0])
                     else:
@@ -5325,6 +8537,27 @@ if _TEXTUAL_AVAILABLE:
                     return
                 if name == "/new" and not args:
                     self._open_new_session_modal()
+                    return
+                if name == "/mode" and not args:
+                    self._open_mode_switcher_modal()
+                    return
+                if name == "/learnings":
+                    self._open_learnings_modal()
+                    return
+                if name == "/effort":
+                    if not args:
+                        self._open_thinking_modal()
+                        return
+                    tokens = args.split()
+                    if len(tokens) != 1:
+                        self._notice("Format: /effort [none|low|medium|high|xhigh|max]")
+                        return
+                    try:
+                        reasoning.normalize_requested(tokens[0])
+                    except ValueError as exc:
+                        self._notice(str(exc))
+                        return
+                    self._set_thinking_level(tokens[0])
                     return
                 worker.command(text)
             else:
@@ -5558,8 +8791,7 @@ if _TEXTUAL_AVAILABLE:
                 on_key,
             )
 
-        def _open_connect_model_modal(
-            self,
+        def _open_connect_model_modal(            self,
             provider: str,
             auth_name: str,
             models: list[str],
@@ -5589,6 +8821,10 @@ if _TEXTUAL_AVAILABLE:
                             worker._emit_local_notice(f"Connect gagal: {exc}")
                         except Exception:
                             pass
+                try:
+                    self._think_refresh(force=True)
+                except Exception:
+                    pass
                 self._focus_composer()
 
             try:
@@ -5612,6 +8848,8 @@ if _TEXTUAL_AVAILABLE:
             events = self.adapter.drain(self.MAX_EVENTS_PER_PUMP)
             if events:
                 for event in events:
+                    if isinstance(event, ev.SessionInfoEvent):
+                        self._thinking_key = ("", "", "", "")
                     reduce_event(self.state, event)
                     self._processed_events.append(event)
                 if int(self.state.notice_seq) != self._notice_seq_seen:
@@ -5728,18 +8966,82 @@ if _TEXTUAL_AVAILABLE:
                     )
                 )
 
+        def _active_mascot_level(self) -> str:
+            level = str(self._thinking_level or "").strip().lower()
+            if level in mascot_mod.THINKING_LEVELS:
+                return level
+            info = self._thinking_state
+            if bool(info.get("enabled", False)):
+                display = str(info.get("display") or "").strip().lower()
+                if display in mascot_mod.THINKING_LEVELS:
+                    return display
+            return "none"
+
         def _update_mascot_widgets(self) -> None:
             try:
                 self.query_one("#composer-mascot", Static).update(
-                    render_inline_mascot(
-                        self.mascot_state,
+                    render_thinking_mascot(
+                        self._active_mascot_level(),
                         self.mascot_tick,
                         wink=self._mascot_winking(),
                     )
                 )
             except NoMatches:
                 pass
+            self._update_thinking_widget()
             self._update_hero_widget()
+
+        def _update_thinking_widget(self) -> None:
+            try:
+                button = self.query_one("#composer-thinking", ClickablePill)
+            except Exception:
+                return
+            info = self._thinking_state
+            enabled = bool(info.get("enabled", False))
+            display = str(info.get("display") or "off") if enabled else "off"
+            try:
+                button.update(render.render_thinking_button(display, enabled=enabled))
+                button.set_class(not enabled, "disabled")
+                auto = bool(info.get("auto", True))
+                note = str(info.get("note") or "")
+                wire = str(info.get("wire_label") or "-")
+                tooltip = (
+                    f"reasoning_effort={info.get('wire_effort') or '-'} · "
+                    f"{wire} · {'(auto) ' if auto else ''}{note}".strip(" ·")
+                )
+                button.tooltip = tooltip
+            except Exception:
+                pass
+
+        def _update_composer_widgets(self) -> None:
+            state = self.state
+            try:
+                lane = self.query_one("#composer-lane-pill", ClickablePill)
+                badge = render.composer_lane_badge(state)
+                is_plan = badge == "PLAN"
+                lane.set_class(is_plan, "plan")
+                lane.update(
+                    Text(
+                        f" {badge} ",
+                        style=(
+                            f"bold {render.BG} on {render.YELLOW}"
+                            if is_plan
+                            else f"bold {render.BG} on {render.ACCENT}"
+                        ),
+                    )
+                )
+                self.query_one("#composer-model-pill", ClickablePill).update(
+                    Text(f"{render._model_segment(state)} ▾", style=f"bold {render.TEXT}")
+                )
+                provider = str(state.provider or "").strip()
+                provider_widget = self.query_one(
+                    "#composer-provider-pill", ClickablePill
+                )
+                provider_widget.update(
+                    Text(provider or "provider tidak diketahui", style=render.MUTED)
+                )
+            except Exception:
+                pass
 
         def _tick_mascot(self) -> None:
             if self._unmounting or not self._widget_ready:
@@ -5782,17 +9084,6 @@ if _TEXTUAL_AVAILABLE:
                 ).text
 
         def _on_command_overlay_dismissed(self, _result: Any) -> None:
-            # /context and /usage never populate the legacy bottom panel; only
-            # clear the modal state so no duplicate render can linger.
-            if (
-                self.state.command_panel_open
-                and self.state.command_panel_kind in {"context", "usage"}
-            ):
-                self.state.command_panel_open = False
-                try:
-                    self._update_command_panel_widget()
-                except NoMatches:
-                    pass
             self._focus_composer()
 
         def _tick(self) -> None:
@@ -6322,23 +9613,37 @@ if _TEXTUAL_AVAILABLE:
             return width if width > 0 else 120
 
         def _update_command_panel_widget(self) -> None:
-            try:
-                slot = self.query_one("#command-panel-slot")
-                panel = self.query_one("#command-panel", Static)
-            except NoMatches:
-                return
+            # Legacy bottom #command-panel was removed in the v0.5 revamp.
+            return
+
+        def _maybe_refresh_thinking_for_model(self) -> None:
             state = self.state
-            modal_overlay_kind = state.command_panel_kind in {"context", "usage"}
-            if (
-                state.command_panel_open
-                and state.command_panel_text
-                and not modal_overlay_kind
-            ):
-                panel.update(render.render_command_panel(state))
-                slot.set_class(True, "has-panel")
-            else:
-                panel.update(Text(""))
-                slot.set_class(False, "has-panel")
+            key = (
+                str(state.session_id or ""),
+                str(state.model_id or ""),
+                str(state.provider or ""),
+                str(state.lane or ""),
+            )
+            if key == self._thinking_key:
+                return
+            if not all(key) or state.busy or self._thinking_refreshing:
+                return
+            self._thinking_key = key
+            self._thinking_refreshing = True
+            try:
+                info = self.worker.thinking_state() if self.worker is not None else {}
+            except Exception:
+                info = {}
+            finally:
+                self._thinking_refreshing = False
+            if isinstance(info, dict) and info:
+                self._thinking_state = dict(info)
+                enabled = bool(info.get("enabled", False))
+                self._thinking_level = (
+                    str(info.get("display") or "off") if enabled else "off"
+                )
+            self._update_thinking_widget()
+            self._update_mascot_widgets()
 
         def _update_notice_widget(self) -> None:
             try:
@@ -6351,13 +9656,10 @@ if _TEXTUAL_AVAILABLE:
             widget.set_class(bool(str(text).strip()), "has-notice")
 
         def close_command_panel(self) -> bool:
-            """Close the dedicated command panel (Esc); returns True if open."""
-            if not self.state.command_panel_open:
-                return False
-            self.state.command_panel_open = False
-            self._update_command_panel_widget()
-            self._focus_composer()
-            return True
+            """Legacy command panel is removed; nothing to close."""
+            if self.state.command_panel_open:
+                self.state.command_panel_open = False
+            return False
 
         def dismiss_transient_notice(self) -> bool:
             if not str(self.state.notice_text or "").strip():
@@ -6411,6 +9713,8 @@ if _TEXTUAL_AVAILABLE:
                     )
                 )
             self._update_mascot_widgets()
+            self._update_composer_widgets()
+            self._maybe_refresh_thinking_for_model()
             try:
                 self.query_one("#status-bar", StatusBar).update_state(
                     state,
@@ -6427,7 +9731,6 @@ if _TEXTUAL_AVAILABLE:
                         width=width,
                     )
                 )
-            self._update_command_panel_widget()
             self._update_notice_widget()
             self._update_palette_widget()
             self._render_plan_card()

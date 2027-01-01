@@ -84,6 +84,11 @@ COMMANDS: tuple[PaletteCommand, ...] = (
         "Mulai sesi baru dengan checkpoint Turn-1",
     ),
     PaletteCommand(
+        "/sessions",
+        "/sessions",
+        "Kelola sesi: filter, rename, hapus",
+    ),
+    PaletteCommand(
         "/explore",
         "/explore <pertanyaan>",
         "Eksplorasi read-only lewat subagent",
@@ -171,4 +176,5 @@ def is_exact_command_text(text: str) -> bool:
     if not stripped:
         return False
     first = stripped.split(None, 1)[0].lower()
-    return first in {command.name for command in COMMANDS}
+    aliases = {"/session", "/quit", "/feedback", "/daftar"}
+    return first in {command.name for command in COMMANDS} or first in aliases

@@ -231,9 +231,7 @@ def test_pilot_full_turn_streaming_mock_transport_and_scrubbed_secret(
             composer.value = "/usage 999"
             await pilot.press("enter")
             await _wait_until(
-                lambda: any(
-                    "Format: /usage" in e.text for e in app.state.transcript
-                ),
+                lambda: "Format: /usage" in app.state.notice_text,
                 pilot,
             )
             assert len(calls) == 1
@@ -423,8 +421,19 @@ def test_pilot_layout_switches_when_resized(tmp_path: Path) -> None:
             assert status_bar.size.height == 1
             compact_top = str(top_bar.render())
             assert len(compact_top.splitlines()) == 1
-            assert "9router:" in compact_top
-            assert "EXEC" in compact_top
+            assert "Δ DeltaHarness" in compact_top
+            assert "●" not in compact_top
+            assert "EXEC" not in compact_top
+            compact_strip = " ".join(
+                str(app.query_one(sel).render())
+                for sel in (
+                    "#composer-lane-pill",
+                    "#composer-model-pill",
+                    "#composer-provider-pill",
+                )
+            )
+            assert "9router" in compact_strip
+            assert "BUILD" in compact_strip
             compact_status = str(status_bar.render())
             assert len(compact_status.splitlines()) == 1
             assert "ctx " in compact_status
@@ -434,7 +443,7 @@ def test_pilot_layout_switches_when_resized(tmp_path: Path) -> None:
             assert app.query_one("#rail-pane").display is False
             assert app.query_one("#rail-strip").display is False
             assert len(str(top_bar.render()).splitlines()) == 1
-            assert "9router:" in str(top_bar.render())
+            assert "Δ DeltaHarness" in str(top_bar.render())
             assert len(str(status_bar.render()).splitlines()) == 1
             await pilot.resize_terminal(130, 30)
             await pilot.pause(0.2)
@@ -1637,9 +1646,9 @@ def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
             assert "/planner" in str(palette_widget.render())
             assert "SLASH COMMANDS" in str(palette_widget.render())
             assert "▸ /context" in str(palette_widget.render())
-            assert "... 10 perintah berikutnya" in str(palette_widget.render())
+            assert "... 11 perintah berikutnya" in str(palette_widget.render())
             # All listed commands are real commands (unique, start with '/').
-            assert len(palette_mod.COMMANDS) == 18
+            assert len(palette_mod.COMMANDS) == 19
             assert all(c.name.startswith("/") for c in app.palette_items)
             await pilot.press("c", "o")
             await pilot.pause(0.05)
@@ -1676,8 +1685,8 @@ def test_pilot_palette_slash_filter_complete_ctrl_p_and_escape(
             await pilot.press("ctrl+p")
             await pilot.pause(0.05)
             assert app.palette_visible is True
-            assert len(app.palette_items) == 18
-            assert "... 10 perintah berikutnya" in str(palette_widget.render())
+            assert len(app.palette_items) == 19
+            assert "... 11 perintah berikutnya" in str(palette_widget.render())
             await pilot.press("down")
             await pilot.pause(0.05)
             assert app.palette_index == 1
@@ -2082,32 +2091,30 @@ def test_pilot_planner_switch_updates_top_bar_badge(tmp_path: Path) -> None:
         async with app.run_test(size=(120, 30)) as pilot:
             await _wait_until(lambda: app.state.session_id == session_id, pilot)
             top_bar = app.query_one("#top-bar")
+            lane_pill = app.query_one("#composer-lane-pill")
             composer = app.query_one("#composer")
-            assert "EXEC" in str(top_bar.render())
+            assert "BUILD" in str(lane_pill.render())
+            assert "EXEC" not in str(top_bar.render())
             assert app.state.lane == "executor"
             composer.value = "/planner"
             await pilot.press("enter")
             await _wait_until(
                 lambda: app.state.lane == "planner"
-                and "PLAN" in str(top_bar.render()),
+                and "PLAN" in str(lane_pill.render()),
                 pilot,
             )
             await pilot.pause(0.1)
-            assert "Lane Planner aktif" in "\n".join(
-                e.text for e in app.state.transcript
-            )
+            assert "Lane Planner aktif" in app.state.notice_text
             assert calls == []
             composer.value = "/executor"
             await pilot.press("enter")
             await _wait_until(
                 lambda: app.state.lane == "executor"
-                and "EXEC" in str(top_bar.render()),
+                and "BUILD" in str(lane_pill.render()),
                 pilot,
             )
             await pilot.pause(0.1)
-            assert "Lane Executor aktif" in "\n".join(
-                e.text for e in app.state.transcript
-            )
+            assert "Lane Executor aktif" in app.state.notice_text
             assert calls == []
             composer.value = "/exit"
             await pilot.press("enter")
@@ -2148,8 +2155,9 @@ def test_pilot_design_layout_geometry_composer_and_footer(tmp_path: Path) -> Non
             top_text = str(top_bar.render())
             assert "Δ DeltaHarness" in top_text
             assert "v0.5" in top_text
-            assert "EXEC" in top_text
-            assert "9router:localhost:20128" in top_text
+            assert "EXEC" not in top_text
+            assert "●" not in top_text
+            assert "9router" not in top_text
             assert "\n" not in top_text
 
             assert app.query_one("#rail-pane").display is False
@@ -2168,21 +2176,37 @@ def test_pilot_design_layout_geometry_composer_and_footer(tmp_path: Path) -> Non
             assert "cache prefix" in footer_text
 
             # Composer-wrap is inset 2 columns with round border, prompt ›,
-            # composer, right mascot badge, and hint row.
+            # composer, right-side thinking button + 4-line mascot, bottom
+            # strip [BUILD] model/provider.
             assert composer_wrap.region.x == 2
             assert composer_wrap.region.width == 130
-            assert composer_wrap.region.height >= 4
+            assert composer_wrap.region.height >= 6
             assert str(composer_prompt.render()).strip() == "›"
             assert composer.region.width > 40
             assert composer.display is True
             assert mascot.display is True
             mascot_text = str(mascot.render())
+            assert len(mascot_text.splitlines()) == 4
             assert any(glyph in mascot_text for glyph in ("●", "▐", "▼"))
             hint_text = str(hint.render())
-            assert "enter kirim" in hint_text
-            assert "/ commands" in hint_text
-            assert "ctrl+b sidebar" in hint_text
-            assert "esc overlay" in hint_text
+            assert hint_text == ""
+            strip = app.query_one("#composer-strip")
+            strip_text = " ".join(
+                str(widget.render())
+                for widget in (
+                    app.query_one("#composer-lane-pill"),
+                    app.query_one("#composer-model-pill"),
+                    app.query_one("#composer-provider-pill"),
+                )
+            )
+            assert "BUILD" in strip_text
+            assert "test-executor" in strip_text
+            assert "9router" in strip_text
+            thinking = app.query_one("#composer-thinking")
+            assert "✦" in str(thinking.render())
+            assert thinking.region.x < mascot.region.x
+            assert mascot.region.width >= 10
+            assert mascot.region.height == 4
 
             assert status_bar.region.y == 33
             assert status_bar.region.height == 1
@@ -2193,6 +2217,9 @@ def test_pilot_design_layout_geometry_composer_and_footer(tmp_path: Path) -> Non
             assert "est " in status_text
             assert "vault " in status_text
             assert "S-pilot-geometry" in status_text
+            assert "⚙ Settings" in status_text
+            settings_pill = app.query_one("#status-settings")
+            assert settings_pill.region.x + settings_pill.region.width >= 132
 
             # Ctrl+B opens the slim inspector (width 28) and shrinks transcript.
             await pilot.press("ctrl+b")

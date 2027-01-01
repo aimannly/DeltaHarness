@@ -514,3 +514,31 @@ def test_immediate_transaction_blocks_second_writer(tmp_path) -> None:
     finally:
         first.close()
         second.close()
+
+def test_session_title_rename_and_delete_helpers(tmp_path) -> None:
+    path = tmp_path / "ledger.db"
+    db.init_ledger_db(path)
+    conn = db.connect(path)
+    try:
+        db.insert_session(
+            conn,
+            session_id="S-ren",
+            pinned_prefix_hash="hash",
+            title="Initial title",
+        )
+        row = conn.execute(
+            "SELECT title FROM sessions WHERE session_id = 'S-ren'"
+        ).fetchone()
+        assert row[0] == "Initial title"
+        assert db.rename_session(conn, "S-ren", "  New title  ") is True
+        assert conn.execute(
+            "SELECT title FROM sessions WHERE session_id = 'S-ren'"
+        ).fetchone()[0] == "New title"
+        assert db.rename_session(conn, "S-missing", "x") is False
+        assert db.delete_session(conn, "S-ren") is True
+        assert db.delete_session(conn, "S-ren") is False
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE session_id = 'S-ren'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()

@@ -495,7 +495,8 @@ def test_pilot_preferences_modal_saves_theme_to_active_config(
             assert "Tema dipilih: light" in info
             await pilot.click(app.screen.query_one("#prefs-save", Button))
             await _wait_until(
-                lambda: any(
+                lambda: "Preferensi TUI disimpan" in app.state.notice_text
+                or any(
                     "Preferensi TUI disimpan" in e.text
                     for e in app.state.transcript
                 ),
@@ -565,7 +566,7 @@ def test_pilot_model_picker_lists_and_switches_model(tmp_path: Path) -> None:
 
 def test_pilot_session_picker_lists_and_switches_sessions(tmp_path: Path) -> None:
     from textual.widgets import Input, RichLog, Static
-    from delta_harness.tui.app import PickerModal
+    from delta_harness.tui.app import SessionPickerModal
 
     config = load_config(CONFIG_PATH)
     ws = tmp_path / "ws"
@@ -642,7 +643,7 @@ def test_pilot_session_picker_lists_and_switches_sessions(tmp_path: Path) -> Non
             await pilot.pause(0.2)
             await pilot.press("ctrl+s")
             await pilot.pause(0.15)
-            assert isinstance(app.screen, PickerModal)
+            assert isinstance(app.screen, SessionPickerModal)
             listed = str(app.screen.query_one("#picker-results", Static).render())
             assert "PILIH SESI" in listed
             assert "S-old-session" in listed
