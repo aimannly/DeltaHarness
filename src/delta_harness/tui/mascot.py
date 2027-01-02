@@ -12,6 +12,7 @@ States:
 
 from __future__ import annotations
 
+from rich.cells import cell_len
 from rich.text import Text
 
 __all__ = [
@@ -39,6 +40,14 @@ LAPTOP_GLOW_B = "#6ec89b"   # screen glow frame B (mint)
 MASCOT_STATES = ("idle", "thinking", "working", "done")
 THINKING_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
 _MAX_FLASH = "#e6f7ff"
+_FRAME_WIDTH = 11
+
+
+def _padded_row(row: Text) -> Text:
+    width = cell_len(row.plain)
+    if width < _FRAME_WIDTH:
+        row.append(" " * (_FRAME_WIDTH - width))
+    return row
 
 
 def _render_pixel_penguin(
@@ -57,55 +66,67 @@ def _render_pixel_penguin(
     accent: str = MASCOT_ACCENT,
 ) -> Text:
     """Render a 4-line animated penguin wearing a terracotta & snow beanie."""
-    out = Text()
+    rows: list[Text] = []
 
     # Row 0: pom-pom on top of beanie (bobs slightly with pom_offset) + sparkle
+    row0 = Text()
     left_pad = max(0, 4 + int(pom_offset))
     right_pad = max(0, 7 - left_pad)
-    out.append(" " * left_pad)
-    out.append("●", style=SNOW)
-    out.append(" " * right_pad)
-    out.append(spark, style=SPARK if spark.strip() else "")
-    out.append("\n")
+    row0.append(" " * left_pad)
+    row0.append("●", style=SNOW)
+    row0.append(" " * right_pad)
+    row0.append(spark, style=SPARK if spark.strip() else "")
+    rows.append(row0)
 
     # Row 1: snow-trimmed terracotta beanie
-    out.append("  ")
-    out.append("█", style=SNOW)
-    out.append("███", style=accent)
-    out.append("█", style=SNOW)
-    out.append("  ")
-    out.append("\n")
+    row1 = Text()
+    row1.append("  ")
+    row1.append("█", style=SNOW)
+    row1.append("███", style=accent)
+    row1.append("█", style=SNOW)
+    row1.append("  ")
+    rows.append(row1)
 
     # Row 2: wings + white face + eyes + amber beak
-    out.append(" ")
-    out.append(wing_l, style=BODY)
-    out.append("█", style=BODY)
-    out.append(eye_l, style=f"bold {EYE} on {SNOW}")
-    out.append("▼", style=f"bold {BEAK} on {SNOW}")
-    out.append(eye_r, style=f"bold {EYE} on {SNOW}")
-    out.append("█", style=BODY)
-    out.append(wing_r, style=BODY)
-    out.append(" \n")
+    row2 = Text()
+    row2.append(" ")
+    row2.append(wing_l, style=BODY)
+    row2.append("█", style=BODY)
+    row2.append(eye_l, style=f"bold {EYE} on {SNOW}")
+    row2.append("▼", style=f"bold {BEAK} on {SNOW}")
+    row2.append(eye_r, style=f"bold {EYE} on {SNOW}")
+    row2.append("█", style=BODY)
+    row2.append(wing_r, style=BODY)
+    row2.append(" ")
+    rows.append(row2)
 
     # Row 3: either cute waddling feet OR glowing mini laptop typing animation
+    row3 = Text()
     if laptop:
-        out.append(" ")
-        out.append("▀", style=BODY)
-        out.append("▄" if tap_left else " ", style=BEAK)
-        out.append("▐", style=LAPTOP_CASE)
-        out.append("▓▓", style=laptop_glow)
-        out.append("▌", style=LAPTOP_CASE)
-        out.append(" " if tap_left else "▄", style=BEAK)
-        out.append("▀", style=BODY)
-        out.append(" ")
+        row3.append(" ")
+        row3.append("▀", style=BODY)
+        row3.append("▄" if tap_left else " ", style=BEAK)
+        row3.append("▐", style=LAPTOP_CASE)
+        row3.append("▓▓", style=laptop_glow)
+        row3.append("▌", style=LAPTOP_CASE)
+        row3.append(" " if tap_left else "▄", style=BEAK)
+        row3.append("▀", style=BODY)
+        row3.append(" ")
     else:
-        out.append("  ")
-        out.append("▀", style=BODY)
-        out.append(feet_l, style=BEAK)
-        out.append("█", style=SNOW)
-        out.append(feet_r, style=BEAK)
-        out.append("▀", style=BODY)
-        out.append("  ")
+        row3.append("  ")
+        row3.append("▀", style=BODY)
+        row3.append(feet_l, style=BEAK)
+        row3.append("█", style=SNOW)
+        row3.append(feet_r, style=BEAK)
+        row3.append("▀", style=BODY)
+        row3.append("  ")
+    rows.append(row3)
+
+    out = Text()
+    for index, row in enumerate(rows):
+        if index:
+            out.append("\n")
+        out.append_text(_padded_row(row))
     return out
 
 

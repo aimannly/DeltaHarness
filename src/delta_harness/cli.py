@@ -6136,7 +6136,7 @@ _INIT_CONFIG_TEMPLATE = '''{
   "runtime": {
     "default_mode": "coding",
     "approval_policy": "workspace_auto",
-    "global_usage_db": "D:/.delta_harness/global_usage.db",
+    "global_usage_db": null,
     "max_concurrent_subagents": 3,
     "max_retries": 2,
     "retry_backoff_sec": 0.5,

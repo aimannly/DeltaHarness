@@ -135,6 +135,7 @@ _DYNAMIC_PATH_CTOR_RE = re.compile(
     r"\[\s*char\s*\]|getenvironmentvariable)"
 )
 _WILDCARD_TOKEN_RE = re.compile(r"[*?]")
+_WINDOWS_ENV_VAR_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")
 _FILE_ENUMERATION_RE = re.compile(
     r"(?ix)\b(?:get-childitem|gci|dir|ls)\b"
 )
@@ -706,7 +707,7 @@ def _shell_file_pipeline_uses_verified_dollar_underscore(
             if _DOLLAR_UNDERSCORE_PROPERTY_RE.match(candidate_token) is not None:
                 continue
             return False
-        if "%" in candidate_token or any(
+        if _WINDOWS_ENV_VAR_RE.search(candidate_token) or any(
             marker in candidate_token
             for marker in ("$env:", "$(", "${", "`")
         ):
@@ -867,7 +868,7 @@ def _validate_shell_paths_and_secrets(
                 token.startswith(("-", "/"))
                 or _WILDCARD_TOKEN_RE.search(token)
                 or "$" in token
-                or "%" in token
+                or _WINDOWS_ENV_VAR_RE.search(token) is not None
             ):
                 continue
             if _FILE_OPERATION_RE.search(guard_view):
@@ -888,7 +889,12 @@ def _validate_shell_paths_and_secrets(
                 except OSError:
                     pass
             continue
-        if token.startswith(("$", "%")) or "$env:" in lowered or "%" in token or "$(" in token:
+        if (
+            token.startswith("$")
+            or "$env:" in lowered
+            or _WINDOWS_ENV_VAR_RE.search(token) is not None
+            or "$(" in token
+        ):
             raise ToolDenied(
                 "shell path denied (unknown_path_variable): "
                 f"cannot verify dynamic path {token}",
@@ -900,12 +906,22 @@ def _validate_shell_paths_and_secrets(
                 f"shell path denied (invalid_path:{invalid}): {token}",
                 code="path_denied",
             )
-        if token.startswith("~"):
-            candidate = Path(os.path.expanduser(token))
-        elif Path(token).is_absolute() or _DRIVE_RE.match(token):
-            candidate = Path(token)
+        platform_token = (
+            token if os.name == "nt" else token.replace("\\", "/")
+        )
+        if platform_token.startswith("~"):
+            candidate = Path(os.path.expanduser(platform_token))
+        elif _DRIVE_RE.match(platform_token):
+            if os.name != "nt":
+                raise ToolDenied(
+                    f"shell path denied (outside_workspace): {token}",
+                    code="path_denied",
+                )
+            candidate = Path(platform_token)
+        elif Path(platform_token).is_absolute():
+            candidate = Path(platform_token)
         else:
-            candidate = root / token
+            candidate = root / platform_token
         if not _is_within_workspace(candidate, root):
             raise ToolDenied(
                 f"shell path denied (outside_workspace): {token}",

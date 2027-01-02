@@ -138,6 +138,49 @@ def _scrub(vault: LocalTokenVault, text: Any) -> ScrubbedText:
     return vault.scrub(str(text))
 
 
+def _fit_picker_text(value: Any, width: int) -> Any:
+    """Keep every picker line single-line so click row mapping stays exact."""
+    try:
+        from rich.text import Text as RichText
+    except Exception:
+        return value
+    if not isinstance(value, RichText):
+        return value
+    limit = max(8, int(width))
+    out = RichText(no_wrap=True)
+    for index, line in enumerate(value.split("\n")):
+        if index:
+            out.append("\n")
+        clipped = line.copy()
+        if clipped.cell_len > limit:
+            clipped.truncate(limit, overflow="crop")
+        out.append_text(clipped)
+    return out
+
+
+def _picker_content_width(owner: Any) -> int:
+    width = 0
+    for selector in ("#picker-results", "#picker-scroll"):
+        try:
+            widget = owner.query_one(selector)
+        except Exception:
+            continue
+        for attr in ("content_region", "region"):
+            region = getattr(widget, attr, None)
+            candidate = int(getattr(region, "width", 0) or 0)
+            if candidate > 0:
+                width = candidate
+                break
+        if width > 0:
+            break
+    if width <= 0:
+        try:
+            width = max(8, int(owner.app.size.width) - 6)
+        except Exception:
+            width = 72
+    return max(8, width - 1)
+
+
 def _parse_usage_days(text: str) -> int | None:
     parts = text.split()
     days = 1
@@ -1020,51 +1063,74 @@ class _SessionWorker:
         except Exception:
             return []
 
-    def decide_learning(self, learning_id: str, action: str) -> str:
-        """Approve/reject one learning on the worker thread (scrubbed result)."""
+    def decide_learning(self, learning_id: str, action: str) -> dict[str, Any]:
+        """Approve/reject one learning on the worker thread (scrubbed result).
 
-        def run() -> str:
+        Returns ``{"ok": bool, "status": str, "message": str}`` so the TUI can
+        only mutate local row state after the backend actually committed.
+        """
+
+        def run() -> dict[str, Any]:
             session = self.session
             if session is None:
-                return "Session belum siap."
+                return {
+                    "ok": False,
+                    "status": "",
+                    "message": "Session belum siap.",
+                }
             vault = session.vault
             clean = str(learning_id or "").strip()
             act = str(action or "").strip().lower()
+            ok = False
+            status = ""
             try:
                 store = session.memory_store
                 if act == "approve":
                     result = store.approve(clean)
-                    try:
-                        session._refresh_jit_store()
-                    except Exception:
-                        pass
-                    text = f"Learnings {clean}: {result.get('tier_status')}"
+                    status = str(result.get("tier_status") or "")
+                    ok = True
+                    text = f"Learnings {clean}: {status}"
                 elif act == "reject":
                     result = store.reject(clean)
+                    status = str(result.get("tier_status") or "")
+                    ok = True
+                    text = f"Learnings {clean}: {status}"
+                else:
+                    text = f"Learnings: aksi tidak dikenal {action!r}"
+                if ok:
                     try:
                         session._refresh_jit_store()
                     except Exception:
                         pass
-                    text = f"Learnings {clean}: {result.get('tier_status')}"
-                else:
-                    text = f"Learnings: aksi tidak dikenal {action!r}"
             except Exception as exc:
                 text = f"Learnings: {exc}"
             text = vault.scrub(text).text
             try:
-                session._emit_warning_event(text, source="learnings", level="warning", transient=True)
+                session._emit_warning_event(
+                    text,
+                    source="learnings",
+                    level="warning",
+                    transient=True,
+                )
             except Exception:
                 pass
             try:
                 session._emit_session_info_event()
             except Exception:
                 pass
-            return text
+            return {"ok": ok, "status": status, "message": text}
 
         try:
-            return str(self._call(run))
+            raw = self._call(run)
         except Exception as exc:
-            return f"Learnings: {exc}"
+            return {"ok": False, "status": "", "message": f"Learnings: {exc}"}
+        if isinstance(raw, dict):
+            return {
+                "ok": bool(raw.get("ok")),
+                "status": str(raw.get("status") or ""),
+                "message": str(raw.get("message") or ""),
+            }
+        return {"ok": False, "status": "", "message": str(raw)}
 
     def start_new_session(self) -> str:
         """Run /new on the worker loop and return the new session id."""
@@ -1480,13 +1546,6 @@ if _TEXTUAL_AVAILABLE:
             self.refresh()
 
         def _dispatch_column(self, col: int) -> bool:
-            del col
-            return False
-
-        def on_click(self, event: Any) -> None:
-            event.stop()
-
-        def _dispatch_column(self, col: int) -> bool:
             for adjusted in (col, col + 2):
                 for start, end, kind in self._segment_spans:
                     if start <= adjusted < end:
@@ -1634,65 +1693,6 @@ if _TEXTUAL_AVAILABLE:
             if self._dispatch_column(col):
                 event.stop()
 
-    class HintBar(Horizontal):
-        """Clickable composer hint chips."""
-
-        def __init__(self, *, id: str | None = None) -> None:
-            super().__init__(id=id)
-            self._summary = render.render_composer_hint()
-
-        def compose(self) -> ComposeResult:  # type: ignore[valid-type]
-            yield Static(Text("enter kirim", style=render.DIM), classes="hint-static", markup=False)
-            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
-            yield ClickablePill(
-                Text("/ commands", style=f"bold {render.ACCENT}"),
-                id="hint-commands",
-                classes="hint-chip",
-                action="hint_commands",
-            )
-            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
-            yield ClickablePill(
-                Text("ctrl+b sidebar", style=render.MUTED),
-                id="hint-sidebar",
-                classes="hint-chip",
-                action="hint_sidebar",
-            )
-            yield Static(Text("  ·  ", style=render.DIM), classes="hint-static", markup=False)
-            yield ClickablePill(
-                Text("esc overlay", style=render.MUTED),
-                id="hint-esc",
-                classes="hint-chip",
-                action="hint_esc",
-            )
-
-        def render(self) -> Any:
-            plain = self._summary.plain if isinstance(self._summary, Text) else str(self._summary)
-            return Text(plain, style=f"{render.COMPOSER_BG} on {render.COMPOSER_BG}")
-
-        def on_click(self, event: Any) -> None:
-            try:
-                col = int(event.screen_x) - int(self.content_region.x)
-                line = str(render.render_composer_hint().plain)
-            except Exception:
-                return
-            for adjusted in (col, col + 2):
-                for token, kind in (
-                    ("/ commands", "hint_commands"),
-                    ("ctrl+b sidebar", "hint_sidebar"),
-                    ("esc overlay", "hint_esc"),
-                ):
-                    start = line.find(token)
-                    if start >= 0 and start <= adjusted < start + len(token):
-                        try:
-                            app = self.app
-                        except Exception:
-                            return
-                        handler = getattr(app, "handle_pill_action", None)
-                        if callable(handler):
-                            handler(kind, None)
-                        event.stop()
-                        return
-
     class FooterBar(Horizontal):
         """Calm transcript footer line with compact, clickable hints."""
 
@@ -1738,6 +1738,8 @@ if _TEXTUAL_AVAILABLE:
                 ("/ commands", "hint_commands"),
                 ("ctrl+b sidebar", "hint_sidebar"),
                 ("esc overlay", "hint_esc"),
+                ("ctrl+b", "hint_sidebar"),
+                ("esc", "hint_esc"),
             ):
                 start = line.find(token)
                 if start >= 0 and start <= col < start + len(token):
@@ -1815,23 +1817,9 @@ if _TEXTUAL_AVAILABLE:
             return Text(plain, style=f"{render.BG} on {render.BG}")
 
         def on_click(self, event: Any) -> None:
-            # Tolerate a click on the header row (border-offset clicks) by
-            # activating the first visible command row.
-            try:
-                app = self.app
-            except Exception:
-                return
-            for slot in range(self._max_items):
-                try:
-                    row = self.query_one(f"#palette-row-{slot}", PaletteRow)
-                except Exception:
-                    continue
-                if row.display and row.command is not None:
-                    handler = getattr(app, "activate_palette_command", None)
-                    if callable(handler):
-                        handler(row.command)
-                    event.stop()
-                    return
+            # Clicks outside a PaletteRow (header, ...more, empty area) do not
+            # execute any command; only PaletteRow.on_click activates a row.
+            return
 
         def update_palette(
             self,
@@ -1907,41 +1895,13 @@ if _TEXTUAL_AVAILABLE:
             self.refresh()
 
     class HeroPanel(Static):
-        """Welcome hero: mascot click winks/bounces; hint chips stay clickable."""
+        """Welcome hero: click winks/bounces; compact 2-line welcome card."""
 
         def on_click(self, event: Any) -> None:
             event.stop()
-            action = ""
-            try:
-                offset = event.get_content_offset(self)
-            except Exception:
-                offset = None
-            if offset is not None and int(offset.y) == 3:
-                try:
-                    rendered = self.render()
-                    plain = str(getattr(rendered, "plain", rendered))
-                    lines = plain.splitlines()
-                    line = lines[3] if len(lines) > 3 else ""
-                    col = int(offset.x)
-                    for token, kind in (
-                        ("/ commands", "hint_commands"),
-                        ("ctrl+b sidebar", "hint_sidebar"),
-                        ("esc overlay", "hint_esc"),
-                    ):
-                        start = line.find(token)
-                        if start >= 0 and start <= col < start + len(token):
-                            action = kind
-                            break
-                except Exception:
-                    action = ""
             try:
                 app = self.app
             except Exception:
-                return
-            if action:
-                handler = getattr(app, "handle_pill_action", None)
-                if callable(handler):
-                    handler(action, None)
                 return
             handler = getattr(app, "handle_mascot_click", None)
             if callable(handler):
@@ -2527,23 +2487,16 @@ if _TEXTUAL_AVAILABLE:
                 index = int(raw)
                 if 1 <= index <= len(self.choices):
                     chosen = str(self.choices[index - 1].get("name") or "")
-            else:
+            if not chosen:
                 for choice in self.choices:
                     if str(choice.get("name") or "").lower() == raw.lower():
                         chosen = str(choice.get("name") or "")
                         break
-                if not chosen and len(self._filtered) == 1:
-                    chosen = str(self._filtered[0].get("name") or "")
-                if not chosen and self._filtered:
-                    match = next(
-                        (
-                            str(choice.get("name") or "")
-                            for choice in self._filtered
-                            if str(choice.get("name") or "").lower().startswith(raw.lower())
-                        ),
-                        "",
-                    )
-                    chosen = match
+            if not chosen and self._filtered:
+                index = max(0, min(self._selected, len(self._filtered) - 1))
+                chosen = str(
+                    self._filtered[index].get("name") or ""
+                )
             if not chosen:
                 error.update(
                     f"Provider {raw!r} not found; pick a row or refine the filter."
@@ -3137,9 +3090,17 @@ if _TEXTUAL_AVAILABLE:
         def on_mount(self) -> None:
             self._refresh()
             try:
+                self.call_after_refresh(self._refresh)
+            except Exception:
+                pass
+            try:
                 self.query_one("#picker-input", Input).focus()
             except Exception:
                 pass
+
+        def on_resize(self, event: Any) -> None:
+            del event
+            self._refresh()
 
         def _refresh(self) -> None:
             self._filtered = self._filter(self._query)
@@ -3151,11 +3112,14 @@ if _TEXTUAL_AVAILABLE:
                 self._selected = 0
             try:
                 self.query_one("#picker-results", Static).update(
-                    render.render_picker(
-                        self._title,
-                        self._filtered,
-                        self._selected,
-                        self._query,
+                    _fit_picker_text(
+                        render.render_picker(
+                            self._title,
+                            self._filtered,
+                            self._selected,
+                            self._query,
+                        ),
+                        _picker_content_width(self),
                     )
                 )
             except Exception:
@@ -3219,9 +3183,17 @@ if _TEXTUAL_AVAILABLE:
             try:
                 results = self.query_one("#picker-results", Static)
                 scroll = self.query_one("#picker-scroll", VerticalScroll)
+                region = results.region
+                sx = int(event.screen_x)
+                sy = int(event.screen_y)
+                if not (
+                    int(region.x) <= sx < int(region.x + region.width)
+                    and int(region.y) <= sy < int(region.y + region.height)
+                ):
+                    return
                 line = int(
-                    int(event.screen_y)
-                    - int(results.region.y)
+                    sy
+                    - int(region.y)
                     + int(float(getattr(scroll, "scroll_y", 0) or 0))
                 )
             except Exception:
@@ -3531,6 +3503,7 @@ if _TEXTUAL_AVAILABLE:
 
         BINDINGS = [
             Binding("escape", "cancel", "Cancel", priority=True),
+            Binding("enter", "accept", show=False, priority=True),
             Binding("up", "prev", show=False, priority=True),
             Binding("down", "next", show=False, priority=True),
         ]
@@ -3554,6 +3527,14 @@ if _TEXTUAL_AVAILABLE:
             self.note = str(note or "")
             self.model_label = str(model_label or "")
             self.source = str(source or "")
+            if self.enabled and self.levels:
+                self._selected_level = (
+                    self.current
+                    if self.current in self.levels
+                    else self.levels[0]
+                )
+            else:
+                self._selected_level = self.current
 
         def _subtext(self) -> str:
             if not self.enabled:
@@ -3598,9 +3579,7 @@ if _TEXTUAL_AVAILABLE:
                         )
                     else:
                         for level in self.levels:
-                            selected = level == self.current
-                            if self.current == "auto" and not selected:
-                                pass
+                            selected = level == self._selected_level
                             yield Button(
                                 f"{'▸ ' if selected else '  '}{level}",
                                 id=f"thinking-level-{level}",
@@ -3623,31 +3602,49 @@ if _TEXTUAL_AVAILABLE:
             if level in self.levels:
                 self.dismiss(level)
 
+        def _refresh_levels(self) -> None:
+            for level in self.levels:
+                try:
+                    button = self.query_one(
+                        f"#thinking-level-{level}", Button
+                    )
+                    active = level == self._selected_level
+                    button.label = f"{'▸ ' if active else '  '}{level}"
+                    button.set_class(active, "active")
+                except Exception:
+                    pass
+
+        def action_accept(self) -> None:
+            if not self.enabled:
+                self.dismiss(None)
+                return
+            self._pick(self._selected_level)
+
         def on_button_pressed(self, event: Any) -> None:
             event.stop()
             button_id = str(getattr(event.button, "id", "") or "")
             if button_id.startswith("thinking-level-"):
                 self._pick(button_id[len("thinking-level-") :])
-            elif button_id == "thinking-cancel":
-                self.dismiss(None)
 
         def action_prev(self) -> None:
             if not self.enabled or not self.levels:
                 return
             try:
-                index = self.levels.index(self.current)
+                index = self.levels.index(self._selected_level)
             except ValueError:
                 index = 0
-            self._pick(self.levels[(index - 1) % len(self.levels)])
+            self._selected_level = self.levels[(index - 1) % len(self.levels)]
+            self._refresh_levels()
 
         def action_next(self) -> None:
             if not self.enabled or not self.levels:
                 return
             try:
-                index = self.levels.index(self.current)
+                index = self.levels.index(self._selected_level)
             except ValueError:
                 index = -1
-            self._pick(self.levels[(index + 1) % len(self.levels)])
+            self._selected_level = self.levels[(index + 1) % len(self.levels)]
+            self._refresh_levels()
 
         def action_cancel(self) -> None:
             self.dismiss(None)
@@ -3667,6 +3664,48 @@ if _TEXTUAL_AVAILABLE:
 
         def _pending_count(self) -> int:
             return sum(1 for row in self.rows if row.get("status") == "proposed")
+
+        def _refresh_header(self) -> None:
+            try:
+                self.query_one("#learnings-header", Static).update(
+                    Text.assemble(
+                        ("Δ ", f"bold {render.ACCENT}"),
+                        ("Auto-Learnings", f"bold {render.TEXT}"),
+                        (
+                            f"  /learnings · {self._pending_count()} pending approval",
+                            render.DIM,
+                        ),
+                    )
+                )
+            except Exception:
+                pass
+
+        def _header_text(self, row: dict[str, Any]) -> Text:
+            status = str(row.get("status") or "")
+            scope = str(row.get("scope") or "").strip()
+            text = Text()
+            learning_id = str(row.get("learning_id") or "")
+            text.append(f"{learning_id} ", style=f"bold {render.TEXT}")
+            text.append(
+                f"[{row.get('category') or ''}]", style=render.ACCENT
+            )
+            text.append(
+                f"  {int(row.get('hits') or 0)} hits", style=render.MUTED
+            )
+            if status:
+                status_style = (
+                    render.YELLOW
+                    if status == "proposed"
+                    else (
+                        render.GREEN
+                        if status in {"hot_md", "graduated_tier0"}
+                        else render.MUTED
+                    )
+                )
+                text.append(f"  · {status}", style=status_style)
+            if scope:
+                text.append(f"  · {scope}", style=render.DIM)
+            return text
 
         def compose(self) -> ComposeResult:  # type: ignore[valid-type]
             with Container(id="learnings-card"):
@@ -3715,20 +3754,11 @@ if _TEXTUAL_AVAILABLE:
             rule = str(row.get("rule_line") or "").strip()
             scope = str(row.get("scope") or "").strip()
             with Vertical(classes="learning-card", id=f"learning-card-{index}"):
-                header = Text()
-                header.append(f"{learning_id} ", style=f"bold {render.TEXT}")
-                header.append(f"[{category}]", style=render.ACCENT)
-                header.append(f"  {hits} hits", style=render.MUTED)
-                if status:
-                    status_style = (
-                        render.YELLOW
-                        if status == "proposed"
-                        else (render.GREEN if status in {"hot_md", "graduated_tier0"} else render.MUTED)
-                    )
-                    header.append(f"  · {status}", style=status_style)
-                if scope:
-                    header.append(f"  · {scope}", style=render.DIM)
-                yield Static(header, classes="learning-card-header", markup=False)
+                yield Static(
+                    self._header_text(row),
+                    classes="learning-card-header",
+                    markup=False,
+                )
                 yield Static(
                     Text(rule or "(no rule text)", style=render.TEXT),
                     classes="learning-card-rule",
@@ -3778,31 +3808,12 @@ if _TEXTUAL_AVAILABLE:
                         pass
                     try:
                         header = card.query_one(".learning-card-header", Static)
-                        text = Text()
-                        learning_id = str(row.get("learning_id") or "")
-                        text.append(f"{learning_id} ", style=f"bold {render.TEXT}")
-                        text.append(
-                            f"[{row.get('category') or ''}]", style=render.ACCENT
-                        )
-                        text.append(
-                            f"  {int(row.get('hits') or 0)} hits", style=render.MUTED
-                        )
-                        if status:
-                            status_style = (
-                                render.YELLOW
-                                if status == "proposed"
-                                else (
-                                    render.GREEN
-                                    if status in {"hot_md", "graduated_tier0"}
-                                    else render.MUTED
-                                )
-                            )
-                            text.append(f"  · {status}", style=status_style)
-                        header.update(text)
+                        header.update(self._header_text(row))
                     except Exception:
                         pass
             except Exception:
                 pass
+            self._refresh_header()
 
         def _decide(self, index: int, action: str) -> None:
             if index < 0 or index >= len(self.rows):
@@ -3814,20 +3825,67 @@ if _TEXTUAL_AVAILABLE:
             except Exception:
                 return
             worker = getattr(app, "worker", None)
+            ok = False
+            status = ""
             result = ""
             if worker is not None:
                 try:
-                    result = worker.decide_learning(learning_id, action)
+                    raw = worker.decide_learning(learning_id, action)
                 except Exception as exc:
-                    result = f"Learnings: {exc}"
-            if action == "approve":
-                row["status"] = "hot_md"
-            elif action == "reject":
-                row["status"] = "rejected"
+                    raw = {
+                        "ok": False,
+                        "status": "",
+                        "message": f"Learnings: {exc}",
+                    }
+                if isinstance(raw, dict):
+                    ok = bool(raw.get("ok"))
+                    status = str(raw.get("status") or "")
+                    result = str(raw.get("message") or "")
+                else:
+                    result = str(raw or "")
+                    text = result.strip()
+                    prefix = f"Learnings {learning_id}:"
+                    if text.startswith(prefix):
+                        status = text[len(prefix) :].strip()
+                        ok = bool(status)
+                    elif (
+                        text
+                        and not text.startswith("Learnings:")
+                        and text != "Session belum siap."
+                        and not any(
+                            marker in text.lower()
+                            for marker in (
+                                "error",
+                                "gagal",
+                                "not found",
+                                "tidak dikenal",
+                                "belum siap",
+                                "exception",
+                            )
+                        )
+                    ):
+                        ok = True
+            if ok:
+                if status:
+                    row["status"] = status
+                elif action == "approve":
+                    row["status"] = "hot_md"
+                elif action == "reject":
+                    row["status"] = "rejected"
             self._refresh_list()
             try:
                 detail = self.query_one("#learnings-detail", Static)
-                detail.update(Text(result or f"{learning_id}: {row.get('status')}", style=render.GREEN if action == "approve" else render.MUTED))
+                style = (
+                    render.GREEN
+                    if ok and action == "approve"
+                    else (render.RED if not ok else render.MUTED)
+                )
+                detail.update(
+                    Text(
+                        result or f"{learning_id}: {row.get('status')}",
+                        style=style,
+                    )
+                )
             except Exception:
                 pass
             try:
@@ -4001,9 +4059,17 @@ if _TEXTUAL_AVAILABLE:
                 pass
             self._refresh()
             try:
+                self.call_after_refresh(self._refresh)
+            except Exception:
+                pass
+            try:
                 self.query_one("#picker-input", Input).focus()
             except Exception:
                 pass
+
+        def on_resize(self, event: Any) -> None:
+            del event
+            self._refresh()
 
         def _refresh(self) -> None:
             self._filtered = self._filter(self._query)
@@ -4013,11 +4079,14 @@ if _TEXTUAL_AVAILABLE:
                 self._selected = 0
             try:
                 self.query_one("#picker-results", Static).update(
-                    render.render_picker(
-                        "Pilih sesi",
-                        self._filtered,
-                        self._selected,
-                        self._query,
+                    _fit_picker_text(
+                        render.render_picker(
+                            "Pilih sesi",
+                            self._filtered,
+                            self._selected,
+                            self._query,
+                        ),
+                        _picker_content_width(self),
                     )
                 )
             except Exception:
@@ -4065,12 +4134,29 @@ if _TEXTUAL_AVAILABLE:
             elif input_id == "picker-input":
                 self.action_accept()
 
+        def check_action(
+            self, action: str, parameters: tuple[object, ...]
+        ) -> bool | None:
+            if self._mode == "rename" and action in {"delete", "prev", "next"}:
+                return False
+            return super().check_action(action, parameters)
+
         def action_prev(self) -> None:
+            if self._mode == "rename":
+                return
+            if self._mode == "delete":
+                self._mode = "list"
+                self._pending_id = ""
             if self._filtered:
                 self._selected = (self._selected - 1) % len(self._filtered)
                 self._refresh()
 
         def action_next(self) -> None:
+            if self._mode == "rename":
+                return
+            if self._mode == "delete":
+                self._mode = "list"
+                self._pending_id = ""
             if self._filtered:
                 self._selected = (self._selected + 1) % len(self._filtered)
                 self._refresh()
@@ -4183,11 +4269,15 @@ if _TEXTUAL_AVAILABLE:
                     ok = bool(worker.delete_session(sid))
             except Exception:
                 ok = False
-            self._items = [
-                row
-                for row in self._items
-                if str(row.get("label") or "") != sid
-            ]
+            if ok:
+                self._items = [
+                    row
+                    for row in self._items
+                    if str(row.get("label") or "") != sid
+                ]
+                self._selected = max(
+                    0, min(self._selected, max(0, len(self._items) - 1))
+                )
             self._mode = "list"
             self._pending_id = ""
             self._notice = (
@@ -4196,17 +4286,25 @@ if _TEXTUAL_AVAILABLE:
             self._refresh()
 
         def action_delete(self) -> None:
+            if self._mode == "rename":
+                return
             item = self._selected_item()
             if item is None:
                 return
             sid = str(item.get("label") or "")
             if item.get("active"):
                 self._notice = "Cannot delete the active session."
+                self._mode = "list"
+                self._pending_id = ""
                 self._refresh()
+                return
+            if self._mode == "delete" and self._pending_id == sid:
+                self._perform_delete()
                 return
             self._pending_id = sid
             self._mode = "delete"
-            self._perform_delete()
+            self._notice = ""
+            self._refresh()
 
         def action_cancel(self) -> None:
             if self._mode == "rename":
@@ -4262,9 +4360,17 @@ if _TEXTUAL_AVAILABLE:
             try:
                 results = self.query_one("#picker-results", Static)
                 scroll = self.query_one("#picker-scroll", VerticalScroll)
+                region = results.region
+                sx = int(event.screen_x)
+                sy = int(event.screen_y)
+                if not (
+                    int(region.x) <= sx < int(region.x + region.width)
+                    and int(region.y) <= sy < int(region.y + region.height)
+                ):
+                    return
                 line = int(
-                    int(event.screen_y)
-                    - int(results.region.y)
+                    sy
+                    - int(region.y)
                     + int(float(getattr(scroll, "scroll_y", 0) or 0))
                 )
             except Exception:
@@ -5679,6 +5785,10 @@ if _TEXTUAL_AVAILABLE:
         #connect-key {
             margin-top: 1;
         }
+        #connect-url-warning {
+            height: 2;
+            min-height: 2;
+        }
         HelpModal, SearchModal, PickerModal, PreferencesModal, CommandOverlayModal {
             align: center middle;
         }
@@ -6559,6 +6669,7 @@ if _TEXTUAL_AVAILABLE:
             self._modal_modal_ready = False
             self._modal_pending_request: ConfirmationRequest | None = None
             self._modal_dismiss_guard = False
+            self._pending_connect_model: tuple[Any, ...] | None = None
             self._ui_shutdown = False
 
             self.layout_tier = "wide"
@@ -6827,6 +6938,8 @@ if _TEXTUAL_AVAILABLE:
             self.exit()
 
         def action_refresh_inspector(self) -> None:
+            if not self._picker_guard():
+                return
             worker = self.worker
             if worker is not None:
                 worker.request_snapshot()
@@ -7638,12 +7751,9 @@ if _TEXTUAL_AVAILABLE:
                         }
                         for row in current.rows:
                             sid = str(row.get("learning_id") or "")
-                            if sid in by_id and str(row.get("status")) not in {
-                                "hot_md",
-                                "rejected",
-                            }:
+                            if sid in by_id:
                                 row.update(by_id[sid])
-                        current._refresh_list()
+                    current._refresh_list()
             except Exception:
                 pass
 
@@ -8153,12 +8263,12 @@ if _TEXTUAL_AVAILABLE:
             return max(3, height - 3)
 
         def action_inspector_page_up(self) -> None:
-            if self._active_modal is not None or self._modal_pending_request is not None:
+            if not self._picker_guard():
                 return
             self.scroll_inspector(-self._inspector_page_step())
 
         def action_inspector_page_down(self) -> None:
-            if self._active_modal is not None or self._modal_pending_request is not None:
+            if not self._picker_guard():
                 return
             self.scroll_inspector(self._inspector_page_step())
 
@@ -8170,31 +8280,49 @@ if _TEXTUAL_AVAILABLE:
             self._refresh_layout_classes()
 
         def action_toggle_inspector(self) -> None:
+            if not self._picker_guard():
+                return
             self._toggle_inspector_layout()
             self._focus_composer()
 
         def action_tab_kapsul(self) -> None:
+            if not self._picker_guard():
+                return
             self.set_inspector_tab("Kapsul", open_overlay=True)
 
         def action_tab_ledger(self) -> None:
+            if not self._picker_guard():
+                return
             self.set_inspector_tab("Ledger", open_overlay=True)
 
         def action_tab_receipts(self) -> None:
+            if not self._picker_guard():
+                return
             self.set_inspector_tab("Receipts", open_overlay=True)
 
         def action_tab_usage(self) -> None:
+            if not self._picker_guard():
+                return
             self.set_inspector_tab("Usage", open_overlay=True)
 
         def action_tab_plan(self) -> None:
+            if not self._picker_guard():
+                return
             self.set_inspector_tab("Plan", open_overlay=True)
 
         def action_tab_learn(self) -> None:
+            if not self._picker_guard():
+                return
             self.set_inspector_tab("Learn", open_overlay=True)
 
         def action_tab_check(self) -> None:
+            if not self._picker_guard():
+                return
             self.set_inspector_tab("Check", open_overlay=True)
 
         def action_tab_agent(self) -> None:
+            if not self._picker_guard():
+                return
             self.set_inspector_tab("Agent", open_overlay=True)
 
         # --- palette ------------------------------------------------------
@@ -8395,6 +8523,8 @@ if _TEXTUAL_AVAILABLE:
             self._focus_composer()
 
         def action_toggle_palette(self) -> None:
+            if not self._picker_guard():
+                return
             if self._palette_forced and self.palette_visible:
                 self._palette_forced = False
                 self._palette_suppressed_text = self._composer_text()
@@ -8541,7 +8671,7 @@ if _TEXTUAL_AVAILABLE:
                 if name == "/mode" and not args:
                     self._open_mode_switcher_modal()
                     return
-                if name == "/learnings":
+                if name == "/learnings" and not args:
                     self._open_learnings_modal()
                     return
                 if name == "/effort":
@@ -8791,7 +8921,8 @@ if _TEXTUAL_AVAILABLE:
                 on_key,
             )
 
-        def _open_connect_model_modal(            self,
+        def _open_connect_model_modal(
+            self,
             provider: str,
             auth_name: str,
             models: list[str],
@@ -8804,6 +8935,27 @@ if _TEXTUAL_AVAILABLE:
             worker = self.worker
             if worker is None:
                 return
+            if (
+                self._active_modal is not None
+                or self._modal_pending_request is not None
+                or self._text_modal_open()
+            ):
+                self._pending_connect_model = (
+                    provider,
+                    auth_name,
+                    list(models),
+                    existing_model,
+                    base_url,
+                    protocol,
+                )
+                try:
+                    worker._emit_local_notice(
+                        "Model provider siap; selesaikan konfirmasi aktif dulu."
+                    )
+                except Exception:
+                    pass
+                return
+            self._pending_connect_model = None
 
             def on_model_closed(result: Any) -> None:
                 if isinstance(result, dict):
@@ -8827,19 +8979,15 @@ if _TEXTUAL_AVAILABLE:
                     pass
                 self._focus_composer()
 
-            try:
-                self.push_screen(
-                    ConnectModelModal(
-                        provider=provider,
-                        auth_name=auth_name,
-                        models=list(models),
-                        existing_model=existing_model,
-                    ),
-                    on_model_closed,
-                )
-            except Exception:
-                # Shutdown race: ignore a modal push after unmount.
-                return
+            self._push_connect_screen(
+                ConnectModelModal(
+                    provider=provider,
+                    auth_name=auth_name,
+                    models=list(models),
+                    existing_model=existing_model,
+                ),
+                on_model_closed,
+            )
 
         # --- event pump & rendering --------------------------------------
         def _pump_events(self) -> None:
@@ -8877,6 +9025,70 @@ if _TEXTUAL_AVAILABLE:
                     self._state_vault, "UI error: gagal menampilkan modal konfirmasi"
                 ).text
                 self._fail_closed_confirmations()
+            self._maybe_open_pending_connect_model()
+
+        def _maybe_open_pending_connect_model(self) -> None:
+            pending = self._pending_connect_model
+            if pending is None:
+                return
+            if self._unmounting or self._ui_shutdown or not self._widget_ready:
+                return
+            if (
+                self._active_modal is not None
+                or self._modal_pending_request is not None
+                or self._text_modal_open()
+            ):
+                return
+            self._pending_connect_model = None
+            provider, auth_name, models, existing_model, base_url, protocol = pending
+            self._push_connect_screen(
+                ConnectModelModal(
+                    provider=provider,
+                    auth_name=auth_name,
+                    models=list(models),
+                    existing_model=existing_model,
+                ),
+                self._connect_model_closed_callback(
+                    provider, auth_name, base_url, protocol
+                ),
+            )
+
+        def _connect_model_closed_callback(
+            self,
+            provider: str,
+            auth_name: str,
+            base_url: str,
+            protocol: str,
+        ) -> Any:
+            worker = self.worker
+
+            def on_model_closed(result: Any) -> None:
+                if isinstance(result, dict):
+                    model_id = result.get("model_id")
+                    try:
+                        if worker is not None:
+                            worker.apply_connect(
+                                str(result.get("provider") or provider),
+                                str(result.get("auth_name") or auth_name),
+                                str(model_id).strip() if model_id else None,
+                                base_url=base_url or None,
+                                protocol=protocol or None,
+                            )
+                    except Exception as exc:
+                        try:
+                            if worker is not None:
+                                worker._emit_local_notice(
+                                    f"Connect gagal: {exc}"
+                                )
+                        except Exception:
+                            pass
+                try:
+                    self._think_refresh(force=True)
+                except Exception:
+                    pass
+                self._focus_composer()
+
+            return on_model_closed
 
         def _sync_busy_clock(self) -> None:
             if self.state.busy:

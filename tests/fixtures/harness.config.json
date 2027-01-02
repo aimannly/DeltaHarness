@@ -79,7 +79,7 @@
   "runtime": {
     "default_mode": "coding",
     "approval_policy": "workspace_auto",
-    "global_usage_db": "D:\\.delta_harness\\global_usage.db",
+    "global_usage_db": null,
     "max_concurrent_subagents": 3,
     "gateway_prompt_buffer_tokens": 2000
   },

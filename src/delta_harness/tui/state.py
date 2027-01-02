@@ -512,6 +512,22 @@ class CockpitState:
                 self.provider = ""
             return self
 
+        if isinstance(event, ev.StartupErrorEvent):
+            text = _text(event.text, field_name="text")
+            self.connection = "error"
+            self.last_failed = True
+            self.last_turn_ok = False
+            self.notice_text = text
+            self.notice_level = "error"
+            self.notice_source = "startup"
+            self.notice_seq += 1
+            self._add_transcript("error", text, title="startup")
+            self._add_rail(
+                "error", "startup", text.splitlines()[0][:80] if text else ""
+            )
+            self._add_markers(text)
+            return self
+
         if isinstance(event, ev.UserMessageEvent):
             text = _text(event.text, field_name="text")
             self.lane = _text(event.lane, field_name="lane")

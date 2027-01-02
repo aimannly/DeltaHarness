@@ -1044,6 +1044,22 @@ def test_interactive_modals_sessions_new_learnings_connect_mode_and_tabs(
             )
             assert title == "Renamed old"
             await pilot.click("#session-picker-delete")
+            await pilot.pause(0.2)
+            notice = str(
+                picker.query_one("#session-picker-notice").render()
+            )
+            assert "Delete S-old?" in notice
+            assert "S-old" in str(
+                picker.query_one("#picker-results").render()
+            )
+            remaining = await asyncio.to_thread(
+                app.worker._call,
+                lambda: app.worker.session.conn.execute(
+                    "SELECT COUNT(*) FROM sessions WHERE session_id='S-old'"
+                ).fetchone()[0],
+            )
+            assert remaining == 1
+            await pilot.click("#session-picker-delete")
             await _wait_until(
                 lambda: "S-old"
                 not in str(picker.query_one("#picker-results").render()),

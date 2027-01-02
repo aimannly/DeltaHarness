@@ -22,6 +22,7 @@ from typing import IO, Any
 from urllib.parse import unquote
 
 from delta_harness.config import find_config, load_raw_config
+from delta_harness.tools.base import ToolDenied
 
 __all__ = [
     "PathCheckResult",
@@ -597,7 +598,7 @@ class PathGuardError(PermissionError):
         self.result = result
 
 
-class PathDenied(PathGuardError):
+class PathDenied(PathGuardError, ToolDenied):
     """Path is forbidden (deny-list, invalid syntax, or never-writable)."""
 
 

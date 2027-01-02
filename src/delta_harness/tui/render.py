@@ -3335,12 +3335,13 @@ def render_footer_text(
             )
         else:
             out.append(f'cari "{state.search_query}" 0/0', style=MUTED)
+    compact = width is not None and int(width) < 78
     out.append(" · ", style=MUTED)
     out.append("/ commands", style=MUTED)
     out.append(" · ", style=MUTED)
-    out.append("ctrl+b sidebar", style=MUTED)
+    out.append("ctrl+b" if compact else "ctrl+b sidebar", style=MUTED)
     out.append(" · ", style=MUTED)
-    out.append("esc overlay", style=MUTED)
+    out.append("esc" if compact else "esc overlay", style=MUTED)
     if width is not None and len(out.plain) > int(width):
         return _restyle_clipped(out, int(width))
     return out

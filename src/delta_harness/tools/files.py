@@ -28,12 +28,21 @@ from delta_harness.tools.path_guard import (
     PathGuard,
     canonicalize,
     open_verified,
+    validate_raw_path,
 )
 
 
 def _resolve(
     path: str | os.PathLike[str], workspace: str | os.PathLike[str] | None
 ) -> Path:
+    raw = os.fspath(path) if isinstance(path, os.PathLike) else path
+    if isinstance(raw, str):
+        invalid = validate_raw_path(raw)
+        if invalid is not None:
+            raise ToolDenied(
+                f"access denied (invalid_path:{invalid}): {raw}",
+                code="path_denied",
+            )
     candidate = Path(path)
     if not candidate.is_absolute() and workspace is not None:
         candidate = Path(workspace) / candidate
